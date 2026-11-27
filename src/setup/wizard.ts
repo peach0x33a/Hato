@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as p from "@clack/prompts";
+import { ensureHatoHomeConfig, resolveHatoHomeDir } from "../config/paths.js";
 import {
   loadHatoConfig,
   resolveHindsightConfig,
@@ -60,11 +61,23 @@ export interface SetupPaths {
   envPath: string;
 }
 
-export const DEFAULT_SETUP_PATHS: SetupPaths = {
-  hatoConfigPath: "config/hato.toml",
-  modelsConfigPath: "config/models.toml",
-  envPath: ".env",
-};
+export function resolveDefaultSetupPaths(): SetupPaths {
+  const home = ensureHatoHomeConfig();
+  return {
+    hatoConfigPath: home.hatoConfigPath,
+    modelsConfigPath: home.modelsConfigPath,
+    envPath: home.envPath,
+  };
+}
+
+export const DEFAULT_SETUP_PATHS: SetupPaths = (() => {
+  const homeDir = resolveHatoHomeDir();
+  return {
+    hatoConfigPath: join(homeDir, "hato.toml"),
+    modelsConfigPath: join(homeDir, "models.toml"),
+    envPath: join(homeDir, ".env"),
+  };
+})();
 
 function validateConfigsInMemory(hatoConfig: HatoConfig, modelsConfig: ModelsFileConfig): void {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-setup-verify-"));
@@ -280,7 +293,7 @@ async function writeAndFinalizeWizard(params: {
   }
 }
 
-export async function runQuickInitWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runQuickInitWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   p.log.info("已进入【简易模式】：只需 3 步即可开始在聊天平台对话，其余设置使用默认值，后续可在 WebUI 或对话中按需调整。");
 
   const existingEnv = readEnvMap(paths.envPath);
@@ -311,7 +324,7 @@ export async function runQuickInitWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS
   });
 }
 
-export async function runFullInitWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runFullInitWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   p.log.info("已进入【全量配置模式】：将按 9 个模块依次配置所有参数，已有配置会作为默认值保留。");
 
   const existingEnv = readEnvMap(paths.envPath);
@@ -368,7 +381,7 @@ export async function runFullInitWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS)
 }
 
 export async function runInitWizard(
-  paths: SetupPaths = DEFAULT_SETUP_PATHS,
+  paths: SetupPaths = resolveDefaultSetupPaths(),
   mode?: WizardMode,
 ): Promise<void> {
   const chosenMode: WizardMode =
@@ -399,7 +412,7 @@ export async function runInitWizard(
   }
 }
 
-export async function runProviderAddWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runProviderAddWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   if (!existsSync(paths.modelsConfigPath)) {
     p.log.warn(`未找到 ${paths.modelsConfigPath}，将直接进入初始化向导。`);
     await runInitWizard(paths);
@@ -470,7 +483,7 @@ export async function runProviderAddWizard(paths: SetupPaths = DEFAULT_SETUP_PAT
   );
 }
 
-export async function runSlotsWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runSlotsWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   if (!existsSync(paths.modelsConfigPath)) {
     p.log.warn(`未找到 ${paths.modelsConfigPath}，请先运行初始化向导。`);
     return;
@@ -500,7 +513,7 @@ export async function runSlotsWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): P
   );
 }
 
-export async function runProxyWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runProxyWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   if (!existsSync(paths.hatoConfigPath)) {
     p.log.warn(`未找到 ${paths.hatoConfigPath}，请先运行初始化向导。`);
     return;
@@ -527,7 +540,7 @@ export async function runProxyWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): P
   );
 }
 
-export async function runCheckWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): Promise<void> {
+export async function runCheckWizard(paths: SetupPaths = resolveDefaultSetupPaths()): Promise<void> {
   if (!existsSync(paths.hatoConfigPath) || !existsSync(paths.modelsConfigPath)) {
     p.log.error(
       `缺少配置文件（${paths.hatoConfigPath} 或 ${paths.modelsConfigPath}），请先执行 \`hato setup\` 完成初始化。`,
@@ -539,7 +552,7 @@ export async function runCheckWizard(paths: SetupPaths = DEFAULT_SETUP_PATHS): P
 
 export async function runSetupWizard(
   args: string[] = process.argv.slice(2),
-  paths: SetupPaths = DEFAULT_SETUP_PATHS,
+  paths: SetupPaths = resolveDefaultSetupPaths(),
 ): Promise<void> {
   const action = parseWizardCommand(args);
 

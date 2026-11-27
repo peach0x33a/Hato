@@ -60,6 +60,7 @@ export const ResultArtifactSchema = Type.Object({
   path: Type.String({ minLength: 1 }),
   filename: Type.String({ minLength: 1 }),
   send_as: Type.Union([Type.Literal("file"), Type.Literal("photo")]),
+  sensitive: Type.Optional(Type.Boolean()),
 });
 export type ResultArtifact = Static<typeof ResultArtifactSchema>;
 
@@ -78,6 +79,7 @@ export const WorkerResultSchema = Type.Object({
   caveats: Type.Array(Type.String()),
   question: Type.Optional(Type.String()),
   confirm_action: Type.Optional(Type.String()),
+  confirm_key: Type.Optional(Type.String()),
 });
 export interface WorkerExecutionTrace {
   provider: string;

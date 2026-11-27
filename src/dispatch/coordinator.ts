@@ -582,11 +582,31 @@ export class TicketCoordinator {
       });
     }
 
+    let approvedConfirmKey: string | undefined;
+    if (approvedConfirm) {
+      const row = this.deps.repo.getTicket(ticket.ticketId);
+      if (row?.resultJson) {
+        try {
+          const parsed = JSON.parse(row.resultJson) as { confirm_key?: unknown };
+          if (typeof parsed.confirm_key === "string" && parsed.confirm_key.trim()) {
+            approvedConfirmKey = parsed.confirm_key.trim();
+          }
+        } catch {
+          // ignore malformed stored resultJson
+        }
+      }
+    }
+
     let result: WorkerResult;
     const workerStartPerf = performance.now();
     try {
       result = await this.deps.dispatcher.resume(ticket, mandate, userReply, {
-        ...(approvedConfirm ? { approvedConfirm: true } : {}),
+        ...(approvedConfirm
+          ? {
+              approvedConfirm: true,
+              ...(approvedConfirmKey ? { approvedConfirmKey } : {}),
+            }
+          : {}),
         onSessionId: (sid) => {
           this.deps.repo.updateTicket(ticket.ticketId, { externalSessionId: sid });
         },

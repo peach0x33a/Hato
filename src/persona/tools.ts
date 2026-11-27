@@ -16,7 +16,9 @@ import {
 } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
+import { parseWorkerMandate } from "../dispatch/schema.js";
 import type { MemoryRecallItem, MemoryStore } from "../memory/store.js";
+import { resolveAuthorizedWorkspacePath } from "../worker/result-normalizer.js";
 import { loadZoneSkills, readSkillContent } from "../skills/loader.js";
 import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
 import {
@@ -869,12 +871,16 @@ export function createPersonaReadOnlyTools(params: {
 
       const knownArtifact = params.repo.listTickets(params.canonicalUserId, 50).some((t) => {
         if (!t.resultJson) return false;
+        const ticketWorkspaceDir = parseWorkerMandate(t.mandateJson)?.workspace_dir;
         try {
           const parsed = JSON.parse(t.resultJson) as {
             artifacts?: Array<{ path?: string }>;
           };
           return (parsed.artifacts ?? []).some((a) => {
             if (!a.path) return false;
+            if (ticketWorkspaceDir) {
+              return resolveAuthorizedWorkspacePath(a.path, ticketWorkspaceDir) === realTarget;
+            }
             const artAbs = resolve(a.path);
             if (artAbs === resolved || artAbs === realTarget) return true;
             try {

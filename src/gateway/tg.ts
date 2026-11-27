@@ -78,6 +78,12 @@ export class TelegramAdapter implements ChannelAdapter {
   private currentBotToken: string;
   private currentBaseUrl: string;
   private running = false;
+  private stoppedDueToAuthError = false;
+  private explicitlyStopped = false;
+  private stopGeneration = 0;
+  private rebuildChain: Promise<void> = Promise.resolve();
+  private activePollingPromise: Promise<void> | null = null;
+  private stopInFlight: Promise<void> | null = null;
   private connectedUsername: string | null = null;
   private lastCommandSyncSignature: string | null = null;
   private reconnectAbort: AbortController | null = null;
@@ -115,17 +121,44 @@ export class TelegramAdapter implements ChannelAdapter {
       nextToken !== this.currentBotToken || nextBaseUrl !== this.currentBaseUrl;
 
     if (needsRebuild) {
-      const wasRunning = this.running;
       this.currentBotToken = nextToken;
       this.currentBaseUrl = nextBaseUrl;
-      if (wasRunning) {
-        void this.stop().then(() => {
-          this.createBot(nextToken, nextBaseUrl);
-          return this.start();
+      const gen = this.stopGeneration;
+      this.rebuildChain = this.rebuildChain
+        .then(async () => {
+          if (gen !== this.stopGeneration || this.explicitlyStopped) {
+            return;
+          }
+          const shouldRestartIfEnabled = this.running || this.stoppedDueToAuthError;
+          if (this.running || this.activePollingPromise) {
+            await this.stopBotOnly().catch((err) => {
+              logWarn("TG", `failed to stop Telegram bot during config reload: ${summarizeError(err)}`);
+              this.running = false;
+              this.connectedUsername = null;
+            });
+          }
+          if (gen !== this.stopGeneration || this.explicitlyStopped) {
+            return;
+          }
+          const latestEnabled = this.config.gateway.telegram.enabled;
+          const latestToken = this.currentBotToken;
+          const latestBaseUrl = this.currentBaseUrl;
+          this.createBot(latestToken, latestBaseUrl);
+          if (
+            gen === this.stopGeneration &&
+            !this.explicitlyStopped &&
+            shouldRestartIfEnabled &&
+            latestEnabled &&
+            Boolean(latestToken)
+          ) {
+            await this.start();
+          } else {
+            this.stoppedDueToAuthError = false;
+          }
+        })
+        .catch((err) => {
+          logError("TG", "failed to rebuild Telegram bot on config update", err);
         });
-      } else {
-        this.createBot(nextToken, nextBaseUrl);
-      }
       return;
     }
 
@@ -201,19 +234,29 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async start(): Promise<void> {
     if (this.running) return;
+    this.explicitlyStopped = false;
+    this.stoppedDueToAuthError = false;
     this.running = true;
-    this.reconnectAbort = new AbortController();
-    void this.runPollingLoop();
+    const bot = this.bot;
+    const abortCtrl = new AbortController();
+    this.reconnectAbort = abortCtrl;
+    const loopPromise = this.runPollingLoop(bot, abortCtrl).finally(() => {
+      if (this.activePollingPromise === loopPromise) {
+        this.activePollingPromise = null;
+      }
+    });
+    this.activePollingPromise = loopPromise;
   }
 
-  private async runPollingLoop(): Promise<void> {
+  private async runPollingLoop(bot: Bot, abortCtrl: AbortController): Promise<void> {
     let backoffMs = 2_000;
-    while (this.running) {
+    while (this.running && this.bot === bot && !abortCtrl.signal.aborted) {
       let connectedInRun = false;
       try {
-        await this.bot.start({
+        await bot.start({
           drop_pending_updates: false,
           onStart: (info) => {
+            if (this.bot !== bot || abortCtrl.signal.aborted) return;
             connectedInRun = true;
             backoffMs = 2_000;
             this.connectedUsername = info.username ?? null;
@@ -225,14 +268,15 @@ export class TelegramAdapter implements ChannelAdapter {
             });
           },
         });
-        if (!this.running) break;
+        if (this.bot !== bot || abortCtrl.signal.aborted || !this.running) break;
       } catch (err) {
-        if (!this.running) break;
+        if (this.bot !== bot || abortCtrl.signal.aborted || !this.running) break;
         this.connectedUsername = null;
         if (err instanceof GrammyError && err.error_code === 401) {
           logError("TG", "invalid bot token (HTTP 401), stopping Telegram polling", err, {
             timeZone: this.config.owner.timezone,
           });
+          this.stoppedDueToAuthError = true;
           this.running = false;
           break;
         }
@@ -240,22 +284,46 @@ export class TelegramAdapter implements ChannelAdapter {
           timeZone: this.config.owner.timezone,
         });
       }
-      if (!this.running) break;
+      if (this.bot !== bot || abortCtrl.signal.aborted || !this.running) break;
       if (connectedInRun) {
         backoffMs = 2_000;
       }
-      await sleepAbortable(backoffMs, this.reconnectAbort?.signal);
+      await sleepAbortable(backoffMs, abortCtrl.signal);
       backoffMs = Math.min(30_000, backoffMs * 2);
     }
   }
 
+  private async stopBotOnly(): Promise<void> {
+    if (this.stopInFlight) {
+      return this.stopInFlight;
+    }
+    const task = (async () => {
+      const botToStop = this.bot;
+      const loopToWait = this.activePollingPromise;
+      const abortCtrl = this.reconnectAbort;
+      this.running = false;
+      this.connectedUsername = null;
+      this.reconnectAbort = null;
+      abortCtrl?.abort();
+      await botToStop.stop().catch(() => undefined);
+      if (loopToWait) {
+        await loopToWait.catch(() => undefined);
+      }
+    })().finally(() => {
+      if (this.stopInFlight === task) {
+        this.stopInFlight = null;
+      }
+    });
+    this.stopInFlight = task;
+    return task;
+  }
+
   async stop(): Promise<void> {
-    if (!this.running) return;
-    this.running = false;
-    this.connectedUsername = null;
-    this.reconnectAbort?.abort();
-    this.reconnectAbort = null;
-    await this.bot.stop();
+    this.stopGeneration += 1;
+    this.explicitlyStopped = true;
+    this.stoppedDueToAuthError = false;
+    await this.stopBotOnly().catch(() => undefined);
+    await this.rebuildChain;
   }
 
   getStatus(): { running: boolean; online: boolean; username?: string } {
@@ -693,7 +761,7 @@ export class TelegramAdapter implements ChannelAdapter {
       }
 
       const apiRoot = this.config.gateway.telegram.base_url.replace(/\/+$/, "");
-      const fileUrl = `${apiRoot}/file/bot${this.deps.botToken}/${file.file_path}`;
+      const fileUrl = `${apiRoot}/file/bot${this.currentBotToken}/${file.file_path}`;
       const res = await this.runWithTelegramRetry(async () => {
         const response = await this.deps.proxyRouter.runWithScope("gateway.telegram", () =>
           fetch(fileUrl, { signal: AbortSignal.timeout(10_000) }),

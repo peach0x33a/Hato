@@ -62,9 +62,11 @@ export function computeNextScheduledClearMs(
     return todayTarget;
   }
 
-  const nextDayParts = formatLocalDateTime(todayTarget + 26 * 3600_000, timeZone);
+  const [yStr, mStr, dStr] = nowParts.isoDate.split("-");
+  const nextUtc = new Date(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr) + 1));
+  const nextIsoDate = nextUtc.toISOString().slice(0, 10);
   return (
-    parseLocalDateTimeToEpochMs(`${nextDayParts.isoDate} ${hh}:${mm}:00`, timeZone) ??
+    parseLocalDateTimeToEpochMs(`${nextIsoDate} ${hh}:${mm}:00`, timeZone) ??
     todayTarget + 24 * 3600_000
   );
 }
@@ -80,6 +82,7 @@ export class CompactionManager {
   private readonly lastInteractionAt = new Map<string, number>();
   private readonly scheduledDeferTimers = new Map<string, NodeJS.Timeout>();
   private dailyScheduleTimer: NodeJS.Timeout | undefined;
+  private activeClearMode: HotZoneClearMode;
   private disposed = false;
 
   constructor(
@@ -88,12 +91,30 @@ export class CompactionManager {
     private readonly actorLock: ActorLock,
     private readonly hooks: CompactionHooks,
   ) {
+    this.activeClearMode = this.config.clearMode ?? "idle";
     this.syncScheduleMode();
   }
 
   updateConfig(next: CompactionConfig): void {
     this.config = next;
     this.syncScheduleMode();
+  }
+
+  /**
+   * Mark a user turn as started so any pending idle-compaction timer is cancelled immediately
+   * and the last interaction timestamp is refreshed before `actorLock` is entered.
+   */
+  markTurnStarted(canonicalUserId: string, nowMs = Date.now()): void {
+    this.lastInteractionAt.set(canonicalUserId, nowMs);
+    const mode = this.config.clearMode ?? "idle";
+    if (mode === "scheduled") {
+      if (this.scheduledDeferTimers.has(canonicalUserId)) {
+        const deferMs = Math.max(1, this.config.scheduledDeferMinutes ?? 30) * 60_000;
+        this.scheduleDeferredClear(canonicalUserId, deferMs);
+      }
+      return;
+    }
+    this.clearUserTimers(canonicalUserId);
   }
 
   /**
@@ -115,11 +136,13 @@ export class CompactionManager {
 
     if (mode === "idle") {
       const idleMs = Math.max(1, this.config.idleCommitAfterMinutes) * 60_000;
-      const commitTimer = setTimeout(() => {
-        void this.runSilentIdleClear(canonicalUserId).catch((err) => {
-          logError("COMPACTION", `silent idle clear failed for ${canonicalUserId}`, err);
-        });
-      }, idleMs);
+      const commitTimer = this.actorLock.runDetached(() =>
+        setTimeout(() => {
+          void this.runSilentIdleClear(canonicalUserId, { enforceIdleDeadline: true }).catch((err) => {
+            logError("COMPACTION", `silent idle clear failed for ${canonicalUserId}`, err);
+          });
+        }, idleMs),
+      );
       commitTimer.unref();
       this.timers.set(canonicalUserId, { commitTimer });
       return;
@@ -135,18 +158,22 @@ export class CompactionManager {
     const preMs = Math.max(1, preMinutes) * 60_000;
     const commitMs = Math.max(preMs, this.config.idleCommitAfterMinutes * 60_000);
 
-    const preTimer = setTimeout(() => {
-      void this.runPreCompactDraft(canonicalUserId).catch((err) => {
-        logError("COMPACTION", `pre-compact draft failed for ${canonicalUserId}`, err);
-      });
-    }, preMs);
+    const preTimer = this.actorLock.runDetached(() =>
+      setTimeout(() => {
+        void this.runPreCompactDraft(canonicalUserId).catch((err) => {
+          logError("COMPACTION", `pre-compact draft failed for ${canonicalUserId}`, err);
+        });
+      }, preMs),
+    );
     preTimer.unref();
 
-    const commitTimer = setTimeout(() => {
-      void this.runIdleCommit(canonicalUserId).catch((err) => {
-        logError("COMPACTION", `idle commit failed for ${canonicalUserId}`, err);
-      });
-    }, commitMs);
+    const commitTimer = this.actorLock.runDetached(() =>
+      setTimeout(() => {
+        void this.runIdleCommit(canonicalUserId).catch((err) => {
+          logError("COMPACTION", `idle commit failed for ${canonicalUserId}`, err);
+        });
+      }, commitMs),
+    );
     commitTimer.unref();
 
     this.timers.set(canonicalUserId, { preTimer, commitTimer });
@@ -210,20 +237,38 @@ export class CompactionManager {
    * Silent idle clear: after `idleCommitAfterMinutes` of inactivity in `idle` mode,
    * archive and clear the entire hot zone without invoking any LLM summarization request.
    */
-  async runSilentIdleClear(canonicalUserId: string): Promise<boolean> {
-    const state = this.repo.getWorkingMemory(canonicalUserId);
-    const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
-    if (hot.length === 0 && !state.summaryText.trim()) {
-      return false;
-    }
-    if (this.hooks.clearHotZoneAndArchive) {
-      const ok = await this.hooks.clearHotZoneAndArchive(canonicalUserId);
-      if (ok) {
-        logInfo("COMPACTION", `silent idle clear & archive completed for ${canonicalUserId}`);
+  async runSilentIdleClear(
+    canonicalUserId: string,
+    options?: { enforceIdleDeadline?: boolean },
+  ): Promise<boolean> {
+    return this.actorLock.run(canonicalUserId, async () => {
+      if (this.disposed || (this.config.clearMode ?? "idle") !== "idle") {
+        return false;
       }
-      return ok;
-    }
-    return false;
+      if (options?.enforceIdleDeadline || this.lastInteractionAt.has(canonicalUserId)) {
+        const idleMs = Math.max(1, this.config.idleCommitAfterMinutes) * 60_000;
+        const lastAt =
+          this.lastInteractionAt.get(canonicalUserId) ??
+          this.repo.getLastAnyMessage(canonicalUserId)?.createdAt ??
+          0;
+        if (lastAt > 0 && Date.now() - lastAt < idleMs) {
+          return false;
+        }
+      }
+      const state = this.repo.getWorkingMemory(canonicalUserId);
+      const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+      if (hot.length === 0 && !state.summaryText.trim()) {
+        return false;
+      }
+      if (this.hooks.clearHotZoneAndArchive) {
+        const ok = await this.hooks.clearHotZoneAndArchive(canonicalUserId);
+        if (ok) {
+          logInfo("COMPACTION", `silent idle clear & archive completed for ${canonicalUserId}`);
+        }
+        return ok;
+      }
+      return false;
+    });
   }
 
   /**
@@ -321,7 +366,10 @@ export class CompactionManager {
       this.dailyScheduleTimer = undefined;
     }
 
+    const prevMode = this.activeClearMode;
     const mode = this.config.clearMode ?? "idle";
+    this.activeClearMode = mode;
+
     if (mode === "scheduled") {
       for (const key of [...this.timers.keys()]) {
         this.clearUserTimers(key);
@@ -334,7 +382,16 @@ export class CompactionManager {
       this.clearDeferredClear(key);
     }
 
-    if (mode === "idle" && !this.disposed) {
+    if (mode !== "idle") {
+      if (prevMode !== mode) {
+        for (const key of [...this.timers.keys()]) {
+          this.clearUserTimers(key);
+        }
+      }
+      return;
+    }
+
+    if (!this.disposed) {
       const nowMs = Date.now();
       const idleMs = Math.max(1, this.config.idleCommitAfterMinutes) * 60_000;
       const userIds = new Set<string>(this.lastInteractionAt.keys());
@@ -352,11 +409,13 @@ export class CompactionManager {
         const elapsed = lastAt > 0 ? Math.max(0, nowMs - lastAt) : idleMs;
         const delayMs = elapsed >= idleMs ? 0 : Math.max(1_000, idleMs - elapsed);
         this.clearUserTimers(uid);
-        const commitTimer = setTimeout(() => {
-          void this.runSilentIdleClear(uid).catch((err) => {
-            logError("COMPACTION", `startup idle clear failed for ${uid}`, err);
-          });
-        }, delayMs);
+        const commitTimer = this.actorLock.runDetached(() =>
+          setTimeout(() => {
+            void this.runSilentIdleClear(uid, { enforceIdleDeadline: true }).catch((err) => {
+              logError("COMPACTION", `startup idle clear failed for ${uid}`, err);
+            });
+          }, delayMs),
+        );
         commitTimer.unref();
         this.timers.set(uid, { commitTimer });
       }
@@ -376,27 +435,31 @@ export class CompactionManager {
     const nextMs = computeNextScheduledClearMs(nowMs, clearTime, timeZone);
     const delayMs = Math.max(1_000, nextMs - nowMs);
 
-    this.dailyScheduleTimer = setTimeout(() => {
-      this.dailyScheduleTimer = undefined;
-      void this.runScheduledSweep()
-        .catch((err) => {
-          logError("COMPACTION", "daily scheduled hot-zone sweep failed", err);
-        })
-        .finally(() => {
-          this.scheduleNextDailyClear();
-        });
-    }, delayMs);
+    this.dailyScheduleTimer = this.actorLock.runDetached(() =>
+      setTimeout(() => {
+        this.dailyScheduleTimer = undefined;
+        void this.runScheduledSweep()
+          .catch((err) => {
+            logError("COMPACTION", "daily scheduled hot-zone sweep failed", err);
+          })
+          .finally(() => {
+            this.scheduleNextDailyClear();
+          });
+      }, delayMs),
+    );
     this.dailyScheduleTimer.unref();
   }
 
   private scheduleDeferredClear(canonicalUserId: string, delayMs: number): void {
     this.clearDeferredClear(canonicalUserId);
-    const timer = setTimeout(() => {
-      this.scheduledDeferTimers.delete(canonicalUserId);
-      void this.evaluateScheduledClearForUser(canonicalUserId).catch((err) => {
-        logError("COMPACTION", `deferred scheduled clear failed for ${canonicalUserId}`, err);
-      });
-    }, Math.max(1_000, delayMs));
+    const timer = this.actorLock.runDetached(() =>
+      setTimeout(() => {
+        this.scheduledDeferTimers.delete(canonicalUserId);
+        void this.evaluateScheduledClearForUser(canonicalUserId).catch((err) => {
+          logError("COMPACTION", `deferred scheduled clear failed for ${canonicalUserId}`, err);
+        });
+      }, Math.max(1_000, delayMs)),
+    );
     timer.unref();
     this.scheduledDeferTimers.set(canonicalUserId, timer);
   }
@@ -429,6 +492,11 @@ export class CompactionManager {
           previousSummary: state.summaryText,
           messagesToSummarize: sliceToCompact,
         });
+      }
+
+      const latestState = this.repo.getWorkingMemory(canonicalUserId);
+      if (latestState.compactedUntilTs !== state.compactedUntilTs) {
+        return null;
       }
 
       this.repo.commitCompaction({

@@ -225,6 +225,7 @@ if [[ -n "$TARGET_DIR" ]]; then
         --exclude 'config/hato.toml' \
         --exclude 'config/models.toml' \
         --exclude 'config/mcp.toml' \
+        --exclude 'prompts' \
         "${SOURCE_ROOT}/" "${TARGET_ABS}/"
     else
       tar -C "${SOURCE_ROOT}" \
@@ -237,10 +238,77 @@ if [[ -n "$TARGET_DIR" ]]; then
         --exclude='config/hato.toml' \
         --exclude='config/models.toml' \
         --exclude='config/mcp.toml' \
+        --exclude='prompts' \
         -cf - . | tar -C "${TARGET_ABS}" -xf -
+    fi
+    calc_sha256() {
+      if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+      elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+      else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+      fi
+    }
+
+    is_known_release_template_sha() {
+      local tpl="$1"
+      local sha="$2"
+      case "${tpl}:${sha}" in
+        system.md:2c3d5285e7c0025e5045b3be4010fdac9056fe7da876bedf5d1de8dc31ce6b19) return 0 ;;
+        router.md:41ca4093d1f7a623d30480400290e98eb6188b093e6cabd1342a943ed4ede543) return 0 ;;
+        curator.md:fa3e9e19a9f42592fac3f16002d23e99ad09eb5197a607af42bb3f89d1365e30) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+
+    mkdir -p "${TARGET_ABS}/prompts/blocks"
+    CHECKSUM_FILE="${TARGET_ABS}/prompts/.template-sha256"
+    touch "$CHECKSUM_FILE"
+    TMP_CHECKSUM_FILE="${CHECKSUM_FILE}.tmp.$$"
+    : > "$TMP_CHECKSUM_FILE"
+
+    for tpl in system.md router.md curator.md; do
+      SRC_TPL="${SOURCE_ROOT}/prompts/${tpl}"
+      DST_TPL="${TARGET_ABS}/prompts/${tpl}"
+      if [[ ! -f "$SRC_TPL" ]]; then
+        continue
+      fi
+      SRC_SHA="$(calc_sha256 "$SRC_TPL")"
+      PREV_SHA="$(awk -v name="$tpl" '$2 == name { print $1; exit }' "$CHECKSUM_FILE" || true)"
+
+      if [[ ! -f "$DST_TPL" ]]; then
+        cp "$SRC_TPL" "$DST_TPL"
+        printf '%s %s\n' "$SRC_SHA" "$tpl" >> "$TMP_CHECKSUM_FILE"
+      else
+        DST_SHA="$(calc_sha256 "$DST_TPL")"
+        if [[ -n "$PREV_SHA" && "$DST_SHA" == "$PREV_SHA" ]]; then
+          cp -f "$SRC_TPL" "$DST_TPL"
+          printf '%s %s\n' "$SRC_SHA" "$tpl" >> "$TMP_CHECKSUM_FILE"
+        elif [[ -z "$PREV_SHA" ]] && is_known_release_template_sha "$tpl" "$DST_SHA"; then
+          cp -f "$SRC_TPL" "$DST_TPL"
+          printf '%s %s\n' "$SRC_SHA" "$tpl" >> "$TMP_CHECKSUM_FILE"
+        elif [[ "$DST_SHA" == "$SRC_SHA" ]]; then
+          printf '%s %s\n' "$SRC_SHA" "$tpl" >> "$TMP_CHECKSUM_FILE"
+        else
+          log_warn "保留用户已修改的提示词模板: prompts/${tpl}"
+          if [[ -n "$PREV_SHA" ]]; then
+            printf '%s %s\n' "$PREV_SHA" "$tpl" >> "$TMP_CHECKSUM_FILE"
+          fi
+        fi
+      fi
+    done
+    mv -f "$TMP_CHECKSUM_FILE" "$CHECKSUM_FILE"
+
+    if [[ ! -f "${TARGET_ABS}/prompts/soul.md" && -f "${SOURCE_ROOT}/prompts/soul.md" ]]; then
+      cp "${SOURCE_ROOT}/prompts/soul.md" "${TARGET_ABS}/prompts/soul.md"
     fi
   fi
   INSTALL_DIR="$TARGET_ABS"
+fi
+
+if [[ "${HATO_INSTALL_SYNC_ONLY:-0}" == "1" ]]; then
+  exit 0
 fi
 
 cd "$INSTALL_DIR"

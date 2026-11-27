@@ -147,6 +147,7 @@ export interface WebConsoleServerDeps {
   getMemoryCurator?: () => MemoryCurator;
   getMemoryStore?: () => MemoryStore | null;
   getTicketCoordinator?: () => TicketCoordinator;
+  stopTicket?: (canonicalUserId: string, ticketId: string) => Promise<{ message: string }>;
   onConfirmAction?: (ticketId: string, approved: boolean) => Promise<string>;
   getLiveTraceTracker?: () => LiveTraceTracker;
   getActorLock: () => ActorLock;
@@ -248,7 +249,9 @@ export class WebConsoleServer {
         const actorLock = deps.getActorLock();
         const ticketCoordinator = deps.getTicketCoordinator?.();
 
+        compactionManager.markTurnStarted(uid);
         await actorLock.run(uid, async () => {
+          try {
           if (deps.tryHandleConfirmText) {
             const confirmRes = await deps
               .tryHandleConfirmText(uid, batch.combinedText)
@@ -323,9 +326,13 @@ export class WebConsoleServer {
             },
           });
 
-          compactionManager.recordInteraction(uid);
           deps.getMemoryCurator?.().recordInteraction(uid);
-          void compactionManager.checkHighWatermark(uid).catch(() => undefined);
+          void actorLock.runDetached(() =>
+            compactionManager.checkHighWatermark(uid).catch(() => undefined),
+          );
+          } finally {
+            compactionManager.recordInteraction(uid);
+          }
         });
       },
       readJsonBody,
@@ -2052,7 +2059,9 @@ export class WebConsoleServer {
       sendJson(res, 404, { ok: false, error: `未找到工单 ${ticketId}` });
       return;
     }
-    const message = await coordinator.abortTicket(ticketId);
+    const message = this.deps.stopTicket
+      ? (await this.deps.stopTicket(uid, ticketId)).message
+      : await coordinator.abortTicket(ticketId);
     sendJson(res, 200, { ok: true, message });
   }
 

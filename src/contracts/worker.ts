@@ -41,6 +41,7 @@ export interface ResultArtifact {
   path: string;
   filename: string;
   send_as: "file" | "photo";
+  sensitive?: boolean;
 }
 
 export interface WorkerExecutionTrace {
@@ -65,6 +66,7 @@ export interface WorkerResult {
   caveats: string[];
   question?: string;
   confirm_action?: string;
+  confirm_key?: string;
   trace?: WorkerExecutionTrace;
 }
 
@@ -81,6 +83,7 @@ export interface ExecutionProgressCallback {
   onProgress?: (note: string) => void;
   onSessionId?: (sessionId: string) => void;
   approvedConfirm?: boolean;
+  approvedConfirmKey?: string;
 }
 
 export interface ExecutionRunner {

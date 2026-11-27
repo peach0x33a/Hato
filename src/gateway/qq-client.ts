@@ -112,41 +112,79 @@ export class QqTokenSource {
     this.refreshAtMs = 0;
   }
 
-  async getToken(): Promise<string> {
+  async getToken(signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     if (this.token && Date.now() < this.refreshAtMs) {
       return this.token;
     }
-    if (this.inflight) {
+    if (!this.inflight) {
+      this.inflight = this.refreshWithRetry(signal).finally(() => {
+        this.inflight = null;
+      });
+    }
+    if (!signal) {
       return this.inflight;
     }
-    this.inflight = this.refreshWithRetry().finally(() => {
-      this.inflight = null;
+    return await new Promise<string>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.inflight!.then(
+        (tok) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(tok);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
     });
-    return this.inflight;
   }
 
-  private async refreshWithRetry(): Promise<string> {
+  private async refreshWithRetry(signal?: AbortSignal): Promise<string> {
     const maxAttempts = 3;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+      }
       try {
-        return await this.fetchOnce();
+        return await this.fetchOnce(signal);
       } catch (err) {
         lastErr = err;
+        if (signal?.aborted) {
+          throw err;
+        }
         if (err instanceof QqTokenError && err.permanent) {
           throw err;
         }
         if (attempt === maxAttempts) break;
         const delayMs = 1000 * 2 ** (attempt - 1);
         logWarn("QQ", `token fetch failed (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms`);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, delayMs);
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
-  private async fetchOnce(): Promise<string> {
+  private async fetchOnce(signal?: AbortSignal): Promise<string> {
     return this.proxyRouter.runWithScope("gateway.qq", async () => {
+      const timeoutSignal = AbortSignal.timeout(20_000);
+      const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
       const resp = await fetch(this.tokenUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -154,7 +192,7 @@ export class QqTokenSource {
           appId: this.appId,
           clientSecret: this.clientSecret,
         }),
-        signal: AbortSignal.timeout(20_000),
+        signal: combinedSignal,
       });
       const raw = await resp.text();
       if (!resp.ok) {
@@ -233,29 +271,37 @@ export class QqOpenApiClient {
     return true;
   }
 
-  async getToken(): Promise<string> {
-    return this.tokens.getToken();
+  async getToken(signal?: AbortSignal): Promise<string> {
+    return this.tokens.getToken(signal);
   }
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     try {
-      return await this.doRequest<T>(method, path, body);
+      return await this.doRequest<T>(method, path, body, signal);
     } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
       if (err instanceof QqApiError) {
         if (err.isAuthError()) {
           this.tokens.invalidate();
-          return await this.doRequest<T>(method, path, body);
+          return await this.doRequest<T>(method, path, body, signal);
         }
         if (RETRYABLE_PLATFORM_CODES.has(err.code)) {
-          return await this.doRequest<T>(method, path, body);
+          return await this.doRequest<T>(method, path, body, signal);
         }
       }
       throw err;
     }
   }
 
-  private async doRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const token = await this.tokens.getToken();
+  private async doRequest<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const token = await this.tokens.getToken(signal);
     return this.proxyRouter.runWithScope("gateway.qq", async () => {
       const headers: Record<string, string> = {
         Authorization: `QQBot ${token}`,
@@ -268,11 +314,13 @@ export class QqOpenApiClient {
         serialized = JSON.stringify(body);
       }
 
+      const timeoutSignal = AbortSignal.timeout(30_000);
+      const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
       const resp = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
         body: serialized,
-        signal: AbortSignal.timeout(30_000),
+        signal: combinedSignal,
       });
       const raw = await resp.text();
       if (resp.status === 201 || resp.status === 202) {
@@ -302,8 +350,8 @@ export class QqOpenApiClient {
     });
   }
 
-  async getGatewayUrl(): Promise<string> {
-    const res = await this.request<{ url?: string }>("GET", "/gateway");
+  async getGatewayUrl(signal?: AbortSignal): Promise<string> {
+    const res = await this.request<{ url?: string }>("GET", "/gateway", undefined, signal);
     if (!res.url) {
       throw new Error("QQ GET /gateway did not return a WebSocket url");
     }

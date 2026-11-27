@@ -56,6 +56,10 @@ export class ImageGenJobRunner {
     await Promise.allSettled([...this.pendingRuns]);
   }
 
+  ownsTicket(ticketId: string): boolean {
+    return this.activeControllers.has(ticketId);
+  }
+
   async abortTicket(ticketId: string): Promise<string> {
     const row = this.deps.repo.getTicket(ticketId);
     if (!row) {
@@ -65,6 +69,9 @@ export class ImageGenJobRunner {
       return `生图工单 ${ticketId} 已结束（${row.status}）。`;
     }
     const controller = this.activeControllers.get(ticketId);
+    if (!controller && !row.briefTitle.startsWith("绘制图片:")) {
+      return `未找到运行中的生图工单 ${ticketId}`;
+    }
     if (controller) {
       controller.abort(new Error("Image generation cancelled by user"));
     }

@@ -35,7 +35,9 @@ import {
 import { openDatabase } from "./db/client.js";
 import { HatoRepository } from "./db/repo.js";
 import { runSelfConfigAction, type SelfConfigInput } from "./persona/self-config.js";
+import { isSensitiveEnvFilePath } from "./persona/tools.js";
 import { ImageGenJobRunner } from "./persona/image-gen-runner.js";
+import { resolveAuthorizedWorkspacePath } from "./worker/result-normalizer.js";
 import {
   filterPendingAutoArtifacts,
   formatTicketArtifactPromptHint,
@@ -260,6 +262,7 @@ async function main(): Promise<void> {
     kind: "send_env_file";
     channel: ChannelName;
     strictChannel?: boolean;
+    targetId?: string;
     path: string;
     caption?: string;
     text?: string;
@@ -280,13 +283,17 @@ async function main(): Promise<void> {
         message: `Web Console 暂不支持直接发送文件附件，本地路径为: ${payload.path}`,
       };
     }
-    const outbound = payload.strictChannel
-      ? resolveStrictOutboundTarget(payload.channel)
-      : resolveOutboundTarget(payload.channel);
+    const outbound = resolveStrictOutboundTarget(payload.channel);
     if (!outbound?.adapter.sendFile) {
       return {
         ok: false,
-        message: `${payload.channel.toUpperCase()} 网关未就绪或未绑定 owner，无法发送文件: ${payload.path}`,
+        message: `${payload.channel.toUpperCase()} 网关未就绪或未绑定 owner，请重新发起确认后再发送文件: ${payload.path}`,
+      };
+    }
+    if (!payload.targetId || outbound.targetId !== payload.targetId) {
+      return {
+        ok: false,
+        message: `${payload.channel.toUpperCase()} 收件目标不明确或已变更，请重新确认后再发送文件: ${payload.path}`,
       };
     }
     if (payload.text?.trim()) {
@@ -319,9 +326,8 @@ async function main(): Promise<void> {
       if (row.status === "done" || row.status === "failed" || row.status === "cancelled") {
         return { stopped: [], message: `工单 ${ticketId} 已结束（${row.status}）。` };
       }
-      const imgAbort = await imageGenRunner.abortTicket(ticketId);
-      const msg = imgAbort.startsWith("已中止")
-        ? imgAbort
+      const msg = imageGenRunner.ownsTicket(ticketId)
+        ? await imageGenRunner.abortTicket(ticketId)
         : await ticketCoordinator.abortTicket(ticketId);
       return {
         stopped: [{ id: row.id, briefTitle: row.briefTitle }],
@@ -358,6 +364,13 @@ async function main(): Promise<void> {
         message: "Web Console 暂不支持直接发送文件附件，请在 Telegram 或 QQ 渠道触发。",
       };
     }
+    const strictTarget = resolveStrictOutboundTarget(input.channel);
+    if (!strictTarget) {
+      return {
+        ok: false,
+        message: `${input.channel.toUpperCase()} 网关未就绪或未绑定 owner，无法发起敏感文件发送确认。`,
+      };
+    }
     return confirmationService.requestConfirm({
       canonicalUserId: input.canonicalUserId,
       channel: input.channel,
@@ -368,7 +381,8 @@ async function main(): Promise<void> {
       payload: {
         kind: "send_env_file",
         channel: input.channel,
-        strictChannel: input.strictChannel,
+        strictChannel: true,
+        targetId: strictTarget.targetId,
         path: input.path,
         caption: input.caption,
         text: input.text,
@@ -824,9 +838,14 @@ async function main(): Promise<void> {
     };
   };
 
-  const archiveAndResetHotZone = async (uid: string) => {
-    debouncer.discardUser(uid);
-    queuedBatchesByUser.delete(uid);
+  const archiveAndResetHotZone = async (
+    uid: string,
+    options?: { discardPendingInbound?: boolean },
+  ) => {
+    if (options?.discardPendingInbound !== false) {
+      debouncer.discardUser(uid);
+      queuedBatchesByUser.delete(uid);
+    }
     const res = await actorLock.run(uid, async () => {
       compactionManager.resetUser(uid);
       const resetRes = repo.resetWorkingContext(uid);
@@ -863,7 +882,13 @@ async function main(): Promise<void> {
         return undefined;
       },
       clearHotZoneAndArchive: async (canonicalUserId) => {
-        const res = await archiveAndResetHotZone(canonicalUserId);
+        if (
+          debouncer.hasPending(canonicalUserId) ||
+          (queuedBatchesByUser.get(canonicalUserId)?.length ?? 0) > 0
+        ) {
+          return false;
+        }
+        const res = await archiveAndResetHotZone(canonicalUserId, { discardPendingInbound: false });
         return res.clearedHotMessages > 0 || res.hadSummary;
       },
       listActiveUserIds: () => repo.listWorkingMemoryUserIds(),
@@ -1054,6 +1079,7 @@ async function main(): Promise<void> {
 
   bus.on("user_batch", async ({ batch }) => {
     const uid = batch.canonicalUserId;
+    compactionManager.markTurnStarted(uid);
     const queue = queuedBatchesByUser.get(uid) ?? [];
     queue.push(batch);
     queuedBatchesByUser.set(uid, queue);
@@ -1063,6 +1089,7 @@ async function main(): Promise<void> {
     }
 
     await actorLock.run(uid, async () => {
+      try {
       const drained = queuedBatchesByUser.get(uid) ?? [];
       queuedBatchesByUser.delete(uid);
       if (drained.length === 0) return;
@@ -1180,7 +1207,6 @@ async function main(): Promise<void> {
         if (allSentIds.length > 0) {
           repo.updateLatestAssistantPlatformMsgId(uid, mergedBatch.originChannel, allSentIds);
         }
-        compactionManager.recordInteraction(uid);
         memoryCurator.recordInteraction(uid);
         void actorLock.runDetached(() =>
           compactionManager.checkHighWatermark(uid).catch((err) => {
@@ -1189,6 +1215,9 @@ async function main(): Promise<void> {
         );
       } catch (err) {
         logError(mergedBatch.originChannel.toUpperCase(), "outbound send failed after retries", err);
+      }
+      } finally {
+        compactionManager.recordInteraction(uid);
       }
     });
   });
@@ -1368,6 +1397,32 @@ async function main(): Promise<void> {
               logWarn(
                 outbound.channel.toUpperCase(),
                 `failed to send artifact ${artifact.filename}: ${summarizeError(err)}`,
+              );
+            });
+        }
+      }
+      if (deliverFiles && outbound) {
+        for (const sensitive of sensitiveArtifacts) {
+          await confirmationService
+            .requestConfirm({
+              canonicalUserId,
+              channel: outbound.channel,
+              kind: "send_env_file",
+              briefTitle: `确认发送敏感文件: ${sensitive.filename}`,
+              progressNote: "等待主人确认外发敏感 .env 文件",
+              promptText: `工单 ${result.ticket_id} 产出敏感凭据文件：${sensitive.path}（目标通道：${outbound.channel.toUpperCase()}）。请确认是否允许发送该 .env 文件。`,
+              payload: {
+                kind: "send_env_file",
+                channel: outbound.channel,
+                strictChannel: true,
+                targetId: outbound.targetId,
+                path: sensitive.path,
+              },
+            })
+            .catch((err) => {
+              logWarn(
+                outbound.channel.toUpperCase(),
+                `failed to request confirmation for sensitive artifact ${sensitive.filename}: ${summarizeError(err)}`,
               );
             });
         }
@@ -1581,6 +1636,7 @@ async function main(): Promise<void> {
           return;
         }
 
+        compactionManager.markTurnStarted(msg.canonicalUserId);
         debouncer.enqueue(msg);
       },
     });
@@ -1700,6 +1756,7 @@ async function main(): Promise<void> {
           return;
         }
 
+        compactionManager.markTurnStarted(msg.canonicalUserId);
         debouncer.enqueue(msg);
       },
     });
@@ -1729,6 +1786,7 @@ async function main(): Promise<void> {
     getMemoryCurator: () => memoryCurator,
     getMemoryStore: () => memoryStore,
     getTicketCoordinator: () => ticketCoordinator,
+    stopTicket: (uid, ticketId) => stopTickets(uid, ticketId),
     onConfirmAction: (ticketId, approved) =>
       confirmationService.handleConfirmAction(ticketId, approved),
     configMutation,

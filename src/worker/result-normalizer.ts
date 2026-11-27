@@ -1,13 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { WorkerResultSchema, type WorkerResult } from "../dispatch/schema.js";
+import { isSensitiveEnvFilePath } from "../persona/tools.js";
 
 export interface NormalizeExternalCliResultParams {
   ticketId: string;
+  runEpoch?: number;
   workspaceDir: string;
   isHostRepo: boolean;
+  isSharedWorkspace?: boolean;
   beforeFilesSnapshot?: ReadonlySet<string>;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -62,7 +65,28 @@ export function snapshotWorkspaceFiles(workspaceDir: string): Set<string> {
 export function normalizeExternalCliResult(
   params: NormalizeExternalCliResultParams,
 ): WorkerResult {
-  const explicit = tryReadExplicitResultFile(params.ticketId, params.workspaceDir);
+  if (params.confirmRequired) {
+    return {
+      ticket_id: params.ticketId,
+      status: "awaiting_confirm",
+      narration_hint: params.confirmRequired.reason,
+      verbatim_blocks: [],
+      artifacts: [],
+      required_secrets: [],
+      caveats: [],
+      confirm_action: params.confirmRequired.reason,
+      confirm_key: params.confirmRequired.key,
+    };
+  }
+
+  const isSharedWorkspace = params.isSharedWorkspace ?? params.isHostRepo;
+  const explicit = tryReadExplicitResultFile(
+    params.ticketId,
+    params.workspaceDir,
+    params.runEpoch,
+    params.exitCode,
+    isSharedWorkspace,
+  );
   if (explicit) {
     return explicit;
   }
@@ -88,19 +112,6 @@ export function normalizeExternalCliResult(
       artifacts: newFiles,
       required_secrets: [],
       caveats: ["执行超时被中止"],
-    };
-  }
-
-  if (params.confirmRequired) {
-    return {
-      ticket_id: params.ticketId,
-      status: "awaiting_confirm",
-      narration_hint: params.confirmRequired.reason,
-      verbatim_blocks: [],
-      artifacts: [],
-      required_secrets: [],
-      caveats: [],
-      confirm_action: params.confirmRequired.reason,
     };
   }
 
@@ -200,15 +211,107 @@ export function looksLikeNeedsInputQuestion(text: string): boolean {
   return true;
 }
 
-function tryReadExplicitResultFile(ticketId: string, workspaceDir: string): WorkerResult | null {
-  const path = join(workspaceDir, "_hato_result.json");
-  if (!existsSync(path)) return null;
+/**
+ * Resolve `rawPath` inside `workspaceDir` and verify (via `realpathSync` when present)
+ * that it does not escape the authorized workspace via `..`, absolute paths, or symlinks.
+ */
+export function resolveAuthorizedWorkspacePath(
+  rawPath: string,
+  workspaceDir: string,
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const workspaceResolved = resolve(workspaceDir);
+  const candidate = resolve(workspaceResolved, trimmed);
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    return coerceWorkerResult(ticketId, parsed, workspaceDir);
+    const workspaceReal = existsSync(workspaceResolved)
+      ? realpathSync(workspaceResolved)
+      : workspaceResolved;
+    if (existsSync(candidate)) {
+      const targetReal = realpathSync(candidate);
+      const rel = relative(workspaceReal, targetReal);
+      if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+        return null;
+      }
+      return targetReal;
+    }
+    const rel = relative(workspaceResolved, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+      return null;
+    }
+    return candidate;
   } catch {
     return null;
   }
+}
+
+function tryReadExplicitResultFile(
+  ticketId: string,
+  workspaceDir: string,
+  runEpoch?: number,
+  exitCode?: number | null,
+  isSharedWorkspace = false,
+): WorkerResult | null {
+  const safeTicketId = ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
+  const candidates: Array<{ path: string; isShared: boolean }> = [];
+  if (runEpoch !== undefined) {
+    candidates.push({
+      path: join(workspaceDir, `_hato_result.${safeTicketId}.${runEpoch}.json`),
+      isShared: false,
+    });
+  }
+  candidates.push({
+    path: join(workspaceDir, `_hato_result.${safeTicketId}.json`),
+    isShared: false,
+  });
+  candidates.push({
+    path: join(workspaceDir, "_hato_result.json"),
+    isShared: true,
+  });
+
+  for (const { path, isShared } of candidates) {
+    if (!existsSync(path)) continue;
+    try {
+      if (runEpoch !== undefined) {
+        const st = statSync(path);
+        if (st.mtimeMs < runEpoch) {
+          continue;
+        }
+      }
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+      if (
+        runEpoch !== undefined &&
+        typeof parsed.run_epoch === "number" &&
+        parsed.run_epoch !== runEpoch
+      ) {
+        continue;
+      }
+      if (
+        isShared &&
+        runEpoch !== undefined &&
+        isSharedWorkspace &&
+        (typeof parsed.ticket_id !== "string" || parsed.ticket_id.trim() !== ticketId)
+      ) {
+        continue;
+      }
+      const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
+      if (!coerced) continue;
+      if (
+        isShared &&
+        exitCode !== null &&
+        exitCode !== undefined &&
+        exitCode !== 0 &&
+        coerced.status === "done" &&
+        parsed.ticket_id !== ticketId
+      ) {
+        continue;
+      }
+      return coerced;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
 }
 
 function tryParseJsonWorkerResult(
@@ -231,29 +334,44 @@ function coerceWorkerResult(
   raw: Record<string, unknown>,
   workspaceDir?: string,
 ): WorkerResult | null {
+  if (typeof raw.ticket_id === "string" && raw.ticket_id.trim() && raw.ticket_id.trim() !== ticketId) {
+    return null;
+  }
   const rawArtifacts = Array.isArray(raw.artifacts) ? raw.artifacts : [];
-  const normalizedArtifacts = rawArtifacts.map((item) => {
-    if (!item || typeof item !== "object") return item;
-    const rec = item as Record<string, unknown>;
-    const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
-    const resolvedPath =
-      rawPath && workspaceDir ? resolve(workspaceDir, rawPath) : rawPath;
-    const filename =
-      typeof rec.filename === "string" && rec.filename
-        ? rec.filename
-        : resolvedPath.split("/").pop() ?? rawPath;
-    const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
-    const sendAs =
-      rec.send_as === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
-    return {
-      ...rec,
-      path: resolvedPath,
-      filename,
-      send_as: sendAs,
-    };
-  });
+  const normalizedArtifacts = rawArtifacts
+    .map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const rec = item as Record<string, unknown>;
+      const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
+      const resolvedPath = workspaceDir
+        ? resolveAuthorizedWorkspacePath(rawPath, workspaceDir)
+        : rawPath;
+      if (!resolvedPath) {
+        return null;
+      }
+      const filename =
+        typeof rec.filename === "string" && rec.filename
+          ? rec.filename
+          : (rawPath ? basename(rawPath) : "") || resolvedPath.split("/").pop() || rawPath;
+      const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+      const sendAs =
+        rec.send_as === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
+      const isSensitive =
+        isSensitiveEnvFilePath(rawPath) ||
+        isSensitiveEnvFilePath(filename) ||
+        isSensitiveEnvFilePath(resolvedPath);
+      const { sensitive: _ignoredSensitive, ...restRec } = rec;
+      return {
+        ...restRec,
+        path: resolvedPath,
+        filename,
+        send_as: sendAs,
+        ...(isSensitive ? { sensitive: true } : {}),
+      };
+    })
+    .filter((item) => item !== null);
   const candidate: Record<string, unknown> = {
-    ticket_id: typeof raw.ticket_id === "string" && raw.ticket_id ? raw.ticket_id : ticketId,
+    ticket_id: ticketId,
     status: raw.status ?? "done",
     narration_hint: typeof raw.narration_hint === "string" ? raw.narration_hint : "",
     verbatim_blocks: Array.isArray(raw.verbatim_blocks) ? raw.verbatim_blocks : [],
@@ -276,13 +394,20 @@ export function collectNewArtifacts(
   for (const rel of [...after].sort()) {
     if (beforeSnapshot.has(rel)) continue;
     const baseName = rel.split("/").pop() ?? rel;
-    if (IGNORED_ARTIFACT_NAMES.has(baseName)) continue;
+    if (IGNORED_ARTIFACT_NAMES.has(baseName) || /^_hato_result(?:\..+)?\.json$/.test(baseName)) continue;
     const ext = baseName.includes(".") ? `.${baseName.split(".").pop()!.toLowerCase()}` : "";
     if (IGNORED_ARTIFACT_EXTENSIONS.has(ext)) continue;
+    const safePath = resolveAuthorizedWorkspacePath(rel, workspaceDir);
+    if (!safePath) continue;
+    const isSensitive =
+      isSensitiveEnvFilePath(rel) ||
+      isSensitiveEnvFilePath(baseName) ||
+      isSensitiveEnvFilePath(safePath);
     artifacts.push({
-      path: resolve(workspaceDir, rel),
+      path: safePath,
       filename: baseName,
       send_as: IMAGE_EXTENSIONS.has(ext) ? "photo" : "file",
+      ...(isSensitive ? { sensitive: true } : {}),
     });
     if (artifacts.length >= 6) break;
   }

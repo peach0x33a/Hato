@@ -377,10 +377,8 @@ export class BuiltinPiRunner implements ExecutionRunner {
       activeCallStartPerf: null,
       lookedBackTotal: 0,
       lastActiveAt: Date.now(),
-      approvedConfirmKeys: new Set(
-        callbacks?.approvedConfirm
-          ? mandate.confirm_before.map((r) => `rule:${r.trim().toLowerCase()}`)
-          : [],
+      approvedConfirmKeys: new Set<string>(
+        callbacks?.approvedConfirmKey ? [callbacks.approvedConfirmKey] : [],
       ),
     };
 
@@ -470,10 +468,8 @@ export class BuiltinPiRunner implements ExecutionRunner {
       existing.approvedConfirmKeys.add(existing.pendingConfirmKey);
       existing.pendingConfirmKey = undefined;
     }
-    if (callbacks?.approvedConfirm) {
-      for (const rule of mandate.confirm_before) {
-        existing.approvedConfirmKeys.add(`rule:${rule.trim().toLowerCase()}`);
-      }
+    if (callbacks?.approvedConfirmKey) {
+      existing.approvedConfirmKeys.add(callbacks.approvedConfirmKey);
     }
     existing.lastActiveAt = Date.now();
 
@@ -525,6 +521,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
           required_secrets: [],
           caveats: [],
           confirm_action: action,
+          ...(confirmKey ? { confirm_key: confirmKey } : {}),
         };
         state.agent.abort();
       },

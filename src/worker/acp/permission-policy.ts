@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   PermissionOption,
   PermissionOptionKind,
@@ -101,6 +102,29 @@ function matchMcpToolCall(
   return null;
 }
 
+function canonicalizeForHash(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForHash(item));
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    out[key] = canonicalizeForHash((value as Record<string, unknown>)[key]);
+  }
+  return out;
+}
+
+function buildPermissionCallFingerprint(request: RequestPermissionRequest): string {
+  const payload = canonicalizeForHash({
+    kind: request.toolCall.kind ?? "",
+    title: request.toolCall.title ?? "",
+    rawInput: request.toolCall.rawInput ?? null,
+  });
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
+}
+
 /**
  * Evaluate an ACP `session/request_permission` request against Hato's mandate
  * (`confirm_before`, `execution_mode`), Worker MCP tool policies, and configured `permission_preset`.
@@ -116,6 +140,7 @@ export function evaluateAcpPermissionRequest(params: {
   response: RequestPermissionResponse;
   deniedReason?: string;
   confirmRequired?: { key: string; reason: string };
+  consumedConfirmKey?: string;
 } {
   const {
     request,
@@ -127,6 +152,8 @@ export function evaluateAcpPermissionRequest(params: {
   } = params;
   const description = describeToolCall(request);
   const lowerDesc = description.toLowerCase();
+  const callFingerprint = buildPermissionCallFingerprint(request);
+  let consumedConfirmKey: string | undefined;
 
   if (workerMcpPolicies && workerMcpPolicies.length > 0) {
     const matchedMcp = matchMcpToolCall(request, workerMcpPolicies);
@@ -145,7 +172,7 @@ export function evaluateAcpPermissionRequest(params: {
         };
       }
       if (policy.confirmTools.includes(toolName)) {
-        const confirmKey = `mcp:${policy.name}:${toolName}`;
+        const confirmKey = `mcp:${policy.name}:${toolName}:${callFingerprint}`;
         if (!approvedConfirmKeys?.has(confirmKey)) {
           return {
             response: buildDenyResponse(request.options),
@@ -155,6 +182,7 @@ export function evaluateAcpPermissionRequest(params: {
             },
           };
         }
+        consumedConfirmKey = confirmKey;
       }
     }
   }
@@ -162,8 +190,8 @@ export function evaluateAcpPermissionRequest(params: {
   for (const rule of confirmBefore) {
     const trimmed = rule.trim().toLowerCase();
     if (trimmed && lowerDesc.includes(trimmed)) {
-      const confirmKey = `rule:${trimmed}`;
-      if (!approvedConfirmKeys?.has(confirmKey) && !approvedConfirmKeys?.has(rule)) {
+      const confirmKey = `rule:${trimmed}:${callFingerprint}`;
+      if (!approvedConfirmKeys?.has(confirmKey)) {
         return {
           response: buildDenyResponse(request.options),
           confirmRequired: {
@@ -172,19 +200,24 @@ export function evaluateAcpPermissionRequest(params: {
           },
         };
       }
+      consumedConfirmKey = confirmKey;
     }
   }
 
   if (executionMode === "vm_unrestricted" || permissionPreset === "yolo") {
     return {
       response: buildAllowResponse(request.options),
+      ...(consumedConfirmKey ? { consumedConfirmKey } : {}),
     };
   }
 
   const kind = request.toolCall.kind ?? "other";
   if (permissionPreset === "read_only") {
     if (READ_ONLY_TOOL_KINDS.has(kind)) {
-      return { response: buildAllowResponse(request.options) };
+      return {
+        response: buildAllowResponse(request.options),
+        ...(consumedConfirmKey ? { consumedConfirmKey } : {}),
+      };
     }
     if (MUTATING_TOOL_KINDS.has(kind) || kind === "other") {
       return {
@@ -197,5 +230,6 @@ export function evaluateAcpPermissionRequest(params: {
   // auto_safe / follow_host / custom: allow normal workspace operations when confirm_before did not trigger
   return {
     response: buildAllowResponse(request.options),
+    ...(consumedConfirmKey ? { consumedConfirmKey } : {}),
   };
 }

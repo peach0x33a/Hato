@@ -553,8 +553,11 @@ export class QqAdapter implements ChannelAdapter {
   }
 
   private async connectOnce(): Promise<boolean> {
-    const gatewayUrl = await this.client.getGatewayUrl();
-    const token = await this.client.getToken();
+    const abortSignal = this.reconnectAbort?.signal;
+    const gatewayUrl = await this.client.getGatewayUrl(abortSignal);
+    if (this.stopped) return false;
+    const token = await this.client.getToken(abortSignal);
+    if (this.stopped) return false;
     const proxyRes = this.proxyRouter.resolveScope("gateway.qq");
     let proxyUrl: string | undefined;
     if (proxyRes.mode === "proxy") {
@@ -567,6 +570,7 @@ export class QqAdapter implements ChannelAdapter {
         );
       }
     }
+    if (this.stopped) return false;
 
     return await new Promise<boolean>((resolvePromise, rejectPromise) => {
       const ws = new WebSocket(gatewayUrl, (proxyUrl ? { proxy: proxyUrl } : undefined) as any);
@@ -594,6 +598,16 @@ export class QqAdapter implements ChannelAdapter {
         if (err) rejectPromise(err);
         else resolvePromise(ready);
       };
+
+      if (this.stopped) {
+        try {
+          ws.close(1000, "shutdown");
+        } catch {
+          // ignore close errors
+        }
+        finish();
+        return;
+      }
 
       const sendPayload = (payload: QqGatewayPayload) => {
         ws.send(JSON.stringify(payload));
