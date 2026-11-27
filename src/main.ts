@@ -78,6 +78,7 @@ import { StickerService } from "./stickers/service.js";
 import { StickerStore } from "./stickers/store.js";
 import { LiveTraceTracker } from "./stats/live-trace.js";
 import {
+  formatUserFacingTicketFallback,
   formatUserFacingTurnError,
   logError,
   logInfo,
@@ -1293,24 +1294,76 @@ async function main(): Promise<void> {
     const deliveryChannel: ChannelName = outbound ? outbound.channel : "web";
 
     await actorLock.run(canonicalUserId, async () => {
+      const normalizedHint = result.narration_hint.trim();
+      const uniqueCaveats = result.caveats
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0 && !normalizedHint.includes(c));
       const caveatText =
-        result.caveats.length > 0 ? `\n需要注意：${result.caveats.join("；")}` : "";
+        uniqueCaveats.length > 0 ? `\n需要注意：${uniqueCaveats.join("；")}` : "";
       const secretsNote =
         result.required_secrets.length > 0
           ? `\n所需环境变量密钥（勿发聊天窗口，请在 .env 配置）：${result.required_secrets.join(", ")}`
           : "";
       const ticketRow = repo.getTicket(result.ticket_id);
-      const deliverFiles = Boolean(
-        parseWorkerMandate(ticketRow?.mandateJson ?? null)?.deliver_files,
-      );
+      const ticketMandate = parseWorkerMandate(ticketRow?.mandateJson ?? null);
+      const deliverFiles = Boolean(ticketMandate?.deliver_files);
+      const ticketWorkspaceDir = ticketMandate?.workspace_dir;
+      const dedupByRealPath = new Map<
+        string,
+        { artifact: (typeof result.artifacts)[number]; isSensitive: boolean }
+      >();
+      for (const artifact of result.artifacts) {
+        const sensitiveByInput =
+          Boolean(artifact.sensitive) ||
+          isSensitiveEnvFilePath(artifact.path) ||
+          isSensitiveEnvFilePath(artifact.filename);
+        let verifiedPath = artifact.path;
+        if (ticketWorkspaceDir) {
+          const safePath = resolveAuthorizedWorkspacePath(artifact.path, ticketWorkspaceDir);
+          if (!safePath) {
+            logWarn(
+              "DISPATCH",
+              `blocked out-of-workspace artifact for ticket=${result.ticket_id}: ${artifact.path}`,
+            );
+            continue;
+          }
+          verifiedPath = safePath;
+        }
+        const isSensitive = sensitiveByInput || isSensitiveEnvFilePath(verifiedPath);
+        const existing = dedupByRealPath.get(verifiedPath);
+        if (existing) {
+          existing.isSensitive = existing.isSensitive || isSensitive;
+          if (isSensitive && !isSensitiveEnvFilePath(existing.artifact.filename)) {
+            existing.artifact = {
+              ...existing.artifact,
+              filename: isSensitiveEnvFilePath(artifact.filename)
+                ? artifact.filename
+                : basename(artifact.path),
+              sensitive: true,
+            };
+          }
+        } else {
+          dedupByRealPath.set(verifiedPath, {
+            artifact: {
+              ...artifact,
+              path: verifiedPath,
+              ...(isSensitive ? { sensitive: true } : {}),
+            },
+            isSensitive,
+          });
+        }
+      }
+      const verifiedArtifacts = [...dedupByRealPath.values()];
+      const safeArtifacts = verifiedArtifacts.filter((item) => !item.isSensitive).map((item) => item.artifact);
+      const sensitiveArtifacts = verifiedArtifacts.filter((item) => item.isSensitive).map((item) => item.artifact);
       const artifactPartition = partitionTicketArtifacts({
-        artifacts: result.artifacts,
+        artifacts: safeArtifacts,
         canAutoSend: Boolean(
           outbound?.adapter.capabilities.supportsDirectFileUpload && outbound?.adapter.sendFile,
         ),
         deliverFiles,
       });
-      const artifactImages = await loadArtifactImagesForModel(result.artifacts);
+      const artifactImages = await loadArtifactImagesForModel(safeArtifacts);
       const artifactNames = formatTicketArtifactPromptHint(artifactPartition, {
         hasAttachedImages: artifactImages.length > 0,
       });
@@ -1321,10 +1374,13 @@ async function main(): Promise<void> {
       if (narrationKey) {
         narrationSentFilesByTarget.set(narrationKey, sentDuringNarration);
       }
-      const cleanFallbackMessage =
-        result.status === "done"
-          ? `${result.narration_hint}${caveatText}${secretsNote}`.trim() || `后台任务“${briefTitle}”已完成。`
-          : `后台任务“${briefTitle}”未完成（${result.status}）：${result.narration_hint}${caveatText}${secretsNote}`;
+      const cleanFallbackMessage = formatUserFacingTicketFallback({
+        status: result.status,
+        briefTitle,
+        narrationHint: result.narration_hint,
+        caveats: uniqueCaveats,
+        secretsNote,
+      });
       let bubbles: string[];
       try {
         bubbles = await personaRuntime.narrateBackgroundEvent({
@@ -1362,12 +1418,11 @@ async function main(): Promise<void> {
         }
       }
 
-      // Wall 3: only send failure diagnostics or explicit code/diff blocks unprompted;
-      // prose "执行输出详情" reports stay in DB / trace for on-demand inspection via inspect_tickets.
+      // Wall 3: only send explicit code/diff blocks unprompted;
+      // failure diagnostics and prose reports stay in DB / trace for on-demand inspection via inspect_tickets.
       const webVerbatimParts: string[] = [];
       for (const block of result.verbatim_blocks) {
         const shouldAutoEmit =
-          result.status !== "done" ||
           block.format === "code" ||
           block.title.includes("git diff");
         if (!shouldAutoEmit) continue;

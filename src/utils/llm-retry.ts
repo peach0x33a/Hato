@@ -36,6 +36,7 @@ export interface StreamRetryOptions {
   signal?: AbortSignal;
   model?: Pick<Model<Api>, "api" | "provider" | "id">;
   slot?: string;
+  onFirstDelta?: () => void;
   onRetryNotice?: (notice: LlmRetryNotice) => void | Promise<void>;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   randomFn?: () => number;
@@ -53,6 +54,7 @@ const RETRYABLE_PATTERNS = [
   /currently experiencing high demand/i,
   /high demand/i,
   /overloaded|server_busy|servers are currently busy|model is at capacity/i,
+  /internal server error|server_error|upstream stream error/i,
   /rate.?limit|too many requests|try again later/i,
   /service.?(?:is.?)?(?:temporarily.?)?unavailable|bad gateway|gateway timeout/i,
   /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ECONNABORTED|UND_ERR_/i,
@@ -216,21 +218,12 @@ export function streamSimpleWithRetry(
       }
 
       const buffered: AssistantMessageEvent[] = [];
-      let hasEmittedContent = false;
+      let firstDeltaReported = false;
       let retryErrorSummary: string | null = null;
 
       try {
         const inner = await createStream();
         for await (const event of inner) {
-          if (hasEmittedContent) {
-            outer.push(event);
-            if (event.type === "done" || event.type === "error") {
-              outer.end();
-              return;
-            }
-            continue;
-          }
-
           if (event.type === "error") {
             lastErrorMessage = event.error;
             if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(event.error)) {
@@ -258,26 +251,20 @@ export function streamSimpleWithRetry(
             return;
           }
 
-          const hasVisibleContent =
-            (event.type === "text_delta" && event.delta.length > 0) ||
-            event.type === "toolcall_delta" ||
-            event.type === "toolcall_end";
-
-          if (!hasVisibleContent) {
-            buffered.push(event);
-            continue;
+          const hasDelta =
+            (event.type === "text_delta" ||
+              event.type === "thinking_delta" ||
+              event.type === "toolcall_delta") &&
+            event.delta.length > 0;
+          if (hasDelta && !firstDeltaReported) {
+            firstDeltaReported = true;
+            options.onFirstDelta?.();
           }
 
-          hasEmittedContent = true;
-          for (const b of buffered) outer.push(b);
-          outer.push(event);
+          buffered.push(event);
         }
 
         if (retryErrorSummary === null) {
-          if (hasEmittedContent) {
-            outer.end();
-            return;
-          }
           const fallbackMsg =
             lastErrorMessage ??
             buildSyntheticErrorMessage("LLM stream ended unexpectedly without output", "error", options.model);
@@ -299,19 +286,6 @@ export function streamSimpleWithRetry(
           }
         }
       } catch (err) {
-        if (hasEmittedContent) {
-          const msg = buildSyntheticErrorMessage(summarizeError(err), "error", options.model);
-          if (!options.signal?.aborted) {
-            logError(
-              "LLM",
-              `${formatLlmFailureContext(options.slot, options.model)} failed`,
-              err,
-            );
-          }
-          outer.push({ type: "error", reason: "error", error: msg });
-          outer.end(msg);
-          return;
-        }
         if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(err)) {
           retryErrorSummary = summarizeError(err);
         } else {

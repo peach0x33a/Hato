@@ -43,6 +43,40 @@ export const DEFAULT_IMAGE_GEN_TIMEOUT_MS = 300_000;
 export const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 /**
+ * Extracts a concise, readable error string from an Image API HTTP error body
+ * without dumping raw JSON braces or truncating mid-JSON.
+ */
+export function formatImageApiHttpError(status: number, raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: unknown; code?: unknown; type?: unknown } | string;
+        message?: unknown;
+      };
+      const errObj =
+        parsed && typeof parsed.error === "object" && parsed.error !== null ? parsed.error : null;
+      const message =
+        (typeof errObj?.message === "string" && errObj.message.trim()) ||
+        (typeof parsed?.error === "string" && parsed.error.trim()) ||
+        (typeof parsed?.message === "string" && parsed.message.trim()) ||
+        "";
+      const code =
+        (typeof errObj?.code === "string" && errObj.code.trim()) ||
+        (typeof errObj?.type === "string" && errObj.type.trim()) ||
+        "";
+      if (message) {
+        const codePart = code ? ` (${code})` : "";
+        return `Image API HTTP ${status}${codePart}: ${message.slice(0, 300)}`;
+      }
+    } catch {
+      // Fall through to plain-text formatting when body is not valid JSON.
+    }
+  }
+  return `Image API HTTP ${status}: ${trimmed.slice(0, 300)}`;
+}
+
+/**
  * Pick an OpenAI-compatible provider for image generation, preferring `claudeflare`,
  * then the `worker` slot's provider, then the first OpenAI-compatible provider.
  */
@@ -239,7 +273,7 @@ export async function generateOpenAiImage(
         providerSlug: params.providerSlug,
         model,
         files: [],
-        error: `Image API HTTP ${res.status}: ${raw.slice(0, 300)}`,
+        error: formatImageApiHttpError(res.status, raw),
       };
     }
 

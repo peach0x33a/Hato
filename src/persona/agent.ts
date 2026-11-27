@@ -132,6 +132,7 @@ export class PersonaRuntime {
   private readonly googleExplicitCache: GoogleExplicitCacheManager;
   private lastTimeCardSnapshot = "";
   private activeCallStartPerf: number | null = null;
+  private activeCallFirstDeltaPerf: number | null = null;
   private activeBeforeToolHook: ((toolName: string, input: unknown) => Promise<void>) | null = null;
   private activeRetryNoticeHook: ((notice: LlmRetryNotice) => Promise<void>) | null = null;
   private activeTurnRecalledMemories: MemoryRecallItem[] = [];
@@ -336,6 +337,7 @@ export class PersonaRuntime {
         return streamSimpleWithRetry(
           () => {
             this.activeCallStartPerf = performance.now();
+            this.activeCallFirstDeltaPerf = null;
             return this.proxyRouter.runWithScope(`llm-calling.${model.provider}`, () =>
               Promise.resolve(
                 this.modelRegistry.models.streamSimple(model, context, {
@@ -374,6 +376,11 @@ export class PersonaRuntime {
             signal: options?.signal,
             model,
             slot: "PERSONA",
+            onFirstDelta: () => {
+              if (this.activeCallFirstDeltaPerf === null) {
+                this.activeCallFirstDeltaPerf = performance.now();
+              }
+            },
             onRetryNotice: async (notice) => {
               if (/cachedContent/i.test(notice.errorSummary ?? "")) {
                 this.googleExplicitCache.invalidateForModel(model.provider, model.id);
@@ -1590,6 +1597,7 @@ export class PersonaRuntime {
       this.browserRuntime?.setPhotoSender(null);
       telemetry.unsubscribe();
       this.activeCallStartPerf = null;
+      this.activeCallFirstDeltaPerf = null;
       this.activeTurnRecalledMemories = [];
       this.turnDispatchedTicketIds.clear();
       this.resetTurnCounters();
@@ -1973,6 +1981,7 @@ export class PersonaRuntime {
       this.browserRuntime?.setPhotoSender(null);
       this.activeTurnTailPinnedOnMessage = false;
       this.activeCallStartPerf = null;
+      this.activeCallFirstDeltaPerf = null;
       if (!promptErr && !this.agent.state.errorMessage && this.activeTurnEphemeralTail) {
         this.lastCompletedEphemeralTail = this.activeTurnEphemeralTail;
       }
@@ -2026,8 +2035,22 @@ export class PersonaRuntime {
         // Ignore trace persistence failures on background narration errors.
       }
       this.turnPendingExecutedEvents = [];
+      if (params.fallbackToSummary === false) {
+        this.refreshTranscriptFromDb();
+        return [];
+      }
+      const fallbackText = (params.fallbackMessage ?? params.eventSummary).trim();
+      if (fallbackText) {
+        this.repo.appendRawMessage({
+          canonicalUserId: params.canonicalUserId,
+          channel: params.channel,
+          role: "assistant",
+          content: fallbackText,
+          createdAt: Date.now(),
+        });
+      }
       this.refreshTranscriptFromDb();
-      return params.fallbackToSummary === false ? [] : [params.fallbackMessage ?? params.eventSummary];
+      return fallbackText ? [fallbackText] : [];
     }
 
     const { turnFirstDeltaPerf, totalDecodeMs } = telemetry.getTiming();
@@ -2235,15 +2258,17 @@ export class PersonaRuntime {
         const nowPerf = performance.now();
         const callStart = this.activeCallStartPerf ?? msgStartPerf;
         const callTotalMs = Math.max(1, Math.round(nowPerf - callStart));
-        if (turnFirstDeltaPerf === null) turnFirstDeltaPerf = nowPerf;
+        const effectiveFirstDelta = this.activeCallFirstDeltaPerf ?? msgFirstDeltaPerf;
+        if (turnFirstDeltaPerf === null) turnFirstDeltaPerf = effectiveFirstDelta ?? nowPerf;
         const callTtftMs =
-          msgFirstDeltaPerf !== null ? Math.max(0, Math.round(msgFirstDeltaPerf - callStart)) : callTotalMs;
+          effectiveFirstDelta !== null ? Math.max(0, Math.round(effectiveFirstDelta - callStart)) : callTotalMs;
         const callDecodeMs =
-          msgFirstDeltaPerf !== null ? Math.max(1, nowPerf - msgFirstDeltaPerf) : undefined;
+          effectiveFirstDelta !== null ? Math.max(1, nowPerf - effectiveFirstDelta) : undefined;
         if (callDecodeMs !== undefined) {
           totalDecodeMs += callDecodeMs;
         }
         this.activeCallStartPerf = null;
+        this.activeCallFirstDeltaPerf = null;
         msgFirstDeltaPerf = null;
 
         const msgTools = msg.content

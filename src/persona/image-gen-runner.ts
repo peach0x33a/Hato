@@ -228,7 +228,7 @@ export class ImageGenJobRunner {
               verbatim_blocks: [],
               artifacts: [],
               required_secrets: [],
-              caveats: gen.error ? [gen.error] : [],
+              caveats: [],
               trace: {
                 provider: gen.providerSlug,
                 modelId: gen.model,

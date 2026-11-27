@@ -10,8 +10,10 @@ import {
   buildImagesGenerationsUrl,
   DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS,
   DEFAULT_IMAGE_GEN_TIMEOUT_MS,
+  formatImageApiHttpError,
   generateOpenAiImage,
 } from "../src/media/image-gen.js";
+import { formatUserFacingTicketFallback } from "../src/utils/logger.js";
 
 describe("OpenAI-compatible image_gen", () => {
   it("uses relaxed default generation and download timeouts", () => {
@@ -263,4 +265,73 @@ test("generateOpenAiImage retries transient 503 and socket errors but fails fast
     server.close();
     rmSync(workspaceDir, { recursive: true, force: true });
   }
+});
+
+describe("Image API & ticket fallback formatting", () => {
+  it("extracts readable message and code from Image API JSON errors without raw JSON braces", () => {
+    const raw = JSON.stringify({
+      error: {
+        message:
+          "Your request was rejected by the safety system. safety_violations=[sexual].",
+        type: "image_generation_user_error",
+        param: "",
+        code: "moderation_blocked",
+      },
+    });
+    const formatted = formatImageApiHttpError(400, raw);
+    assert.equal(
+      formatted,
+      "Image API HTTP 400 (moderation_blocked): Your request was rejected by the safety system. safety_violations=[sexual].",
+    );
+    assert.doesNotMatch(formatted, /\{|\}/);
+  });
+
+  it("maps ticket failures to friendly Chinese fallback messages without leaking raw errors", () => {
+    const moderationFallback = formatUserFacingTicketFallback({
+      status: "failed",
+      briefTitle: "绘制图片: Japanese anime watercolor illust",
+      narrationHint:
+        "图片生成失败 (gpt-image-2): Image API HTTP 400 (moderation_blocked): Your request was rejected by the safety system. safety_violations=[sexual].",
+      caveats: [],
+    });
+    assert.match(moderationFallback, /安全审核限制/);
+    assert.doesNotMatch(moderationFallback, /Image API HTTP|moderation_blocked|Japanese anime|\{/);
+
+    const timeoutFallback = formatUserFacingTicketFallback({
+      status: "timeout",
+      briefTitle: "运行脚本",
+      narrationHint: "worker timed out after 120s",
+    });
+    assert.match(timeoutFallback, /超时/);
+
+    const cancelledFallback = formatUserFacingTicketFallback({
+      status: "cancelled",
+      briefTitle: "运行脚本",
+      narrationHint: "cancelled by user",
+    });
+    assert.match(cancelledFallback, /取消/);
+
+    const upstreamFallback = formatUserFacingTicketFallback({
+      status: "failed",
+      briefTitle: "查询数据",
+      narrationHint: "503 UNAVAILABLE",
+    });
+    assert.match(upstreamFallback, /上游服务繁忙或异常/);
+
+    const genericFallback = formatUserFacingTicketFallback({
+      status: "failed",
+      briefTitle: "执行命令",
+      narrationHint: "Exit code 1: ENOENT",
+    });
+    assert.match(genericFallback, /没有顺利完成/);
+    assert.doesNotMatch(genericFallback, /ENOENT|Exit code/);
+
+    const doneFallback = formatUserFacingTicketFallback({
+      status: "done",
+      briefTitle: "生成图片",
+      narrationHint: "已完成图片生成",
+      caveats: ["已完成图片生成", "注意查收"],
+    });
+    assert.equal(doneFallback, "已完成图片生成\n需要注意：注意查收");
+  });
 });

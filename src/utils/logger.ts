@@ -374,6 +374,52 @@ export function formatUserFacingTurnError(err: unknown): string {
 }
 
 /**
+ * Formats a background ticket result into a clean, user-facing fallback message
+ * when persona narration fails, never leaking raw JSON/stack traces or English prompt dumps.
+ */
+export function formatUserFacingTicketFallback(params: {
+  status: string;
+  briefTitle: string;
+  narrationHint?: string;
+  caveats?: string[];
+  secretsNote?: string;
+}): string {
+  const hint = (params.narrationHint ?? "").trim();
+  const uniqueCaveats = (params.caveats ?? [])
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0 && !hint.includes(c));
+  const caveatText = uniqueCaveats.length > 0 ? `\n需要注意：${uniqueCaveats.join("；")}` : "";
+  const secretsNote = params.secretsNote ?? "";
+
+  if (params.status === "done") {
+    return `${hint}${caveatText}${secretsNote}`.trim() || "后台任务已完成～";
+  }
+
+  const combined = `${hint}\n${uniqueCaveats.join("\n")}`;
+  if (
+    /moderation_blocked|safety system|safety_violations|content_policy_violation|PROHIBITED_CONTENT|\bSAFETY\b/i.test(
+      combined,
+    )
+  ) {
+    return "刚才的生成内容触发了接口的安全审核限制，没能顺利完成，可以换个更含蓄一点的描述再试试～";
+  }
+  if (params.status === "cancelled" || /cancelled|aborted|已取消/i.test(combined)) {
+    return "这个后台任务已经取消啦～";
+  }
+  if (params.status === "timeout" || /timed? out|timeout|超时/i.test(combined)) {
+    return "刚才的后台任务执行超时了，没有顺利完成，需要我再试一次吗？";
+  }
+  if (
+    /\b(429|500|502|503|504)\b|rate.?limit|too many requests|quota|overloaded|UNAVAILABLE|upstream|server_error/i.test(
+      combined,
+    )
+  ) {
+    return "刚才的后台任务暂时没能完成（上游服务繁忙或异常），稍后可以再试一次～";
+  }
+  return "刚才的后台任务没有顺利完成，我这边整理汇报时也临时出了点状况；你可以直接问我具体原因，或者让我重新跑一次～";
+}
+
+/**
  * Writes an error log line with a concise, redacted single-line error summary to stderr.
  */
 export function logError(

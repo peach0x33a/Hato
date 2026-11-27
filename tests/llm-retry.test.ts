@@ -426,3 +426,108 @@ test("streamSimpleWithRetry logs non-retryable errors to runtime ERR logs but do
   assert.equal(abortedRes.stopReason, "aborted");
   assert.equal(getRuntimeLogs({ category: "ERR", scope: "LLM" }).length, 0);
 });
+
+test("streamSimpleWithRetry retries mid-stream server_error after text_delta without leaking partial text", async () => {
+  let calls = 0;
+  let firstDeltaCalls = 0;
+
+  const stream = streamSimpleWithRetry(
+    () => {
+      calls++;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const partial = makeAssistantMessage();
+        s.push({ type: "start", partial });
+        if (calls === 1) {
+          s.push({ type: "text_start", contentIndex: 0, partial });
+          s.push({ type: "text_delta", contentIndex: 0, delta: "被审核挡了一下，", partial });
+          s.push({
+            type: "error",
+            reason: "error",
+            error: makeAssistantMessage({
+              stopReason: "error",
+              errorMessage:
+                "upstream stream error: cc stream error: map[message:Internal server error. Please retry your request. type:server_error]",
+            }),
+          });
+        } else {
+          const okMsg = makeAssistantMessage({
+            stopReason: "stop",
+            content: [{ type: "text", text: "重新帮你画好啦～" }],
+          });
+          s.push({ type: "text_start", contentIndex: 0, partial: okMsg });
+          s.push({ type: "text_delta", contentIndex: 0, delta: "重新帮你画好啦～", partial: okMsg });
+          s.push({ type: "text_end", contentIndex: 0, content: "重新帮你画好啦～", partial: okMsg });
+          s.push({ type: "done", reason: "stop", message: okMsg });
+        }
+        s.end();
+      });
+      return s;
+    },
+    {
+      policy: { initialDelayMs: 1, jitter: false },
+      onFirstDelta: () => {
+        firstDeltaCalls++;
+      },
+      sleepFn: async () => {},
+    },
+  );
+
+  const events: AssistantMessageEvent[] = [];
+  for await (const ev of stream) {
+    events.push(ev);
+  }
+  const finalMsg = await stream.result();
+
+  assert.equal(calls, 2);
+  assert.equal(firstDeltaCalls, 2);
+  assert.equal(finalMsg.stopReason, "stop");
+  const textDeltas = events
+    .filter((e): e is Extract<AssistantMessageEvent, { type: "text_delta" }> => e.type === "text_delta")
+    .map((e) => e.delta);
+  assert.deepEqual(textDeltas, ["重新帮你画好啦～"]);
+  assert.equal(events.filter((e) => e.type === "error").length, 0);
+});
+
+test("streamSimpleWithRetry logs ERR and surfaces final error when mid-stream errors exhaust maxRetries", async () => {
+  clearRuntimeLogs();
+  let calls = 0;
+
+  const stream = streamSimpleWithRetry(
+    () => {
+      calls++;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const partial = makeAssistantMessage();
+        s.push({ type: "start", partial });
+        s.push({ type: "text_start", contentIndex: 0, partial });
+        s.push({ type: "text_delta", contentIndex: 0, delta: "半截内容", partial });
+        s.push({
+          type: "error",
+          reason: "error",
+          error: makeAssistantMessage({
+            stopReason: "error",
+            errorMessage:
+              "upstream stream error: cc stream error: map[message:Internal server error. Please retry your request. type:server_error]",
+          }),
+        });
+        s.end();
+      });
+      return s;
+    },
+    {
+      policy: { maxRetries: 2, initialDelayMs: 1, jitter: false },
+      slot: "PERSONA",
+      sleepFn: async () => {},
+    },
+  );
+
+  const finalMsg = await stream.result();
+  assert.equal(calls, 3); // 1 initial + 2 retries
+  assert.equal(finalMsg.stopReason, "error");
+  assert.ok(finalMsg.errorMessage?.includes("Internal server error"));
+
+  const errLogs = getRuntimeLogs({ category: "ERR", scope: "LLM" });
+  assert.equal(errLogs.length, 1);
+  assert.ok(errLogs[0]?.message.includes("[PERSONA]"));
+});
