@@ -44,7 +44,7 @@ import {
   loadArtifactImagesForModel,
   partitionTicketArtifacts,
 } from "./dispatch/artifact-delivery.js";
-import { TicketCoordinator } from "./dispatch/coordinator.js";
+import { formatBulkStopMessage, TicketCoordinator } from "./dispatch/coordinator.js";
 import { ProactiveCareScheduler } from "./dispatch/proactive-care.js";
 import { ScriptScheduler } from "./dispatch/script-scheduler.js";
 import { cleanupExpiredWorkspaces } from "./dispatch/workspace-gc.js";
@@ -238,8 +238,8 @@ async function main(): Promise<void> {
   confirmationService = new ConfirmationService({
     repo,
     bus,
-    onFallbackConfirm: (ticketId, approved, confirmToken) =>
-      ticketCoordinator.handleConfirmAction(ticketId, approved, confirmToken),
+    onFallbackConfirm: (ticketId, approved, tokenOrOptions) =>
+      ticketCoordinator.handleConfirmAction(ticketId, approved, tokenOrOptions),
   });
   confirmationService.registerHandler<{
     kind: "self_config";
@@ -323,7 +323,11 @@ async function main(): Promise<void> {
   const stopTickets = async (
     canonicalUserId: string,
     ticketId?: string,
-  ): Promise<{ stopped: Array<{ id: string; briefTitle: string }>; message: string }> => {
+  ): Promise<{
+    stopped: Array<{ id: string; briefTitle: string }>;
+    nonCancellable?: Array<{ id: string; briefTitle: string; message: string }>;
+    message: string;
+  }> => {
     if (ticketId) {
       const row = repo.getTicket(ticketId);
       if (!row) {
@@ -332,32 +336,42 @@ async function main(): Promise<void> {
       if (row.status === "done" || row.status === "failed" || row.status === "cancelled") {
         return { stopped: [], message: `工单 ${ticketId} 已结束（${row.status}）。` };
       }
-      const msg = imageGenRunner.ownsTicket(ticketId)
-        ? await imageGenRunner.abortTicket(ticketId)
-        : await ticketCoordinator.abortTicket(ticketId);
+      if (imageGenRunner.ownsTicket(ticketId)) {
+        const msg = await imageGenRunner.abortTicket(ticketId);
+        return {
+          stopped: [{ id: row.id, briefTitle: row.briefTitle }],
+          message: msg,
+        };
+      }
+      const res = await ticketCoordinator.abortTicketDetailed(ticketId);
       return {
-        stopped: [{ id: row.id, briefTitle: row.briefTitle }],
-        message: msg,
+        stopped: res.outcome === "stopped" ? [{ id: row.id, briefTitle: row.briefTitle }] : [],
+        ...(res.outcome === "non_cancellable"
+          ? { nonCancellable: [{ id: row.id, briefTitle: row.briefTitle, message: res.message }] }
+          : {}),
+        message: res.message,
       };
     }
-    const [imgStopped, coordStopped] = await Promise.all([
+    const [imgStopped, coordRes] = await Promise.all([
       imageGenRunner.abortActiveForUser(canonicalUserId),
-      ticketCoordinator.abortActiveForUser(canonicalUserId),
+      ticketCoordinator.abortActiveForUserDetailed(canonicalUserId),
     ]);
     const abortedPersonaTurn = personaRuntime.abortActiveTurn(canonicalUserId);
     const dedup = new Map<string, { id: string; briefTitle: string }>();
-    for (const item of [...imgStopped, ...coordStopped]) {
+    for (const item of [...imgStopped, ...coordRes.stopped]) {
       dedup.set(item.id, item);
     }
     if (abortedPersonaTurn) {
       dedup.set("persona_turn", { id: "persona_turn", briefTitle: "当前主脑回复/工具调用" });
     }
     const stopped = [...dedup.values()];
-    const message =
-      stopped.length === 0
-        ? "当前没有运行中的后台任务。"
-        : `已停止 ${stopped.length} 个后台任务：${stopped.map((t) => `${t.id} (${t.briefTitle})`).join("、")}`;
-    return { stopped, message };
+    const nonCancellable = coordRes.nonCancellable;
+    const message = formatBulkStopMessage(stopped, nonCancellable);
+    return {
+      stopped,
+      ...(nonCancellable.length > 0 ? { nonCancellable } : {}),
+      message,
+    };
   };
 
   personaRuntime.setDelegateHandler((input) => ticketCoordinator.enqueueDelegation(input));
@@ -1615,8 +1629,11 @@ async function main(): Promise<void> {
       config: hatoConfig,
       botToken,
       proxyRouter,
-      onConfirmAction: (ticketId, approved, _platformUserId, confirmToken) =>
-        confirmationService.handleConfirmAction(ticketId, approved, confirmToken),
+      onConfirmAction: (ticketId, approved, _platformUserId, confirmToken, options) =>
+        confirmationService.handleConfirmAction(ticketId, approved, {
+          confirmToken,
+          requireConfirmToken: options?.requireConfirmToken ?? true,
+        }),
       onClaimHome: async ({ platformUserId, code, username }) => {
         const currentHome = resolvePlatformHomeBinding("tg", hatoConfig, repo);
         if (currentHome.bound) {
@@ -1859,8 +1876,11 @@ async function main(): Promise<void> {
     getMemoryStore: () => memoryStore,
     getTicketCoordinator: () => ticketCoordinator,
     stopTicket: (uid, ticketId) => stopTickets(uid, ticketId),
-    onConfirmAction: (ticketId, approved, confirmToken) =>
-      confirmationService.handleConfirmAction(ticketId, approved, confirmToken),
+    onConfirmAction: (ticketId, approved, confirmToken, options) =>
+      confirmationService.handleConfirmAction(ticketId, approved, {
+        confirmToken,
+        requireConfirmToken: options?.requireConfirmToken ?? true,
+      }),
     configMutation,
     getLiveTraceTracker: () => liveTraceTracker,
     getActorLock: () => actorLock,

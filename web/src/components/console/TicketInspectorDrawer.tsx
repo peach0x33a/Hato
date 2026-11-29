@@ -249,7 +249,7 @@ export interface TicketInspectorDrawerProps {
   activeTickets: TicketSummary[];
   onSelectTicket: (ticketId: string) => void;
   onClose: () => void;
-  onConfirmTicket: (ticketId: string, approved: boolean) => Promise<void>;
+  onConfirmTicket: (ticketId: string, approved: boolean, confirmToken?: string) => Promise<void>;
   onTicketMutated: () => Promise<void>;
   onToast: (opts: {
     title: string;
@@ -410,7 +410,7 @@ export function TicketInspectorDrawer({
     if (!ticket) return;
     setActionBusy(true);
     try {
-      await onConfirmTicket(ticket.id, approved);
+      await onConfirmTicket(ticket.id, approved, ticket.confirmToken);
     } finally {
       setActionBusy(false);
     }
@@ -681,7 +681,7 @@ export function TicketInspectorDrawer({
                 {ticket?.status === "awaiting_confirm" ? (
                   <>
                     <span className="text-xs text-muted-foreground">
-                      该任务请求确认高危操作，请核对上方执行记录后选择：
+                      {ticket?.confirmPrompt || "该任务请求确认高危操作，请核对上方执行记录后选择："}
                     </span>
                     <div className="flex items-center gap-2">
                       <Button

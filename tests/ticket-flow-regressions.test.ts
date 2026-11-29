@@ -4,14 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { EventBus } from "../src/bus/actor-bus.js";
-import type { WorkerExecutionDispatcher } from "../src/contracts/worker.js";
+import type {
+  TicketLiveMetaUpdate,
+  WorkerExecutionDispatcher,
+} from "../src/contracts/worker.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { partitionTicketArtifacts } from "../src/dispatch/artifact-delivery.js";
-import { TicketCoordinator } from "../src/dispatch/coordinator.js";
+import {
+  formatBulkStopMessage,
+  TicketCoordinator,
+} from "../src/dispatch/coordinator.js";
 import type { NeutralRouter } from "../src/dispatch/router.js";
 import { parseWorkerMandate, type RouterDecision, type WorkerResult } from "../src/dispatch/schema.js";
 import {
+  buildTicketSummaryView,
   ConfirmationService,
   parseConfirmTokenFromResultJson,
 } from "../src/gateway/confirmation.js";
@@ -877,6 +884,271 @@ test("Issue P2: abortTicket respects non-cancellable and cancellable generic con
     assert.match(cancelConfirmReply, /已取消工单/);
     assert.doesNotMatch(cancelConfirmReply, /已确认并执行/);
     assert.equal(repo.getTicket(cancelReq.ticketId)?.status, "cancelled");
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Round-3 P1: drawer/button confirm requires current token on both approve and cancel, while QQ text confirm still works", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-confirm-r3-p1-"));
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.workspaces_dir = tempDir;
+
+    let resumeCount = 0;
+    const liveUpdates: TicketLiveMetaUpdate[] = [];
+
+    const router = {
+      classifyInbound: async () => ({ action: "new_task" }),
+      routeDelegation: async (): Promise<RouterDecision> => ({
+        action: "dispatch",
+        backend: "builtin-pi",
+        brief_title: "两轮确认工单",
+        context_range: { from_msg_id: null, to_msg_id: null },
+        mandate: {
+          goal: "do two-round confirm",
+          context: "",
+          constraints: [],
+          allowed_tools: ["read"],
+          deliverables: [],
+          workspace_dir: tempDir,
+          timeout_sec: 30,
+        },
+        ack_message: "已派发",
+      }),
+    } as unknown as NeutralRouter;
+
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async (ticket): Promise<WorkerResult> => ({
+        ticket_id: ticket.ticketId,
+        status: "awaiting_confirm",
+        narration_hint: "round 1 confirm",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+        confirm_action: "执行第一轮高危操作",
+      }),
+      resume: async (ticket): Promise<WorkerResult> => {
+        resumeCount += 1;
+        if (resumeCount === 1) {
+          return {
+            ticket_id: ticket.ticketId,
+            status: "awaiting_confirm",
+            narration_hint: "round 2 confirm",
+            verbatim_blocks: [],
+            artifacts: [],
+            required_secrets: [],
+            caveats: [],
+            confirm_action: "执行第二轮高危操作",
+          };
+        }
+        return {
+          ticket_id: ticket.ticketId,
+          status: "done",
+          narration_hint: "all done",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [],
+        };
+      },
+      abort: async () => undefined,
+      abortAll: async () => undefined,
+    };
+
+    let coordinator!: TicketCoordinator;
+    const confirmationService = new ConfirmationService({
+      repo,
+      bus,
+      onFallbackConfirm: (ticketId, approved, tokenOrOpts) =>
+        coordinator.handleConfirmAction(ticketId, approved, tokenOrOpts),
+    });
+
+    coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+      activitySink: {
+        emitTicketUpdate: (u) => {
+          liveUpdates.push(u);
+        },
+      },
+      onAbortGenericConfirm: (ticketId) => confirmationService.abortTicket(ticketId),
+    });
+
+    const { ticketId } = coordinator.enqueueDelegation({
+      canonicalUserId: "owner",
+      originChannel: "web",
+      hint: "两轮确认测试",
+    });
+    await coordinator.waitForIdle();
+
+    const round1Row = repo.getTicket(ticketId)!;
+    assert.equal(round1Row.status, "awaiting_confirm");
+    const token1 = parseConfirmTokenFromResultJson(round1Row.resultJson);
+    assert.ok(token1);
+    const round1View = buildTicketSummaryView(round1Row);
+    assert.equal(round1View.confirmToken, token1);
+    assert.equal(round1View.confirmPrompt, "执行第一轮高危操作");
+    assert.equal(liveUpdates.at(-1)?.confirmToken, token1);
+
+    // Advance to round 2 via window 1 with token1
+    const r1Approve = await confirmationService.handleConfirmAction(ticketId, true, {
+      confirmToken: token1,
+      requireConfirmToken: true,
+    });
+    assert.match(r1Approve, /已确认执行工单/);
+    await coordinator.waitForIdle();
+
+    const round2Row = repo.getTicket(ticketId)!;
+    assert.equal(round2Row.status, "awaiting_confirm");
+    const token2 = parseConfirmTokenFromResultJson(round2Row.resultJson);
+    assert.ok(token2);
+    assert.notEqual(token2, token1);
+    assert.equal(liveUpdates.at(-1)?.confirmToken, token2);
+
+    // Window 2 stale approve & cancel with token1 must both fail without mutating round 2
+    for (const approved of [true, false]) {
+      const staleRes = await confirmationService.handleConfirmAction(ticketId, approved, {
+        confirmToken: token1,
+        requireConfirmToken: true,
+      });
+      assert.equal(staleRes, "该确认按钮已过期，请使用最新确认消息中的按钮。");
+      assert.equal(repo.getTicket(ticketId)?.status, "awaiting_confirm");
+      assert.equal(parseConfirmTokenFromResultJson(repo.getTicket(ticketId)?.resultJson), token2);
+    }
+
+    // Missing-token button (stale drawer or legacy 3-part TG button) must also fail on both approve and cancel
+    for (const approved of [true, false]) {
+      const missingRes = await confirmationService.handleConfirmAction(ticketId, approved, {
+        requireConfirmToken: true,
+      });
+      assert.equal(missingRes, "该确认按钮已过期，请使用最新确认消息中的按钮。");
+      assert.equal(repo.getTicket(ticketId)?.status, "awaiting_confirm");
+      assert.equal(parseConfirmTokenFromResultJson(repo.getTicket(ticketId)?.resultJson), token2);
+    }
+
+    // Direct repo atomic guard rejects stale expectedResultJson
+    assert.equal(
+      repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "cancelled",
+        expectedResultJson: round1Row.resultJson ?? null,
+      }),
+      null,
+    );
+
+    // QQ text confirmation `确认 <id>` still works against round 2 without requiring token
+    const textRes = await confirmationService.tryHandleConfirmText("owner", `确认 ${ticketId}`);
+    assert.equal(textRes.handled, true);
+    assert.match(textRes.reply ?? "", /已确认执行工单/);
+    await coordinator.waitForIdle();
+    assert.equal(repo.getTicket(ticketId)?.status, "done");
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Round-3 P2: bulk abortActiveForUserDetailed excludes non_cancellable generic confirms from stopped list", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    const atomicStarted = createDeferred<void>();
+    const atomicGate = createDeferred<{ ok: boolean; message: string }>();
+
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async (ticket): Promise<WorkerResult> => ({
+        ticket_id: ticket.ticketId,
+        status: "done",
+        narration_hint: "done",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+      }),
+      resume: async (ticket): Promise<WorkerResult> => ({
+        ticket_id: ticket.ticketId,
+        status: "done",
+        narration_hint: "done",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+      }),
+      abort: async () => undefined,
+      abortAll: async () => undefined,
+    };
+
+    const confirmationService = new ConfirmationService({ repo, bus });
+    confirmationService.registerHandler<{ op: string }>(
+      "atomic_op",
+      async () => {
+        atomicStarted.resolve();
+        return atomicGate.promise;
+      },
+      { cancellable: false },
+    );
+
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router: {} as NeutralRouter,
+      dispatcher,
+      bus,
+      onAbortGenericConfirm: (ticketId) => confirmationService.abortTicket(ticketId),
+    });
+
+    // 1) Cancellable running worker ticket
+    repo.createTicket({
+      id: "t_cancellable_worker",
+      canonicalUserId: "owner",
+      status: "running",
+      backend: "builtin-pi",
+      briefTitle: "可取消后台任务",
+      originChannel: "web",
+    });
+
+    // 2) Non-cancellable executing generic confirmation ticket
+    const atomicReq = await confirmationService.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "web",
+      kind: "atomic_op",
+      briefTitle: "不可取消配置变更",
+      progressNote: "waiting",
+      promptText: "apply atomic?",
+      payload: { op: "config" },
+    });
+    const confirmPromise = confirmationService.handleConfirmAction(
+      atomicReq.ticketId,
+      true,
+      atomicReq.confirmToken,
+    );
+    await atomicStarted.promise;
+
+    const bulkRes = await coordinator.abortActiveForUserDetailed("owner");
+    assert.deepEqual(bulkRes.stopped, [
+      { id: "t_cancellable_worker", briefTitle: "可取消后台任务" },
+    ]);
+    assert.equal(bulkRes.nonCancellable.length, 1);
+    assert.equal(bulkRes.nonCancellable[0]?.id, atomicReq.ticketId);
+
+    const summaryMsg = formatBulkStopMessage(bulkRes.stopped, bulkRes.nonCancellable);
+    assert.match(summaryMsg, /已停止 1 个后台任务：t_cancellable_worker/);
+    assert.match(summaryMsg, /另有 1 个任务已进入不可取消的确认执行阶段/);
+
+    assert.equal(repo.getTicket("t_cancellable_worker")?.status, "cancelled");
+    assert.equal(repo.getTicket(atomicReq.ticketId)?.status, "running");
+
+    atomicGate.resolve({ ok: true, message: "applied" });
+    await confirmPromise;
+    assert.equal(repo.getTicket(atomicReq.ticketId)?.status, "done");
   } finally {
     dbHandle.close();
   }

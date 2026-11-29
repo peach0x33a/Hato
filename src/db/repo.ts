@@ -1098,6 +1098,7 @@ export class HatoRepository {
       fromStatuses: readonly string[];
       toStatus: string;
       canonicalUserId?: string;
+      expectedResultJson?: string | null;
       patch?: Partial<{
         backend: string;
         briefTitle: string;
@@ -1121,6 +1122,13 @@ export class HatoRepository {
     ];
     if (params.canonicalUserId !== undefined) {
       conditions.push(eq(tickets.canonicalUserId, params.canonicalUserId));
+    }
+    if (params.expectedResultJson !== undefined) {
+      conditions.push(
+        params.expectedResultJson === null
+          ? isNull(tickets.resultJson)
+          : eq(tickets.resultJson, params.expectedResultJson),
+      );
     }
     return (
       this.db

@@ -51,6 +51,8 @@ export interface WorkerTicketMetaUpdate {
   originChannel: string;
   progressNote: string | null;
   workspaceDir?: string;
+  confirmToken?: string;
+  confirmPrompt?: string;
   createdAt: number;
   updatedAt: number;
 }

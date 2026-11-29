@@ -113,6 +113,35 @@ test("ConfirmationService dispatches registered handlers, handles cancel, and fa
     const res3 = await service.handleConfirmAction("t_worker_1", true);
     assert.equal(res3, "worker:t_worker_1:true");
     assert.deepEqual(fallbackCalls, [{ ticketId: "t_worker_1", approved: true }]);
+
+    // Button-mode confirm (requireConfirmToken: true) rejects missing or mismatched token
+    const req3 = await service.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "web",
+      kind: "custom_op",
+      briefTitle: "op3",
+      progressNote: "waiting",
+      promptText: "confirm op3?",
+      payload: { value: "strict" },
+    });
+    const missingTokenRes = await service.handleConfirmAction(req3.ticketId, true, {
+      requireConfirmToken: true,
+    });
+    assert.equal(missingTokenRes, "该确认按钮已过期，请使用最新确认消息中的按钮。");
+    assert.equal(repo.getTicket(req3.ticketId)?.status, "awaiting_confirm");
+
+    const wrongTokenCancel = await service.handleConfirmAction(req3.ticketId, false, {
+      confirmToken: "bad_tok",
+      requireConfirmToken: true,
+    });
+    assert.equal(wrongTokenCancel, "该确认按钮已过期，请使用最新确认消息中的按钮。");
+    assert.equal(repo.getTicket(req3.ticketId)?.status, "awaiting_confirm");
+
+    // Text confirm still works without token
+    const textRes = await service.tryHandleConfirmText("owner", `确认 ${req3.ticketId}`);
+    assert.equal(textRes.handled, true);
+    assert.match(textRes.reply ?? "", /已确认并执行：applied strict/);
+    assert.equal(repo.getTicket(req3.ticketId)?.status, "done");
   } finally {
     dbHandle.close();
   }

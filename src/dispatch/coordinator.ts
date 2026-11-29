@@ -13,7 +13,12 @@ import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import type { ChannelName, InboundBatch } from "../gateway/types.js";
 import {
-  parseConfirmTokenFromResultJson,
+  buildTicketSummaryView,
+  EXPIRED_CONFIRM_MESSAGE,
+  formatFailedConfirmTransition,
+  resolveConfirmActionOptions,
+  validateConfirmToken,
+  type ConfirmActionOptions,
   type GenericConfirmAbortResult,
 } from "../gateway/confirmation.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
@@ -29,6 +34,47 @@ import {
   type WorkerMandate,
   type WorkerResult,
 } from "./schema.js";
+
+export type TicketAbortOutcome =
+  | "stopped"
+  | "non_cancellable"
+  | "already_finished"
+  | "not_found";
+
+export interface TicketAbortResult {
+  ticketId: string;
+  outcome: TicketAbortOutcome;
+  message: string;
+}
+
+export interface BulkTicketAbortResult {
+  stopped: Array<{ id: string; briefTitle: string }>;
+  nonCancellable: Array<{ id: string; briefTitle: string; message: string }>;
+}
+
+export function formatBulkStopMessage(
+  stopped: ReadonlyArray<{ id: string; briefTitle: string }>,
+  nonCancellable: ReadonlyArray<{ id: string; briefTitle: string }>,
+): string {
+  if (stopped.length === 0 && nonCancellable.length === 0) {
+    return "当前没有运行中的后台任务。";
+  }
+  const parts: string[] = [];
+  if (stopped.length > 0) {
+    parts.push(
+      `已停止 ${stopped.length} 个后台任务：${stopped.map((t) => `${t.id} (${t.briefTitle})`).join("、")}`,
+    );
+  }
+  if (nonCancellable.length > 0) {
+    const label = nonCancellable.map((t) => `${t.id} (${t.briefTitle})`).join("、");
+    parts.push(
+      stopped.length > 0
+        ? `另有 ${nonCancellable.length} 个任务已进入不可取消的确认执行阶段（${label}），请等待其完成`
+        : `未停止任何任务：${nonCancellable.length} 个任务已进入不可取消的确认执行阶段（${label}），请等待其完成`,
+    );
+  }
+  return parts.length === 1 && stopped.length > 0 ? parts[0]! : `${parts.join("；")}。`;
+}
 
 export interface TicketCoordinatorDeps {
   getHatoConfig: () => HatoConfig;
@@ -81,25 +127,26 @@ export class TicketCoordinator {
     const row = this.deps.repo.getTicket(ticketId);
     if (!row) return;
     const mandate = parseWorkerMandate(row.mandateJson);
-    this.deps.activitySink?.emitTicketUpdate({
-      id: row.id,
-      status: row.status,
-      backend: row.backend,
-      briefTitle: row.briefTitle,
-      originChannel: row.originChannel,
-      progressNote: row.progressNote,
-      ...(mandate?.workspace_dir ? { workspaceDir: mandate.workspace_dir } : {}),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    });
+    this.deps.activitySink?.emitTicketUpdate(
+      buildTicketSummaryView(row, mandate?.workspace_dir),
+    );
   }
 
-  async abortTicket(ticketId: string): Promise<string> {
+  async abortTicketDetailed(ticketId: string): Promise<TicketAbortResult> {
     if (this.deps.onAbortGenericConfirm) {
       const genericResult = await this.deps.onAbortGenericConfirm(ticketId);
       if (genericResult.handled) {
         this.emitTicketLiveMeta(ticketId);
-        return genericResult.message;
+        const outcome: TicketAbortOutcome = genericResult.cancelled
+          ? "stopped"
+          : genericResult.reason === "non_cancellable"
+            ? "non_cancellable"
+            : "already_finished";
+        return {
+          ticketId,
+          outcome,
+          message: genericResult.message,
+        };
       }
     }
     const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
@@ -112,9 +159,17 @@ export class TicketCoordinator {
     if (!cancelled) {
       const row = this.deps.repo.getTicket(ticketId);
       if (!row) {
-        return `未找到工单 ${ticketId}`;
+        return {
+          ticketId,
+          outcome: "not_found",
+          message: `未找到工单 ${ticketId}`,
+        };
       }
-      return `工单 ${ticketId} 已结束（${row.status}）。`;
+      return {
+        ticketId,
+        outcome: "already_finished",
+        message: `工单 ${ticketId} 已结束（${row.status}）。`,
+      };
     }
     this.emitTicketLiveMeta(ticketId);
     try {
@@ -122,12 +177,18 @@ export class TicketCoordinator {
     } catch (err) {
       logError("DISPATCH", `abort backend cleanup failed for ${ticketId}`, err);
     }
-    return `已中止工单 ${ticketId}`;
+    return {
+      ticketId,
+      outcome: "stopped",
+      message: `已中止工单 ${ticketId}`,
+    };
   }
 
-  async abortActiveForUser(
-    canonicalUserId: string,
-  ): Promise<Array<{ id: string; briefTitle: string }>> {
+  async abortTicket(ticketId: string): Promise<string> {
+    return (await this.abortTicketDetailed(ticketId)).message;
+  }
+
+  async abortActiveForUserDetailed(canonicalUserId: string): Promise<BulkTicketAbortResult> {
     const rows = this.deps.repo.listTickets(canonicalUserId, 50);
     const active = rows.filter(
       (r) =>
@@ -137,11 +198,26 @@ export class TicketCoordinator {
         r.status === "needs_input",
     );
     const stopped: Array<{ id: string; briefTitle: string }> = [];
+    const nonCancellable: Array<{ id: string; briefTitle: string; message: string }> = [];
     for (const row of active) {
-      await this.abortTicket(row.id);
-      stopped.push({ id: row.id, briefTitle: row.briefTitle });
+      const res = await this.abortTicketDetailed(row.id);
+      if (res.outcome === "stopped") {
+        stopped.push({ id: row.id, briefTitle: row.briefTitle });
+      } else if (res.outcome === "non_cancellable") {
+        nonCancellable.push({
+          id: row.id,
+          briefTitle: row.briefTitle,
+          message: res.message,
+        });
+      }
     }
-    return stopped;
+    return { stopped, nonCancellable };
+  }
+
+  async abortActiveForUser(
+    canonicalUserId: string,
+  ): Promise<Array<{ id: string; briefTitle: string }>> {
+    return (await this.abortActiveForUserDetailed(canonicalUserId)).stopped;
   }
 
   enqueueDelegation(params: {
@@ -334,35 +410,31 @@ export class TicketCoordinator {
   async handleConfirmAction(
     ticketId: string,
     approved: boolean,
-    confirmToken?: string,
+    tokenOrOptions?: string | ConfirmActionOptions,
   ): Promise<string> {
-    if (confirmToken !== undefined) {
-      const current = this.deps.repo.getTicket(ticketId);
-      if (!current) {
-        return `未找到工单 ${ticketId}`;
-      }
-      if (current.status !== "awaiting_confirm") {
-        return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
-      }
-      if (parseConfirmTokenFromResultJson(current.resultJson) !== confirmToken) {
-        return "该确认按钮已过期，请使用最新确认消息中的按钮。";
-      }
+    const options = resolveConfirmActionOptions(tokenOrOptions);
+    const current = this.deps.repo.getTicket(ticketId);
+    if (!current) {
+      return `未找到工单 ${ticketId}`;
+    }
+    if (current.status !== "awaiting_confirm") {
+      return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+    }
+    if (!validateConfirmToken(current.resultJson, options)) {
+      return EXPIRED_CONFIRM_MESSAGE;
     }
 
     if (!approved) {
       const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["awaiting_confirm"],
         toStatus: "cancelled",
+        expectedResultJson: current.resultJson ?? null,
         patch: {
           progressNote: "用户已取消执行",
         },
       });
       if (!cancelled) {
-        const current = this.deps.repo.getTicket(ticketId);
-        if (!current) {
-          return `未找到工单 ${ticketId}`;
-        }
-        return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+        return formatFailedConfirmTransition(this.deps.repo, ticketId);
       }
       this.emitTicketLiveMeta(ticketId);
       return `已取消工单 ${ticketId}`;
@@ -371,16 +443,13 @@ export class TicketCoordinator {
     const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
       fromStatuses: ["awaiting_confirm"],
       toStatus: "running",
+      expectedResultJson: current.resultJson ?? null,
       patch: {
         progressNote: "用户已确认，恢复执行",
       },
     });
     if (!claimed) {
-      const current = this.deps.repo.getTicket(ticketId);
-      if (!current) {
-        return `未找到工单 ${ticketId}`;
-      }
-      return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+      return formatFailedConfirmTransition(this.deps.repo, ticketId);
     }
 
     const cfg = this.deps.getHatoConfig();

@@ -76,7 +76,11 @@ export interface SlashCommandDeps {
   stopTickets?(
     canonicalUserId: string,
     ticketId?: string,
-  ): Promise<{ stopped: Array<{ id: string; briefTitle: string }>; message: string }>;
+  ): Promise<{
+    stopped: Array<{ id: string; briefTitle: string }>;
+    nonCancellable?: Array<{ id: string; briefTitle: string; message?: string }>;
+    message: string;
+  }>;
 }
 
 export interface SlashCommandInput {
@@ -308,11 +312,22 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
         if (ticketId) {
           return res.message;
         }
-        if (res.stopped.length === 0) {
+        const nonCancellable = res.nonCancellable ?? [];
+        if (res.stopped.length === 0 && nonCancellable.length === 0) {
           return "当前没有运行中的后台任务。";
         }
-        const lines = res.stopped.map((t) => `- \`${t.id}\` ${t.briefTitle}`);
-        return `已停止 ${res.stopped.length} 个后台任务：\n${lines.join("\n")}`;
+        const sections: string[] = [];
+        if (res.stopped.length > 0) {
+          const lines = res.stopped.map((t) => `- \`${t.id}\` ${t.briefTitle}`);
+          sections.push(`已停止 ${res.stopped.length} 个后台任务：\n${lines.join("\n")}`);
+        }
+        if (nonCancellable.length > 0) {
+          const lines = nonCancellable.map((t) => `- \`${t.id}\` ${t.briefTitle}`);
+          sections.push(
+            `以下 ${nonCancellable.length} 个任务已进入不可取消的确认执行阶段，请等待其完成：\n${lines.join("\n")}`,
+          );
+        }
+        return sections.join("\n\n");
       },
     })
     .register({

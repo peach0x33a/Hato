@@ -22,6 +22,42 @@ export interface GenericConfirmAbortResult {
   message: string;
 }
 
+export interface ConfirmActionOptions {
+  confirmToken?: string;
+  requireConfirmToken?: boolean;
+}
+
+export interface PendingConfirmView {
+  confirmToken?: string;
+  confirmPrompt?: string;
+}
+
+export interface TicketSummaryRowLike {
+  id: string;
+  status: string;
+  backend: string;
+  briefTitle: string;
+  originChannel: string;
+  progressNote: string | null;
+  resultJson?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TicketSummaryView {
+  id: string;
+  status: string;
+  backend: string;
+  briefTitle: string;
+  originChannel: string;
+  progressNote: string | null;
+  workspaceDir?: string;
+  confirmToken?: string;
+  confirmPrompt?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ConfirmationServiceDeps {
   repo: HatoRepository;
   bus: EventBus;
@@ -29,7 +65,7 @@ export interface ConfirmationServiceDeps {
   onFallbackConfirm?: (
     ticketId: string,
     approved: boolean,
-    confirmToken?: string,
+    tokenOrOptions?: string | ConfirmActionOptions,
   ) => Promise<string>;
 }
 
@@ -45,7 +81,41 @@ interface ActiveExecution {
   promise: Promise<void>;
 }
 
-const EXPIRED_CONFIRM_MESSAGE = "该确认按钮已过期，请使用最新确认消息中的按钮。";
+export const EXPIRED_CONFIRM_MESSAGE = "该确认按钮已过期，请使用最新确认消息中的按钮。";
+
+export function resolveConfirmActionOptions(
+  tokenOrOptions?: string | ConfirmActionOptions,
+): ConfirmActionOptions {
+  if (typeof tokenOrOptions === "string") {
+    return { confirmToken: tokenOrOptions };
+  }
+  return tokenOrOptions ?? {};
+}
+
+export function validateConfirmToken(
+  resultJson: string | null | undefined,
+  options: ConfirmActionOptions,
+): boolean {
+  const expectedToken = parseConfirmTokenFromResultJson(resultJson);
+  if (options.confirmToken !== undefined) {
+    return expectedToken === options.confirmToken;
+  }
+  if (options.requireConfirmToken && expectedToken !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+export function formatFailedConfirmTransition(repo: HatoRepository, ticketId: string): string {
+  const latest = repo.getTicket(ticketId);
+  if (!latest) {
+    return `未找到工单 ${ticketId}`;
+  }
+  if (latest.status === "awaiting_confirm") {
+    return EXPIRED_CONFIRM_MESSAGE;
+  }
+  return `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`;
+}
 
 /**
  * Generic interactive confirmation service (inline buttons / text `确认 <id>`) shared across
@@ -212,6 +282,7 @@ export class ConfirmationService {
       const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["awaiting_confirm"],
         toStatus: "cancelled",
+        expectedResultJson: row.resultJson ?? null,
         patch: { progressNote: "已手动中止任务" },
       });
       if (cancelled) {
@@ -229,8 +300,9 @@ export class ConfirmationService {
   async handleConfirmAction(
     ticketId: string,
     approved: boolean,
-    confirmToken?: string,
+    tokenOrOptions?: string | ConfirmActionOptions,
   ): Promise<string> {
+    const options = resolveConfirmActionOptions(tokenOrOptions);
     const ticket = this.deps.repo.getTicket(ticketId);
     if (!ticket) {
       return `未找到工单 ${ticketId}`;
@@ -242,29 +314,27 @@ export class ConfirmationService {
     const parsed = parseGenericConfirmPayload(ticket.resultJson);
     if (!parsed) {
       if (this.deps.onFallbackConfirm) {
-        return this.deps.onFallbackConfirm(ticketId, approved, confirmToken);
+        return this.deps.onFallbackConfirm(ticketId, approved, options);
       }
-      if (confirmToken !== undefined && parseConfirmTokenFromResultJson(ticket.resultJson) !== confirmToken) {
+      if (!validateConfirmToken(ticket.resultJson, options)) {
         return EXPIRED_CONFIRM_MESSAGE;
       }
       if (!approved) {
         const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
           fromStatuses: ["awaiting_confirm"],
           toStatus: "cancelled",
+          expectedResultJson: ticket.resultJson ?? null,
           patch: { progressNote: "用户已取消执行" },
         });
         if (!cancelled) {
-          const latest = this.deps.repo.getTicket(ticketId);
-          return latest
-            ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
-            : `未找到工单 ${ticketId}`;
+          return formatFailedConfirmTransition(this.deps.repo, ticketId);
         }
         return `已取消工单 ${ticketId}`;
       }
       return `工单 ${ticketId} 缺少确认处理器。`;
     }
 
-    if (confirmToken !== undefined && parseConfirmTokenFromResultJson(ticket.resultJson) !== confirmToken) {
+    if (!validateConfirmToken(ticket.resultJson, options)) {
       return EXPIRED_CONFIRM_MESSAGE;
     }
 
@@ -272,13 +342,11 @@ export class ConfirmationService {
       const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["awaiting_confirm"],
         toStatus: "cancelled",
+        expectedResultJson: ticket.resultJson ?? null,
         patch: { progressNote: "用户已取消执行" },
       });
       if (!cancelled) {
-        const latest = this.deps.repo.getTicket(ticketId);
-        return latest
-          ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
-          : `未找到工单 ${ticketId}`;
+        return formatFailedConfirmTransition(this.deps.repo, ticketId);
       }
       return `已取消工单 ${ticketId}`;
     }
@@ -288,13 +356,11 @@ export class ConfirmationService {
       const failed = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["awaiting_confirm"],
         toStatus: "failed",
+        expectedResultJson: ticket.resultJson ?? null,
         patch: { progressNote: `缺少确认执行器 (${parsed.kind})` },
       });
       if (!failed) {
-        const latest = this.deps.repo.getTicket(ticketId);
-        return latest
-          ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
-          : `未找到工单 ${ticketId}`;
+        return formatFailedConfirmTransition(this.deps.repo, ticketId);
       }
       return `工单 ${ticketId} 执行失败：未接入 ${parsed.kind} 执行器。`;
     }
@@ -302,13 +368,11 @@ export class ConfirmationService {
     const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
       fromStatuses: ["awaiting_confirm"],
       toStatus: "running",
+      expectedResultJson: ticket.resultJson ?? null,
       patch: { progressNote: "主人已确认，正在执行" },
     });
     if (!claimed) {
-      const latest = this.deps.repo.getTicket(ticketId);
-      return latest
-        ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
-        : `未找到工单 ${ticketId}`;
+      return formatFailedConfirmTransition(this.deps.repo, ticketId);
     }
 
     const controller = new AbortController();
@@ -367,6 +431,53 @@ export class ConfirmationService {
       resolveExecution();
     }
   }
+}
+
+export function parsePendingConfirmView(
+  status: string,
+  resultJson: string | null | undefined,
+): PendingConfirmView {
+  if (status !== "awaiting_confirm" || !resultJson) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(resultJson) as Record<string, unknown>;
+    const confirmToken =
+      typeof parsed.confirm_token === "string" && parsed.confirm_token.length > 0
+        ? parsed.confirm_token
+        : undefined;
+    const rawPrompt =
+      typeof parsed.confirm_action === "string" && parsed.confirm_action.trim()
+        ? parsed.confirm_action.trim()
+        : typeof parsed.narration_hint === "string" && parsed.narration_hint.trim()
+          ? parsed.narration_hint.trim()
+          : undefined;
+    return {
+      ...(confirmToken ? { confirmToken } : {}),
+      ...(rawPrompt ? { confirmPrompt: rawPrompt } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function buildTicketSummaryView(
+  row: TicketSummaryRowLike,
+  workspaceDir?: string,
+): TicketSummaryView {
+  const pending = parsePendingConfirmView(row.status, row.resultJson);
+  return {
+    id: row.id,
+    status: row.status,
+    backend: row.backend,
+    briefTitle: row.briefTitle,
+    originChannel: row.originChannel,
+    progressNote: row.progressNote,
+    ...(workspaceDir ? { workspaceDir } : {}),
+    ...pending,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
 }
 
 export function parseConfirmTokenFromResultJson(

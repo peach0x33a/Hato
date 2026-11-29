@@ -46,6 +46,7 @@ export interface TelegramAdapterDeps {
     approved: boolean,
     platformUserId: string,
     confirmToken?: string,
+    options?: { requireConfirmToken?: boolean },
   ) => Promise<string>;
   onClaimHome?: (params: ClaimHomeParams) => Promise<{ ok: boolean; reply: string }>;
 }
@@ -635,7 +636,9 @@ export class TelegramAdapter implements ChannelAdapter {
       }
       await ctx.answerCallbackQuery({ text: "已收到，正在处理…" }).catch(() => undefined);
       const feedback = await this.inUpdateHandlerAls.run(true, () =>
-        this.deps.onConfirmAction!(parsed.ticketId, parsed.approved, uid, parsed.confirmToken),
+        this.deps.onConfirmAction!(parsed.ticketId, parsed.approved, uid, parsed.confirmToken, {
+          requireConfirmToken: true,
+        }),
       );
       await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
       if (feedback) {

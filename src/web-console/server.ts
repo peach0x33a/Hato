@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { parseConfirmTokenFromResultJson } from "../gateway/confirmation.js";
+import { buildTicketSummaryView } from "../gateway/confirmation.js";
 import { WebChatGateway } from "../gateway/web.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import type { ActorLock } from "../bus/actor-bus.js";
@@ -151,7 +151,12 @@ export interface WebConsoleServerDeps {
   getMemoryStore?: () => MemoryStore | null;
   getTicketCoordinator?: () => TicketCoordinator;
   stopTicket?: (canonicalUserId: string, ticketId: string) => Promise<{ message: string }>;
-  onConfirmAction?: (ticketId: string, approved: boolean, confirmToken?: string) => Promise<string>;
+  onConfirmAction?: (
+    ticketId: string,
+    approved: boolean,
+    confirmToken?: string,
+    options?: { requireConfirmToken?: boolean },
+  ) => Promise<string>;
   getLiveTraceTracker?: () => LiveTraceTracker;
   getActorLock: () => ActorLock;
   getSlashDeps: (canonicalUserId: string) => SlashCommandDeps;
@@ -2192,20 +2197,7 @@ export class WebConsoleServer {
     const uid = this.deps.getConfig().owner.canonical_user_id;
     const tickets = repo.listTickets(uid, 20).map((t) => {
       const mandate = parseWorkerMandate(t.mandateJson);
-      const confirmToken =
-        t.status === "awaiting_confirm" ? parseConfirmTokenFromResultJson(t.resultJson) : undefined;
-      return {
-        id: t.id,
-        status: t.status,
-        backend: t.backend,
-        briefTitle: t.briefTitle,
-        originChannel: t.originChannel,
-        progressNote: t.progressNote,
-        ...(mandate?.workspace_dir ? { workspaceDir: mandate.workspace_dir } : {}),
-        ...(confirmToken ? { confirmToken } : {}),
-        createdAt: t.createdAt,
-        updatedAt: t.updatedAt,
-      };
+      return buildTicketSummaryView(t, mandate?.workspace_dir);
     });
     sendJson(res, 200, { ok: true, tickets });
   }
@@ -2251,17 +2243,7 @@ export class WebConsoleServer {
 
     writeEvent({
       type: "snapshot",
-      ticket: {
-        id: row.id,
-        status: row.status,
-        backend: row.backend,
-        briefTitle: row.briefTitle,
-        originChannel: row.originChannel,
-        progressNote: row.progressNote,
-        ...(mandate?.workspace_dir ? { workspaceDir: mandate.workspace_dir } : {}),
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      },
+      ticket: buildTicketSummaryView(row, mandate?.workspace_dir),
       items: workerActivityHub.getItems(ticketId, activityPersistDir),
     });
 
@@ -2315,8 +2297,13 @@ export class WebConsoleServer {
     const confirmToken =
       typeof body.confirmToken === "string" ? body.confirmToken : undefined;
     const message = this.deps.onConfirmAction
-      ? await this.deps.onConfirmAction(ticketId, Boolean(body.approved), confirmToken)
-      : await coordinator.handleConfirmAction(ticketId, Boolean(body.approved), confirmToken);
+      ? await this.deps.onConfirmAction(ticketId, Boolean(body.approved), confirmToken, {
+          requireConfirmToken: true,
+        })
+      : await coordinator.handleConfirmAction(ticketId, Boolean(body.approved), {
+          confirmToken,
+          requireConfirmToken: true,
+        });
     sendJson(res, 200, { ok: true, message });
   }
 
@@ -2340,7 +2327,7 @@ export class WebConsoleServer {
     }
     const message = this.deps.stopTicket
       ? (await this.deps.stopTicket(uid, ticketId)).message
-      : await coordinator.abortTicket(ticketId);
+      : (await coordinator.abortTicketDetailed(ticketId)).message;
     sendJson(res, 200, { ok: true, message });
   }
 
