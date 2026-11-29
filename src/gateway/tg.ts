@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { Bot, GrammyError, HttpError, InputFile, InlineKeyboard, type Context } from "grammy";
@@ -83,10 +84,16 @@ export class TelegramAdapter implements ChannelAdapter {
   private stopGeneration = 0;
   private rebuildChain: Promise<void> = Promise.resolve();
   private activePollingPromise: Promise<void> | null = null;
-  private stopInFlight: Promise<void> | null = null;
   private connectedUsername: string | null = null;
   private lastCommandSyncSignature: string | null = null;
   private reconnectAbort: AbortController | null = null;
+  private readonly inUpdateHandlerAls = new AsyncLocalStorage<boolean>();
+  private readonly botLoops = new WeakMap<
+    Bot,
+    { abortCtrl: AbortController; loopPromise: Promise<void> }
+  >();
+  private readonly botStopTasks = new WeakMap<Bot, Promise<void>>();
+  private readonly pendingStopTasks = new Set<Promise<void>>();
 
   constructor(private readonly deps: TelegramAdapterDeps) {
     this.config = deps.config;
@@ -96,16 +103,18 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   private createBot(botToken: string, baseUrl: string): Bot {
+    const scopedFetch = this.deps.proxyRouter.createScopedFetch("gateway.telegram");
+
     const bot = new Bot(botToken, {
       client: {
         apiRoot: baseUrl,
         timeoutSeconds: TG_CLIENT_TIMEOUT_SECONDS,
-        fetch: this.deps.proxyRouter.createScopedFetch("gateway.telegram"),
+        fetch: scopedFetch,
       },
     });
     const prevBot = this.bot;
     this.bot = bot;
-    this.registerHandlers();
+    this.registerHandlers(bot);
     if (prevBot && prevBot !== bot) {
       this.lastCommandSyncSignature = null;
     }
@@ -124,41 +133,48 @@ export class TelegramAdapter implements ChannelAdapter {
       this.currentBotToken = nextToken;
       this.currentBaseUrl = nextBaseUrl;
       const gen = this.stopGeneration;
-      this.rebuildChain = this.rebuildChain
-        .then(async () => {
-          if (gen !== this.stopGeneration || this.explicitlyStopped) {
-            return;
-          }
-          const shouldRestartIfEnabled = this.running || this.stoppedDueToAuthError;
-          if (this.running || this.activePollingPromise) {
-            await this.stopBotOnly().catch((err) => {
-              logWarn("TG", `failed to stop Telegram bot during config reload: ${summarizeError(err)}`);
-              this.running = false;
-              this.connectedUsername = null;
-            });
-          }
-          if (gen !== this.stopGeneration || this.explicitlyStopped) {
-            return;
-          }
-          const latestEnabled = this.config.gateway.telegram.enabled;
-          const latestToken = this.currentBotToken;
-          const latestBaseUrl = this.currentBaseUrl;
-          this.createBot(latestToken, latestBaseUrl);
-          if (
-            gen === this.stopGeneration &&
-            !this.explicitlyStopped &&
-            shouldRestartIfEnabled &&
-            latestEnabled &&
-            Boolean(latestToken)
-          ) {
-            await this.start();
-          } else {
-            this.stoppedDueToAuthError = false;
-          }
-        })
-        .catch((err) => {
-          logError("TG", "failed to rebuild Telegram bot on config update", err);
-        });
+      this.inUpdateHandlerAls.exit(() => {
+        this.rebuildChain = this.rebuildChain
+          .then(() =>
+            this.inUpdateHandlerAls.exit(async () => {
+              if (gen !== this.stopGeneration || this.explicitlyStopped) {
+                return;
+              }
+              const shouldRestartIfEnabled = this.running || this.stoppedDueToAuthError;
+              if (this.running || this.activePollingPromise || this.botLoops.has(this.bot)) {
+                await this.stopBotOnly(this.bot).catch((err) => {
+                  logWarn(
+                    "TG",
+                    `failed to stop Telegram bot during config reload: ${summarizeError(err)}`,
+                  );
+                  this.running = false;
+                  this.connectedUsername = null;
+                });
+              }
+              if (gen !== this.stopGeneration || this.explicitlyStopped) {
+                return;
+              }
+              const latestEnabled = this.config.gateway.telegram.enabled;
+              const latestToken = this.currentBotToken;
+              const latestBaseUrl = this.currentBaseUrl;
+              this.createBot(latestToken, latestBaseUrl);
+              if (
+                gen === this.stopGeneration &&
+                !this.explicitlyStopped &&
+                shouldRestartIfEnabled &&
+                latestEnabled &&
+                Boolean(latestToken)
+              ) {
+                await this.start();
+              } else {
+                this.stoppedDueToAuthError = false;
+              }
+            }),
+          )
+          .catch((err) => {
+            logError("TG", "failed to rebuild Telegram bot on config update", err);
+          });
+      });
       return;
     }
 
@@ -240,11 +256,17 @@ export class TelegramAdapter implements ChannelAdapter {
     const bot = this.bot;
     const abortCtrl = new AbortController();
     this.reconnectAbort = abortCtrl;
+    let loopState!: { abortCtrl: AbortController; loopPromise: Promise<void> };
     const loopPromise = this.runPollingLoop(bot, abortCtrl).finally(() => {
       if (this.activePollingPromise === loopPromise) {
         this.activePollingPromise = null;
       }
+      if (this.botLoops.get(bot) === loopState) {
+        this.botLoops.delete(bot);
+      }
     });
+    loopState = { abortCtrl, loopPromise };
+    this.botLoops.set(bot, loopState);
     this.activePollingPromise = loopPromise;
   }
 
@@ -253,6 +275,10 @@ export class TelegramAdapter implements ChannelAdapter {
     while (this.running && this.bot === bot && !abortCtrl.signal.aborted) {
       let connectedInRun = false;
       try {
+        if (typeof bot.isInited === "function" && !bot.isInited()) {
+          await bot.init(abortCtrl.signal as unknown as Parameters<Bot["init"]>[0]);
+        }
+        if (this.bot !== bot || abortCtrl.signal.aborted || !this.running) break;
         await bot.start({
           drop_pending_updates: false,
           onStart: (info) => {
@@ -293,28 +319,45 @@ export class TelegramAdapter implements ChannelAdapter {
     }
   }
 
-  private async stopBotOnly(): Promise<void> {
-    if (this.stopInFlight) {
-      return this.stopInFlight;
+  private async stopBotOnly(targetBot: Bot = this.bot): Promise<void> {
+    const insideHandler = this.inUpdateHandlerAls.getStore() === true;
+    const existingTask = this.botStopTasks.get(targetBot);
+    if (existingTask) {
+      return insideHandler ? undefined : existingTask;
     }
-    const task = (async () => {
-      const botToStop = this.bot;
-      const loopToWait = this.activePollingPromise;
-      const abortCtrl = this.reconnectAbort;
+    const loopState = this.botLoops.get(targetBot);
+    const loopToWait =
+      loopState?.loopPromise ?? (targetBot === this.bot ? this.activePollingPromise : null);
+    const abortCtrl =
+      loopState?.abortCtrl ?? (targetBot === this.bot ? this.reconnectAbort : null);
+    if (targetBot === this.bot) {
       this.running = false;
       this.connectedUsername = null;
       this.reconnectAbort = null;
-      abortCtrl?.abort();
-      await botToStop.stop().catch(() => undefined);
+    }
+    abortCtrl?.abort();
+
+    const task = (async () => {
+      await targetBot.stop().catch(() => undefined);
       if (loopToWait) {
         await loopToWait.catch(() => undefined);
       }
     })().finally(() => {
-      if (this.stopInFlight === task) {
-        this.stopInFlight = null;
+      if (this.botStopTasks.get(targetBot) === task) {
+        this.botStopTasks.delete(targetBot);
       }
+      if (loopState && this.botLoops.get(targetBot) === loopState) {
+        this.botLoops.delete(targetBot);
+      }
+      this.pendingStopTasks.delete(task);
     });
-    this.stopInFlight = task;
+    this.botStopTasks.set(targetBot, task);
+    this.pendingStopTasks.add(task);
+    if (insideHandler) {
+      // Do not await bot.stop() or polling loop from inside an active update handler;
+      // otherwise /reload disabling Telegram deadlocks waiting for itself to return.
+      return;
+    }
     return task;
   }
 
@@ -322,8 +365,17 @@ export class TelegramAdapter implements ChannelAdapter {
     this.stopGeneration += 1;
     this.explicitlyStopped = true;
     this.stoppedDueToAuthError = false;
-    await this.stopBotOnly().catch(() => undefined);
-    await this.rebuildChain;
+    const insideHandler = this.inUpdateHandlerAls.getStore() === true;
+    await this.stopBotOnly(this.bot).catch(() => undefined);
+    if (!insideHandler) {
+      await this.rebuildChain;
+      if (this.running || this.activePollingPromise || this.botLoops.has(this.bot)) {
+        await this.stopBotOnly(this.bot).catch(() => undefined);
+      }
+      if (this.pendingStopTasks.size > 0) {
+        await Promise.allSettled([...this.pendingStopTasks]);
+      }
+    }
   }
 
   getStatus(): { running: boolean; online: boolean; username?: string } {
@@ -508,14 +560,27 @@ export class TelegramAdapter implements ChannelAdapter {
     return allowed.includes(uid) ? uid : null;
   }
 
-  private registerHandlers(): void {
-    this.bot.catch((err) => {
+  private registerHandlers(bot: Bot): void {
+    bot.catch((err) => {
       logError("TG", "handler error", err.error, {
         timeZone: this.config.owner.timezone,
       });
     });
 
-    this.bot.on("callback_query:data", async (ctx) => {
+    bot.use(async (_ctx, next) => {
+      if (
+        !this.running ||
+        this.bot !== bot ||
+        this.explicitlyStopped ||
+        this.botStopTasks.has(bot) ||
+        (typeof bot.isRunning === "function" && !bot.isRunning())
+      ) {
+        return;
+      }
+      await next();
+    });
+
+    bot.on("callback_query:data", async (ctx) => {
       const uid = this.isAllowedPrivateOwner(ctx);
       if (!uid) {
         await ctx.answerCallbackQuery({ text: "无权限", show_alert: true });
@@ -527,14 +592,16 @@ export class TelegramAdapter implements ChannelAdapter {
         return;
       }
       await ctx.answerCallbackQuery({ text: "已收到，正在处理…" }).catch(() => undefined);
-      const feedback = await this.deps.onConfirmAction(match[2]!, match[1] === "yes", uid);
+      const feedback = await this.inUpdateHandlerAls.run(true, () =>
+        this.deps.onConfirmAction!(match[2]!, match[1] === "yes", uid),
+      );
       await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
       if (feedback) {
         await ctx.reply(feedback).catch(() => undefined);
       }
     });
 
-    this.bot.on("message", async (ctx) => {
+    bot.on("message", async (ctx) => {
       const msg = ctx.message;
       const text = (msg.text ?? msg.caption ?? "").trim();
       const uid = this.isAllowedPrivateOwner(ctx);
@@ -559,18 +626,20 @@ export class TelegramAdapter implements ChannelAdapter {
 
       const images = await this.loadInboundImages(ctx, attachments);
 
-      await this.deps.onInboundMessage({
-        channel: "tg",
-        platformUserId: uid,
-        platformMsgId: String(msg.message_id),
-        canonicalUserId: this.config.owner.canonical_user_id,
-        replyToPlatformMsgId: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
-        replyToText: extractTelegramReplyText(msg.reply_to_message),
-        text,
-        attachments,
-        images: images.length > 0 ? images : undefined,
-        timestampMs: msg.date * 1000,
-      });
+      await this.inUpdateHandlerAls.run(true, () =>
+        this.deps.onInboundMessage({
+          channel: "tg",
+          platformUserId: uid,
+          platformMsgId: String(msg.message_id),
+          canonicalUserId: this.config.owner.canonical_user_id,
+          replyToPlatformMsgId: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
+          replyToText: extractTelegramReplyText(msg.reply_to_message),
+          text,
+          attachments,
+          images: images.length > 0 ? images : undefined,
+          timestampMs: msg.date * 1000,
+        }),
+      );
     });
   }
 
@@ -617,12 +686,14 @@ export class TelegramAdapter implements ChannelAdapter {
       return true;
     }
 
-    const claimed = await this.deps.onClaimHome({
-      channel: "tg",
-      platformUserId: params.fromUserId,
-      code: parsed.code,
-      username: params.username,
-    });
+    const claimed = await this.inUpdateHandlerAls.run(true, () =>
+      this.deps.onClaimHome!({
+        channel: "tg",
+        platformUserId: params.fromUserId,
+        code: parsed.code!,
+        username: params.username,
+      }),
+    );
     await params.replyFn(claimed.reply);
     return true;
   }

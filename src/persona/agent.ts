@@ -60,6 +60,7 @@ import {
   type BubbleSplitOptions,
 } from "./bubbles.js";
 import {
+  NARRATION_STYLE_ANCHOR,
   buildEphemeralContextBlock,
   buildStaticSystemPrompt,
   convertHatoMessagesToLlm,
@@ -1964,10 +1965,14 @@ export class PersonaRuntime {
     let promptErr: unknown = null;
     try {
       const attachedImages = params.images?.slice(0, 4) ?? [];
+      const narrationPromptText =
+        params.persistEvent !== false
+          ? `${params.promptInstruction}\n${NARRATION_STYLE_ANCHOR}`
+          : params.promptInstruction;
       await this.agent.prompt({
         role: "user",
         content: [
-          { type: "text", text: params.promptInstruction },
+          { type: "text", text: narrationPromptText },
           ...attachedImages,
           { type: "text", text: frozenEphemeral.tailText },
         ],

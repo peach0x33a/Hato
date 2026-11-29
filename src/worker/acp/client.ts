@@ -35,6 +35,46 @@ const KILL_GRACE_MS = 3000;
 const MAX_BUFFER_CHARS = 512 * 1024;
 const PROGRESS_THROTTLE_MS = 1200;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Merge incremental ACP `tool_call` / `tool_call_update` / `session/request_permission`
+ * payloads so file locations, diff content, and rawInput from earlier updates are preserved.
+ */
+export function mergeAcpToolCall(
+  prev: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!prev) return { ...incoming };
+  const merged: Record<string, unknown> = { ...prev };
+  for (const key of ["toolCallId", "kind", "name", "title", "status"] as const) {
+    const val = incoming[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      merged[key] = val;
+    }
+  }
+  if (incoming.rawInput !== undefined && incoming.rawInput !== null) {
+    if (isPlainObject(prev.rawInput) && isPlainObject(incoming.rawInput)) {
+      merged.rawInput = { ...prev.rawInput, ...incoming.rawInput };
+    } else if (!isPlainObject(incoming.rawInput) || Object.keys(incoming.rawInput).length > 0) {
+      merged.rawInput = incoming.rawInput;
+    }
+  }
+  if (incoming.locations === null) {
+    delete merged.locations;
+  } else if (Array.isArray(incoming.locations)) {
+    merged.locations = incoming.locations;
+  }
+  if (incoming.content === null) {
+    delete merged.content;
+  } else if (Array.isArray(incoming.content)) {
+    merged.content = incoming.content;
+  }
+  return merged;
+}
+
 function createLoggedByteStreams(params: {
   child: ChildProcess;
   onLog?: (direction: "tx" | "rx", line: string) => void;
@@ -124,6 +164,7 @@ export class AcpSessionConnection {
   private activePermissionDenied: string | undefined;
   private activeConfirmRequired: { key: string; reason: string } | undefined;
   private lastProgressAt = 0;
+  private readonly toolCallStates = new Map<string, Record<string, unknown>>();
 
   public capabilities: AgentCapabilities = {};
   public agentInfo: Implementation | null | undefined;
@@ -175,6 +216,20 @@ export class AcpSessionConnection {
 
     const app = client({ name: "hato" })
       .onNotification(CLIENT_METHODS.session_update, (ctx) => {
+        const update = ctx.params.update as unknown as Record<string, unknown>;
+        if (
+          (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+          typeof update.toolCallId === "string" &&
+          update.toolCallId.length > 0
+        ) {
+          const sessionId =
+            typeof ctx.params.sessionId === "string" && ctx.params.sessionId.length > 0
+              ? ctx.params.sessionId
+              : (this.activeSessionId ?? "");
+          const stateKey = `${sessionId}:${update.toolCallId}`;
+          const merged = mergeAcpToolCall(this.toolCallStates.get(stateKey), update);
+          this.toolCallStates.set(stateKey, merged);
+        }
         const mapped = this.mapper.map(ctx.params.update);
         for (const act of mapped.activities) {
           this.callbacks.onActivity?.(act);
@@ -194,8 +249,23 @@ export class AcpSessionConnection {
         }
       })
       .onRequest(CLIENT_METHODS.session_request_permission, async (ctx) => {
+        const tc = ctx.params.toolCall as unknown as Record<string, unknown>;
+        const sessionId =
+          typeof ctx.params.sessionId === "string" && ctx.params.sessionId.length > 0
+            ? ctx.params.sessionId
+            : (this.activeSessionId ?? "");
+        const toolCallId = typeof tc.toolCallId === "string" ? tc.toolCallId : "";
+        const stateKey = `${sessionId}:${toolCallId}`;
+        const mergedToolCall = mergeAcpToolCall(this.toolCallStates.get(stateKey), tc);
+        if (toolCallId.length > 0) {
+          this.toolCallStates.set(stateKey, mergedToolCall);
+        }
+        const enrichedParams = {
+          ...ctx.params,
+          toolCall: mergedToolCall as typeof ctx.params.toolCall,
+        };
         if (!this.callbacks.onPermissionRequest) {
-          const allow = ctx.params.options.find(
+          const allow = enrichedParams.options.find(
             (o) => o.kind === "allow_once" || o.kind === "allow_always",
           );
           if (allow) {
@@ -203,7 +273,7 @@ export class AcpSessionConnection {
           }
           return { outcome: { outcome: "cancelled" } };
         }
-        return this.callbacks.onPermissionRequest(ctx.params);
+        return this.callbacks.onPermissionRequest(enrichedParams);
       });
 
     this.connection = app.connect(stream);

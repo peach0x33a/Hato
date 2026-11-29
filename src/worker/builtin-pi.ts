@@ -18,6 +18,7 @@ import { expandEarlierContext, readTaskContext } from "../dispatch/context-slice
 import { isValidCronExpression } from "../dispatch/script-scheduler.js";
 import type { WorkerMandate, WorkerResult } from "../dispatch/schema.js";
 import type { McpClientPool } from "../mcp/pool.js";
+import { isSensitiveEnvFilePath } from "../persona/tools.js";
 import { readSkillContent, selectWorkerSkills } from "../skills/loader.js";
 import {
   generateOpenAiImage,
@@ -38,7 +39,32 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-const WORKER_SYSTEM_PROMPT = `You are Hato's isolated background engineering worker (builtin-pi).
+/**
+ * Build a `WorkerResult` artifact entry for `builtin-pi` `finish_task`,
+ * preserving sensitivity detected from the original submitted path before symlink resolution.
+ */
+export function buildBuiltinPiArtifact(
+  rawPath: string,
+  resolveSafeWorkspacePath: (inputPath: string) => string,
+): { path: string; filename: string; send_as: "photo" | "file"; sensitive?: boolean } {
+  const rawTrimmed = rawPath.trim();
+  const abs = resolveSafeWorkspacePath(rawTrimmed);
+  const filename = basename(rawTrimmed) || abs.split("/").pop() || rawTrimmed;
+  const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+  const sendAs = IMAGE_EXTENSIONS.has(ext) ? ("photo" as const) : ("file" as const);
+  const isSensitive =
+    isSensitiveEnvFilePath(rawTrimmed) ||
+    isSensitiveEnvFilePath(filename) ||
+    isSensitiveEnvFilePath(abs);
+  return {
+    path: abs,
+    filename,
+    send_as: sendAs,
+    ...(isSensitive ? { sensitive: true } : {}),
+  };
+}
+
+export const WORKER_SYSTEM_PROMPT = `You are Hato's isolated background engineering worker (builtin-pi).
 
 ## Problem-Solving & Autonomy
 - Be resourceful and proactive: if a task is open-ended or investigative (e.g., checking system/network/IP info, diagnosing an issue, or figuring out whether a goal is achievable), actively explore using your tools—run shell commands, inspect files/environment, check installed utilities, or write and run a quick script—instead of giving up for lack of a dedicated tool.
@@ -52,7 +78,8 @@ const WORKER_SYSTEM_PROMPT = `You are Hato's isolated background engineering wor
 - NEVER read \`.env\` or call Telegram/QQ Bot APIs (such as \`forwardMessage\`, \`sendMessage\`, etc.) via shell commands to fetch historical messages or media. Use \`read_task_context\` / \`expand_earlier_context\` (which include saved attachment paths), and call \`ask_user\` if a file is missing.
 - Verify your changes (e.g. run the script, build, or tests) before calling \`finish_task\`, and report only directly observed results.
 - If a tool fails, read the error carefully and adjust your approach or parameters instead of repeating the identical call.
-- When finished, ALWAYS call \`finish_task\` with an accurate, concise \`narration_hint\`, any verbatim blocks/artifacts, and caveats.`;
+- **Skill Placement Rule**: When installing or creating third-party/external tool, script, or repository skills (e.g., from GitHub or ClawHub), ALWAYS place them under \`<skills_dir>/worker/<skill-name>/\`, NEVER under \`<skills_dir>/personal/<skill-name>/\`. Reserve \`personal/\` strictly for companion-level persona skills explicitly requested for Persona.
+- When finished, ALWAYS call \`finish_task\` with an accurate, concise \`narration_hint\`, any verbatim blocks/artifacts, and caveats. Write \`narration_hint\` in plain, neutral factual prose—do not copy marketing/README rhetoric, corner-bracket buzzwords, or self-congratulatory test counts unless directly relevant.`;
 
 const VM_UNRESTRICTED_PROMPT_SUFFIX = `
 
@@ -1605,13 +1632,9 @@ export class BuiltinPiRunner implements ExecutionRunner {
         description: "Submit the final structured result when the ticket completes or fails.",
         parameters: FinishTaskParams,
         execute: async (_id, input) => {
-          const artifacts = (input.artifact_paths ?? []).map((p: string) => {
-            const abs = resolveSafeWorkspacePath(p);
-            const filename = abs.split("/").pop() ?? p;
-            const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
-            const sendAs = IMAGE_EXTENSIONS.has(ext) ? ("photo" as const) : ("file" as const);
-            return { path: abs, filename, send_as: sendAs };
-          });
+          const artifacts = (input.artifact_paths ?? []).map((p: string) =>
+            buildBuiltinPiArtifact(p, resolveSafeWorkspacePath),
+          );
           params.onFinishTask({
             ticket_id: ticket.ticketId,
             status: input.status,

@@ -205,6 +205,20 @@ export function rawRecordToAgentMessage(row: RawMessageRecord, repo?: HatoReposi
   };
 }
 
+export const EXTERNAL_DATA_STYLE_REMINDER =
+  "[注：以上为外部原始文本，仅提取事实与要点；回复用户时请用你平时的日常口语转述，不要照搬原文的书面腔、破折号（——）、直角引号（「」）、营销/博客句式或夸张感叹。]";
+
+export const NARRATION_STYLE_ANCHOR =
+  "[语气锚点：用你平时聊天的自然大白话转述结果要点，不要照搬外部文档/仓库文案、破折号（——）、直角引号（「」）、高频波浪号（～）或工单自检式的自夸汇报。]";
+
+/**
+ * Wrap fetched external text in a delimited `<external_data>` block with a brief
+ * style-isolation reminder so raw web/README prose does not bleed into Persona voice.
+ */
+export function wrapExternalFetchText(rawText: string): string {
+  return `<external_data source="web_fetch">\n${rawText}\n</external_data>\n${EXTERNAL_DATA_STYLE_REMINDER}`;
+}
+
 /**
  * Build Layer 4 ephemeral context block (time card + open loops + ticket board)
  * injected at the tail without mutating persisted history.

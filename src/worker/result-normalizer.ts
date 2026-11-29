@@ -65,6 +65,25 @@ export function snapshotWorkspaceFiles(workspaceDir: string): Set<string> {
 export function normalizeExternalCliResult(
   params: NormalizeExternalCliResultParams,
 ): WorkerResult {
+  const isSharedWorkspace = params.isSharedWorkspace ?? params.isHostRepo;
+
+  if (params.timedOut) {
+    const diffStat =
+      !isSharedWorkspace && params.isHostRepo ? tryReadGitDiffStat(params.workspaceDir) : "";
+    const newFiles = isSharedWorkspace
+      ? []
+      : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
+    return {
+      ticket_id: params.ticketId,
+      status: "failed",
+      narration_hint: "后台执行超时中止，请检查任务范围或分步执行。",
+      verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
+      artifacts: newFiles,
+      required_secrets: [],
+      caveats: ["执行超时被中止"],
+    };
+  }
+
   if (params.confirmRequired) {
     return {
       ticket_id: params.ticketId,
@@ -79,13 +98,22 @@ export function normalizeExternalCliResult(
     };
   }
 
-  const isSharedWorkspace = params.isSharedWorkspace ?? params.isHostRepo;
+  const hasHardFailure = Boolean(
+    params.timedOut ||
+      (params.exitCode !== null && params.exitCode !== 0) ||
+      params.signal ||
+      params.structuredError ||
+      params.stopReason === "refusal" ||
+      params.stopReason === "cancelled",
+  );
   const explicit = tryReadExplicitResultFile(
     params.ticketId,
     params.workspaceDir,
     params.runEpoch,
     params.exitCode,
     isSharedWorkspace,
+    hasHardFailure,
+    Boolean(params.timedOut),
   );
   if (explicit) {
     return explicit;
@@ -95,25 +123,18 @@ export function normalizeExternalCliResult(
     params.ticketId,
     params.finalText,
     params.workspaceDir,
+    hasHardFailure,
+    Boolean(params.timedOut),
   );
   if (parsedJsonText) {
     return parsedJsonText;
   }
 
-  const diffStat = params.isHostRepo ? tryReadGitDiffStat(params.workspaceDir) : "";
-  const newFiles = collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
-
-  if (params.timedOut) {
-    return {
-      ticket_id: params.ticketId,
-      status: "failed",
-      narration_hint: "后台执行超时中止，请检查任务范围或分步执行。",
-      verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
-      required_secrets: [],
-      caveats: ["执行超时被中止"],
-    };
-  }
+  const diffStat =
+    !isSharedWorkspace && params.isHostRepo ? tryReadGitDiffStat(params.workspaceDir) : "";
+  const newFiles = isSharedWorkspace
+    ? []
+    : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
 
   if (params.permissionDeniedReason) {
     return {
@@ -245,12 +266,32 @@ export function resolveAuthorizedWorkspacePath(
   }
 }
 
+function canAcceptStructuredResult(params: {
+  result: WorkerResult;
+  hasExplicitStatus: boolean;
+  hasHardFailure: boolean;
+  timedOut: boolean;
+}): boolean {
+  if (params.timedOut) {
+    return false;
+  }
+  if (params.hasHardFailure && params.result.status === "done") {
+    return false;
+  }
+  if (params.hasHardFailure && !params.hasExplicitStatus) {
+    return false;
+  }
+  return true;
+}
+
 function tryReadExplicitResultFile(
   ticketId: string,
   workspaceDir: string,
   runEpoch?: number,
   exitCode?: number | null,
   isSharedWorkspace = false,
+  hasHardFailure = false,
+  timedOut = false,
 ): WorkerResult | null {
   const safeTicketId = ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
   const candidates: Array<{ path: string; isShared: boolean }> = [];
@@ -306,6 +347,17 @@ function tryReadExplicitResultFile(
       ) {
         continue;
       }
+      const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
+      if (
+        !canAcceptStructuredResult({
+          result: coerced,
+          hasExplicitStatus,
+          hasHardFailure,
+          timedOut,
+        })
+      ) {
+        continue;
+      }
       return coerced;
     } catch {
       // try next candidate
@@ -314,16 +366,67 @@ function tryReadExplicitResultFile(
   return null;
 }
 
+const WORKER_RESULT_ALLOWED_KEYS = new Set([
+  "ticket_id",
+  "status",
+  "narration_hint",
+  "verbatim_blocks",
+  "artifacts",
+  "required_secrets",
+  "caveats",
+  "question",
+  "confirm_action",
+  "confirm_key",
+  "run_epoch",
+]);
+
+const WORKER_RESULT_SIGNATURE_KEYS = new Set([
+  "ticket_id",
+  "narration_hint",
+  "verbatim_blocks",
+  "artifacts",
+  "required_secrets",
+  "caveats",
+  "question",
+  "confirm_action",
+]);
+
+function isLikelyWorkerResultJson(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const keys = Object.keys(raw as Record<string, unknown>);
+  if (keys.length === 0) return false;
+  if (keys.some((k) => !WORKER_RESULT_ALLOWED_KEYS.has(k))) return false;
+  return keys.some((k) => WORKER_RESULT_SIGNATURE_KEYS.has(k));
+}
+
 function tryParseJsonWorkerResult(
   ticketId: string,
   finalText: string,
   workspaceDir?: string,
+  hasHardFailure = false,
+  timedOut = false,
 ): WorkerResult | null {
   const trimmed = finalText.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const fencedMatch = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
+  const candidateText = fencedMatch ? fencedMatch[1]!.trim() : trimmed;
+  if (!candidateText.startsWith("{") || !candidateText.endsWith("}")) return null;
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    return coerceWorkerResult(ticketId, parsed, workspaceDir);
+    const parsed = JSON.parse(candidateText) as unknown;
+    if (!isLikelyWorkerResultJson(parsed)) return null;
+    const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
+    if (!coerced) return null;
+    const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
+    if (
+      !canAcceptStructuredResult({
+        result: coerced,
+        hasExplicitStatus,
+        hasHardFailure,
+        timedOut,
+      })
+    ) {
+      return null;
+    }
+    return coerced;
   } catch {
     return null;
   }

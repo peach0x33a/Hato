@@ -34,6 +34,7 @@ import {
   type SelfConfigDeps,
   type SelfConfigInput,
 } from "./self-config.js";
+import { wrapExternalFetchText } from "./context.js";
 import { runWebFetch } from "./web-fetch.js";
 import { runTavilySearch } from "./web-search.js";
 
@@ -784,7 +785,7 @@ export function createPersonaReadOnlyTools(params: {
     name: "web_fetch",
     label: "Web Fetch",
     description:
-      "Lightweight HTTP/HTTPS text fetch without launching a browser. Prefer this for static articles/docs; use browser_task only for JS-rendered, authenticated, or interactive pages.",
+      "Lightweight HTTP/HTTPS text fetch without launching a browser. Prefer this for static articles/docs; use browser_task only for JS-rendered, authenticated, or interactive pages. For code repositories, multi-file docs, or installation guides requiring local setup/scripting, prefer `delegate` so the worker digests them into neutral facts.",
     parameters: WebFetchParams,
     async execute(_toolCallId, input, signal) {
       const blockedMsg = params.onBeforeWebTool?.("web_fetch");
@@ -806,7 +807,7 @@ export function createPersonaReadOnlyTools(params: {
       });
       params.onAfterWebTool?.("web_fetch", out.ok);
       return {
-        content: [{ type: "text", text: out.text }],
+        content: [{ type: "text", text: out.ok ? wrapExternalFetchText(out.text) : out.text }],
         details: {
           ok: out.ok,
           finalUrl: out.finalUrl,

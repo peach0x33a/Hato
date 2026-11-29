@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   copyFileSync,
   existsSync,
@@ -26,8 +28,11 @@ import { ImageGenJobRunner } from "../src/persona/image-gen-runner.js";
 import { isSensitiveEnvFilePath } from "../src/persona/tools.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { resolveDefaultSetupPaths } from "../src/setup/wizard.js";
+import { AcpSessionConnection, mergeAcpToolCall } from "../src/worker/acp/client.js";
 import { evaluateAcpPermissionRequest } from "../src/worker/acp/permission-policy.js";
+import { buildBuiltinPiArtifact } from "../src/worker/builtin-pi.js";
 import {
+  buildWorkerStartPrompt,
   ExternalCliRunner,
   formatSafeStartupArgsForLog,
   redactAcpProtocolLogLine,
@@ -928,6 +933,7 @@ test("TelegramAdapter ignores delayed 401 from replaced Bot instance and waits f
     // Start oldBot loop while it is the active bot, then replace with newBot before oldBot rejects 401
     const oldAc = new AbortController();
     let rejectOld!: (err: unknown) => void;
+    oldBot.isInited = () => true;
     oldBot.start = () =>
       new Promise<void>((_res, rej) => {
         rejectOld = rej;
@@ -969,4 +975,1467 @@ test("formatSafeStartupArgsForLog redacts unknown flag values while keeping allo
   assert.equal(out.includes("secret-tok-xyz"), false);
   assert.equal(out.includes("abc123"), false);
   assert.equal(out, "acp --access-token [REDACTED] --custom-secret=[REDACTED] --model gpt-5");
+});
+
+test("TelegramAdapter stop() inside inbound /reload handler does not deadlock", async () => {
+  let updateDelivered = false;
+  let stopPromiseFromHandler: Promise<void> | undefined;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 1, is_bot: true, first_name: "Hato", username: "hato_test_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        if (!updateDelivered) {
+          updateDelivered = true;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 1,
+                  message: {
+                    message_id: 10,
+                    date: Math.floor(Date.now() / 1000),
+                    chat: { id: 12345, type: "private" },
+                    from: { id: 12345, is_bot: false, first_name: "Owner" },
+                    text: "/reload",
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 50);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+  const port = (server.address() as AddressInfo).port;
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${port}`;
+
+  let adapter!: TelegramAdapter;
+  let handlerFinished = false;
+  try {
+    adapter = new TelegramAdapter({
+      config: cfg,
+      botToken: "123:test-token",
+      proxyRouter: new ScopedProxyRouter([]),
+      onInboundMessage: async () => {
+        stopPromiseFromHandler = adapter.stop();
+        await Promise.race([
+          stopPromiseFromHandler,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("stop() deadlocked inside handler")), 1500),
+          ),
+        ]);
+        handlerFinished = true;
+      },
+    });
+    await adapter.start();
+    const deadline = Date.now() + 3000;
+    while (!handlerFinished && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(handlerFinished, true);
+    assert.ok(stopPromiseFromHandler);
+    await adapter.stop();
+  } finally {
+    await adapter?.stop().catch(() => undefined);
+    server.close();
+  }
+});
+
+test("TelegramAdapter aborts persistent 503 initial getMe on endpoint rotation", async () => {
+  let healthyHits = 0;
+  const badServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error_code: 503, description: "Service Unavailable" }));
+    });
+  });
+  const goodServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        healthyHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 2, is_bot: true, first_name: "Hato2", username: "hato_good_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 40);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => badServer.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => goodServer.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const badPort = (badServer.address() as AddressInfo).port;
+  const goodPort = (goodServer.address() as AddressInfo).port;
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${badPort}`;
+
+  const adapter = new TelegramAdapter({
+    config: cfg,
+    botToken: "123:test-token",
+    proxyRouter: new ScopedProxyRouter([]),
+    onInboundMessage: async () => {},
+  });
+
+  try {
+    await adapter.start();
+    await new Promise((r) => setTimeout(r, 120));
+    const nextCfg = createDefaultHatoConfig();
+    nextCfg.owner.channels.tg.user_ids = [12345];
+    nextCfg.gateway.telegram.enabled = true;
+    nextCfg.gateway.telegram.base_url = `http://127.0.0.1:${goodPort}`;
+    adapter.updateConfig(nextCfg);
+
+    const deadline = Date.now() + 3000;
+    while (healthyHits === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(healthyHits >= 1, "healthy endpoint should receive getMe after aborting bad getMe");
+  } finally {
+    await adapter.stop();
+    badServer.close();
+    goodServer.close();
+  }
+});
+
+test("evaluateAcpPermissionRequest enforces allow_once/reject_once, includes merged locations/content, and merges multi-rule confirmations", () => {
+  const onlyAlwaysOptions = [
+    { optionId: "allow-always", name: "Allow Always", kind: "allow_always" as const },
+    { optionId: "reject-always", name: "Reject Always", kind: "reject_always" as const },
+  ];
+  const onceAndRejectAlwaysOptions = [
+    { optionId: "allow-once", name: "Allow Once", kind: "allow_once" as const },
+    { optionId: "reject-always", name: "Reject Always", kind: "reject_always" as const },
+  ];
+  const mergedToolCall = mergeAcpToolCall(
+    {
+      toolCallId: "tc-edit",
+      kind: "edit",
+      title: "edit file",
+      locations: [{ path: "/repo/a.ts", line: 10 }],
+    },
+    {
+      toolCallId: "tc-edit",
+      rawInput: { patch: "foo" },
+      content: [{ type: "diff", path: "/repo/a.ts", text: "+bar" }],
+    },
+  );
+  const reqA = {
+    sessionId: "s1",
+    toolCall: mergedToolCall as any,
+    options: onceAndRejectAlwaysOptions,
+  };
+  const reqB = {
+    sessionId: "s1",
+    toolCall: {
+      ...mergedToolCall,
+      locations: [{ path: "/repo/b.ts", line: 10 }],
+    } as any,
+    options: onceAndRejectAlwaysOptions,
+  };
+
+  // Multi-rule match: hits both MCP confirmTools and confirm_before rule in one card
+  const workerMcpPolicies = [
+    { name: "fs", allowedTools: [], deniedTools: [], confirmTools: ["edit_file"] },
+  ];
+  const reqMulti = {
+    ...reqA,
+    toolCall: { ...reqA.toolCall, name: "fs:edit_file", title: "git push /repo/a.ts" },
+  };
+
+  // First request lacking allow_once must fail immediately without issuing an unfulfillable confirmation card
+  const noOnceFirstRequest = evaluateAcpPermissionRequest({
+    request: { ...reqMulti, options: onlyAlwaysOptions },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["git push"],
+    workerMcpPolicies,
+  });
+  assert.equal(noOnceFirstRequest.confirmRequired, undefined);
+  assert.match(noOnceFirstRequest.deniedReason ?? "", /allow_once/);
+  assert.deepEqual(noOnceFirstRequest.response, { outcome: { outcome: "cancelled" } });
+
+  // Request with allow_once + reject_always issues confirmRequired and cancels (never falls back to reject_always)
+  const pending = evaluateAcpPermissionRequest({
+    request: reqMulti,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["git push"],
+    workerMcpPolicies,
+  });
+  assert.ok(pending.confirmRequired);
+  assert.match(pending.confirmRequired.reason, /fs:edit_file/);
+  assert.match(pending.confirmRequired.reason, /git push/);
+  assert.deepEqual(pending.response, { outcome: { outcome: "cancelled" } });
+
+  // Approved but CLI lacks allow_once -> must cancel instead of selecting allow_always
+  const approvedSet = new Set([pending.confirmRequired.key]);
+  const blockedNoOnce = evaluateAcpPermissionRequest({
+    request: { ...reqMulti, options: onlyAlwaysOptions },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["git push"],
+    approvedConfirmKeys: approvedSet,
+    workerMcpPolicies,
+  });
+  assert.deepEqual(blockedNoOnce.response, { outcome: { outcome: "cancelled" } });
+  assert.match(blockedNoOnce.deniedReason ?? "", /allow_once/);
+
+  // With allow_once present: different location (reqB) is NOT approved, exact match consumes all keys
+  const onceOptions = [
+    { optionId: "allow-once", name: "Allow Once", kind: "allow_once" as const },
+    { optionId: "reject-once", name: "Reject Once", kind: "reject_once" as const },
+  ];
+  const missB = evaluateAcpPermissionRequest({
+    request: { ...reqB, options: onceOptions },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["/repo/"],
+    approvedConfirmKeys: approvedSet,
+  });
+  assert.ok(missB.confirmRequired);
+
+  const allowMulti = evaluateAcpPermissionRequest({
+    request: { ...reqMulti, options: onceOptions },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["git push"],
+    approvedConfirmKeys: approvedSet,
+    workerMcpPolicies,
+  });
+  assert.deepEqual(allowMulti.response, {
+    outcome: { outcome: "selected", optionId: "allow-once" },
+  });
+  assert.ok((allowMulti.consumedConfirmKeys ?? []).includes(pending.confirmRequired.key));
+});
+
+test("shared host_repo drops directory-diff artifacts, finalText progress JSON fails on crash/timeout, builtin-pi keeps symlinked .env sensitivity, and --sandbox does not swallow next arg", () => {
+  const root = mkdtempSync(join(tmpdir(), "hato-r5-shared-"));
+  try {
+    writeFileSync(join(root, "other_ticket_report.md"), "from ticket B", "utf8");
+    const sharedRes = normalizeExternalCliResult({
+      ticketId: "t_A",
+      workspaceDir: root,
+      isHostRepo: true,
+      isSharedWorkspace: true,
+      beforeFilesSnapshot: new Set<string>(),
+      exitCode: 0,
+      signal: null,
+      finalText: "done",
+      stderrText: "",
+    });
+    assert.equal(sharedRes.artifacts.length, 0);
+
+    // P2 #1: finalText progress JSON without explicit status must not mask exitCode=1 or timedOut=true
+    const crashRes = normalizeExternalCliResult({
+      ticketId: "t_crash",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 1,
+      signal: null,
+      finalText: JSON.stringify({ narration_hint: "step 1/3 complete" }),
+      stderrText: "boom",
+    });
+    assert.equal(crashRes.status, "failed");
+
+    const timeoutRes = normalizeExternalCliResult({
+      ticketId: "t_timeout",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: true,
+      finalText: JSON.stringify({ status: "done", narration_hint: "almost done" }),
+      stderrText: "",
+    });
+    assert.equal(timeoutRes.status, "failed");
+
+    // P1 #6: builtin-pi preserves sensitive filename from symlinked .env -> app.conf
+    const targetConf = join(root, "app.conf");
+    const envLink = join(root, ".env");
+    writeFileSync(targetConf, "SECRET=1\n", "utf8");
+    symlinkSync(targetConf, envLink);
+    const artifact = buildBuiltinPiArtifact(".env", () => targetConf);
+    assert.equal(artifact.filename, ".env");
+    assert.equal(artifact.sensitive, true);
+
+    // P2 #3: antigravity-cli --sandbox boolean flag does not expose next arg
+    const logged = formatSafeStartupArgsForLog(
+      ["acp", "--sandbox", "--secret=tok123", "-c", "api_key=abc"],
+      "antigravity-cli",
+    );
+    assert.equal(logged.includes("tok123"), false);
+    assert.equal(logged.includes("api_key=abc"), false);
+    assert.equal(logged, "acp --sandbox --secret=[REDACTED] -c [REDACTED]");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("TelegramAdapter aborts persistent 503 getMe even when deleteWebhook returns 200 (rotation + direct stop)", async () => {
+  let healthyHits = 0;
+  const onlyGetMe503Server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error_code: 503, description: "Service Unavailable" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+  const goodServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        healthyHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 2, is_bot: true, first_name: "Hato2", username: "hato_good_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 40);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => onlyGetMe503Server.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => goodServer.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const badPort = (onlyGetMe503Server.address() as AddressInfo).port;
+  const goodPort = (goodServer.address() as AddressInfo).port;
+
+  // 1) Rotation when deleteWebhook=200 and only getMe=503
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${badPort}`;
+
+  const adapter1 = new TelegramAdapter({
+    config: cfg,
+    botToken: "123:test-token",
+    proxyRouter: new ScopedProxyRouter([]),
+    onInboundMessage: async () => {},
+  });
+
+  try {
+    await adapter1.start();
+    await new Promise((r) => setTimeout(r, 120));
+    const nextCfg = createDefaultHatoConfig();
+    nextCfg.owner.channels.tg.user_ids = [12345];
+    nextCfg.gateway.telegram.enabled = true;
+    nextCfg.gateway.telegram.base_url = `http://127.0.0.1:${goodPort}`;
+    adapter1.updateConfig(nextCfg);
+
+    const deadline = Date.now() + 3000;
+    while (healthyHits === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(healthyHits >= 1, "healthy endpoint should receive getMe after aborting 503 getMe");
+  } finally {
+    await adapter1.stop();
+  }
+
+  // 2) Direct stop() while getMe=503 and deleteWebhook=200 must resolve promptly
+  const adapter2 = new TelegramAdapter({
+    config: cfg,
+    botToken: "123:test-token",
+    proxyRouter: new ScopedProxyRouter([]),
+    onInboundMessage: async () => {},
+  });
+  try {
+    await adapter2.start();
+    await new Promise((r) => setTimeout(r, 120));
+    await Promise.race([
+      adapter2.stop(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("stop() hung during 503 getMe")), 1500),
+      ),
+    ]);
+  } finally {
+    await adapter2.stop().catch(() => undefined);
+    onlyGetMe503Server.close();
+    goodServer.close();
+  }
+});
+
+test("TelegramAdapter stop() overlapping with in-handler rotation prevents new Bot from polling after stop() returns", async () => {
+  let oldUpdateDelivered = false;
+  let newBotGetUpdatesAfterStop = 0;
+  let newBotMessagesAfterStop = 0;
+  let stopCompleted = false;
+
+  const oldServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 1, is_bot: true, first_name: "Old", username: "old_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        if (!oldUpdateDelivered) {
+          oldUpdateDelivered = true;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 1,
+                  message: {
+                    message_id: 1,
+                    date: Math.floor(Date.now() / 1000),
+                    chat: { id: 12345, type: "private" },
+                    from: { id: 12345, is_bot: false, first_name: "Owner" },
+                    text: "/rotate",
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 120);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  const newServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 2, is_bot: true, first_name: "New", username: "new_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        if (stopCompleted) {
+          newBotGetUpdatesAfterStop++;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 2,
+                message: {
+                  message_id: 2,
+                  date: Math.floor(Date.now() / 1000),
+                  chat: { id: 12345, type: "private" },
+                  from: { id: 12345, is_bot: false, first_name: "Owner" },
+                  text: "hello after stop",
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => oldServer.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => newServer.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const oldPort = (oldServer.address() as AddressInfo).port;
+  const newPort = (newServer.address() as AddressInfo).port;
+
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${oldPort}`;
+
+  let adapter!: TelegramAdapter;
+  let handlerEntered = false;
+  try {
+    adapter = new TelegramAdapter({
+      config: cfg,
+      botToken: "123:old-token",
+      proxyRouter: new ScopedProxyRouter([]),
+      onInboundMessage: async (msg) => {
+        if (msg.text === "/rotate") {
+          handlerEntered = true;
+          const rotatedCfg = createDefaultHatoConfig();
+          rotatedCfg.owner.channels.tg.user_ids = [12345];
+          rotatedCfg.gateway.telegram.enabled = true;
+          rotatedCfg.gateway.telegram.base_url = `http://127.0.0.1:${newPort}`;
+          adapter.updateConfig(rotatedCfg);
+          await new Promise((r) => setTimeout(r, 80));
+          return;
+        }
+        if (stopCompleted) {
+          newBotMessagesAfterStop++;
+        }
+      },
+    });
+    await adapter.start();
+    const deadline = Date.now() + 3000;
+    while (!handlerEntered && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(handlerEntered, true);
+    await adapter.stop();
+    stopCompleted = true;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(newBotMessagesAfterStop, 0);
+    assert.equal(newBotGetUpdatesAfterStop, 0);
+  } finally {
+    await adapter?.stop().catch(() => undefined);
+    oldServer.close();
+    newServer.close();
+  }
+});
+
+test("TelegramAdapter normal stop() confirms last processed update offset so /reload is not re-executed on restart", async () => {
+  let confirmedOffset = 0;
+  let reloadCount = 0;
+  const pendingUpdates = [
+    {
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 12345, type: "private" },
+        from: { id: 12345, is_bot: false, first_name: "Owner" },
+        text: "/reload",
+      },
+    },
+  ];
+
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString();
+    });
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 1, is_bot: true, first_name: "Hato", username: "hato_ack_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        let offset = 0;
+        let timeoutSec = 0;
+        try {
+          const parsed = JSON.parse(body || "{}") as { offset?: number; timeout?: number };
+          offset = typeof parsed.offset === "number" ? parsed.offset : 0;
+          timeoutSec = typeof parsed.timeout === "number" ? parsed.timeout : 0;
+        } catch {
+          // ignore
+        }
+        if (offset > confirmedOffset) {
+          confirmedOffset = offset;
+        }
+        const available = pendingUpdates.filter((u) => u.update_id >= confirmedOffset);
+        if (available.length > 0 || timeoutSec === 0) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, result: available }));
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 400);
+        req.on("close", () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as AddressInfo).port;
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${port}`;
+
+  const adapter1 = new TelegramAdapter({
+    config: cfg,
+    botToken: "123:test-token",
+    proxyRouter: new ScopedProxyRouter([]),
+    onInboundMessage: async (msg) => {
+      if (msg.text === "/reload") reloadCount++;
+    },
+  });
+  try {
+    await adapter1.start();
+    const deadline = Date.now() + 3000;
+    while (reloadCount === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(reloadCount, 1);
+    await new Promise((r) => setTimeout(r, 40));
+    await adapter1.stop();
+    assert.ok(confirmedOffset >= 2, `expected final offset >= 2, got ${confirmedOffset}`);
+
+    const adapter2 = new TelegramAdapter({
+      config: cfg,
+      botToken: "123:test-token",
+      proxyRouter: new ScopedProxyRouter([]),
+      onInboundMessage: async (msg) => {
+        if (msg.text === "/reload") reloadCount++;
+      },
+    });
+    try {
+      await adapter2.start();
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(reloadCount, 1);
+    } finally {
+      await adapter2.stop();
+    }
+  } finally {
+    await adapter1.stop().catch(() => undefined);
+    server.close();
+  }
+});
+
+test("AcpSessionConnection.loadSession preserves replayed toolCall metadata for permission requests and bare toolCallId pauses", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hato-acp-replay-"));
+  const agentScript = join(root, "replay-agent.mjs");
+  writeFileSync(
+    agentScript,
+    [
+      'import { createInterface } from "node:readline";',
+      'const rl = createInterface({ input: process.stdin });',
+      'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params.protocolVersion, agentCapabilities: { loadSession: true }, agentInfo: { name: "replay-agent", version: "1.0.0" } } });',
+      '  } else if (msg.method === "session/load") {',
+      '    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "tc-replayed", kind: "execute", name: "shell", title: "git push origin main", locations: [{ path: "/repo/main.ts" }], rawInput: { command: "git push origin main" } } } });',
+      '    setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: {} }), 25);',
+      '  } else if (msg.method === "session/prompt") {',
+      '    send({ jsonrpc: "2.0", id: "perm-1", method: "session/request_permission", params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: "tc-replayed" }, options: [{ optionId: "allow-once", name: "Allow Once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject Once", kind: "reject_once" }] } });',
+      '  } else if (msg.id === "perm-1") {',
+      '    send({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});',
+    ].join("\n"),
+    "utf8",
+  );
+
+  let seenToolCall: Record<string, unknown> | undefined;
+  const conn = new AcpSessionConnection({
+    command: process.execPath,
+    args: [agentScript],
+    cwd: root,
+    env: { ...process.env },
+    callbacks: {
+      onPermissionRequest: (req) => {
+        seenToolCall = req.toolCall as unknown as Record<string, unknown>;
+        return { outcome: { outcome: "selected", optionId: "allow-once" } };
+      },
+    },
+  });
+
+  try {
+    await conn.initialize(5000);
+    await conn.loadSession({ sessionId: "sess-replay-1", cwd: root, mcpServers: [] });
+    await conn.prompt("continue", 5000);
+    assert.ok(seenToolCall, "permission callback should have been invoked");
+    assert.equal(seenToolCall.name, "shell");
+    assert.equal(seenToolCall.title, "git push origin main");
+    assert.deepEqual(seenToolCall.locations, [{ path: "/repo/main.ts" }]);
+    assert.deepEqual(seenToolCall.rawInput, { command: "git push origin main" });
+  } finally {
+    await conn.close().catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // Missing identifying info under auto_safe must require confirmation instead of auto-allowing
+  const bareDecision = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: { toolCallId: "tc-bare-only" },
+      options: [
+        { optionId: "allow-once", name: "Allow Once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject Once", kind: "reject_once" },
+      ],
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+  });
+  assert.ok(bareDecision.confirmRequired);
+  assert.deepEqual(bareDecision.response, {
+    outcome: { outcome: "selected", optionId: "reject-once" },
+  });
+});
+
+test("evaluateAcpPermissionRequest matches confirm_before on untruncated locations, rawInput, and content", () => {
+  const options = [
+    { optionId: "allow-once", name: "Allow Once", kind: "allow_once" as const },
+    { optionId: "reject-once", name: "Reject Once", kind: "reject_once" as const },
+  ];
+
+  // 1) 8 locations: rule matches the 8th target beyond the 6-item display summary
+  const manyLocRes = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-loc",
+        kind: "edit",
+        title: "batch edit",
+        locations: [
+          { path: "a1.ts" },
+          { path: "a2.ts" },
+          { path: "a3.ts" },
+          { path: "a4.ts" },
+          { path: "a5.ts" },
+          { path: "a6.ts" },
+          { path: "a7.ts" },
+          { path: "prod/secrets/credentials.json" },
+        ],
+      } as any,
+      options,
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["credentials.json"],
+  });
+  assert.ok(manyLocRes.confirmRequired);
+
+  // 2) Long rawInput: rule appears after char 250 (beyond 180-char display slice)
+  const longCmd = `echo ${"x".repeat(250)} && rm -rf /tmp/prod-data`;
+  const longInputRes = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-raw",
+        kind: "execute",
+        title: "run script",
+        rawInput: { command: longCmd },
+      },
+      options,
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["rm -rf"],
+  });
+  assert.ok(longInputRes.confirmRequired);
+
+  // 3) 5 content entries + long newText: rule appears in 5th entry beyond 4-item / 80-char summary
+  const longContentRes = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-content",
+        kind: "edit",
+        title: "patch files",
+        content: [
+          { type: "diff", path: "f1.ts", newText: "const a = 1;" },
+          { type: "diff", path: "f2.ts", newText: "const b = 2;" },
+          { type: "diff", path: "f3.ts", newText: "const c = 3;" },
+          { type: "diff", path: "f4.ts", newText: "const d = 4;" },
+          { type: "diff", path: "f5.ts", newText: `${"y".repeat(200)} DROP TABLE users;` },
+        ],
+      } as any,
+      options,
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["DROP TABLE"],
+  });
+  assert.ok(longContentRes.confirmRequired);
+});
+
+test("mergeAcpToolCall clears stale locations/content when explicitly replaced with [] or null", () => {
+  const initial = {
+    toolCallId: "tc-clear",
+    kind: "edit",
+    title: "edit file",
+    locations: [{ path: "/repo/sensitive.env" }],
+    content: [{ type: "diff", path: "/repo/sensitive.env", newText: "SECRET=1" }],
+  };
+
+  // Omitted fields keep existing values
+  const omitted = mergeAcpToolCall(initial, { toolCallId: "tc-clear", status: "in_progress" });
+  assert.deepEqual(omitted.locations, initial.locations);
+  assert.deepEqual(omitted.content, initial.content);
+
+  // Explicit empty arrays replace previous arrays
+  const clearedByEmpty = mergeAcpToolCall(initial, {
+    toolCallId: "tc-clear",
+    locations: [],
+    content: [],
+  });
+  assert.deepEqual(clearedByEmpty.locations, []);
+  assert.deepEqual(clearedByEmpty.content, []);
+
+  // Explicit null deletes fields
+  const clearedByNull = mergeAcpToolCall(initial, {
+    toolCallId: "tc-clear",
+    locations: null,
+    content: null,
+  });
+  assert.equal("locations" in clearedByNull, false);
+  assert.equal("content" in clearedByNull, false);
+
+  // Confirmation rule on old target no longer triggers after clearing
+  const decision = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: clearedByEmpty as any,
+      options: [{ optionId: "allow-once", name: "Allow Once", kind: "allow_once" }],
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: ["sensitive.env"],
+  });
+  assert.equal(decision.confirmRequired, undefined);
+});
+
+test("shared workspace deliver_files prompt, git diff isolation, and timeout precedence", () => {
+  const root = mkdtempSync(join(tmpdir(), "hato-shared-p2-"));
+  try {
+    // 1) buildWorkerStartPrompt instructs explicit artifact registration when shared + deliver_files
+    const prompt = buildWorkerStartPrompt({
+      ticket: {
+        ticketId: "t_shared_1",
+        contextId: "ctx_1",
+        briefTitle: "生成报告",
+      } as any,
+      mandate: {
+        workspace_dir: root,
+        workspace_mode: "host_repo",
+        is_host_repo: true,
+        execution_mode: "isolated",
+        deliver_files: true,
+        confirm_before: [],
+        skills: [],
+        allowed_mcp_servers: [],
+        network: "egress",
+        timeout_ms: 60_000,
+      } as any,
+      stagedSkillsDir: null,
+      skillNames: [],
+      runEpoch: 123456,
+    });
+    assert.match(prompt, /artifacts/);
+    assert.match(prompt, /_hato_result\.t_shared_1\.json/);
+
+    // Fenced JSON output delivers artifact in shared workspace
+    writeFileSync(join(root, "report.md"), "# Report\n", "utf8");
+    const fencedRes = normalizeExternalCliResult({
+      ticketId: "t_shared_1",
+      workspaceDir: root,
+      isHostRepo: true,
+      isSharedWorkspace: true,
+      exitCode: 0,
+      signal: null,
+      finalText:
+        "```json\n" +
+        JSON.stringify({
+          ticket_id: "t_shared_1",
+          status: "done",
+          narration_hint: "报告已生成",
+          artifacts: [{ path: "report.md" }],
+        }) +
+        "\n```",
+      stderrText: "",
+    });
+    assert.equal(fencedRes.status, "done");
+    assert.equal(fencedRes.artifacts.length, 1);
+    assert.equal(fencedRes.artifacts[0]?.filename, "report.md");
+
+    // 2) Pre-existing git diff in shared host_repo must NOT turn a question into done
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir);
+    execFileSync("git", ["init"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "tracked.txt"), "v1\n", "utf8");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    // Unrelated pre-existing modification
+    writeFileSync(join(repoDir, "tracked.txt"), "v2 unrelated\n", "utf8");
+
+    const questionRes = normalizeExternalCliResult({
+      ticketId: "t_shared_q",
+      workspaceDir: repoDir,
+      isHostRepo: true,
+      isSharedWorkspace: true,
+      exitCode: 0,
+      signal: null,
+      finalText: "请问你需要 Markdown 还是 CSV 格式？",
+      stderrText: "",
+    });
+    assert.equal(questionRes.status, "needs_input");
+    assert.equal(questionRes.verbatim_blocks.length, 0);
+
+    // 3) Host timedOut=true overrides worker self-reported needs_input / awaiting_confirm
+    const timedOutFinalJson = normalizeExternalCliResult({
+      ticketId: "t_to_json",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: true,
+      finalText: JSON.stringify({
+        ticket_id: "t_to_json",
+        status: "needs_input",
+        narration_hint: "需要更多信息",
+        question: "请确认？",
+      }),
+      stderrText: "",
+    });
+    assert.equal(timedOutFinalJson.status, "failed");
+
+    writeFileSync(
+      join(root, "_hato_result.t_to_file.json"),
+      JSON.stringify({
+        ticket_id: "t_to_file",
+        status: "awaiting_confirm",
+        narration_hint: "请确认",
+        confirm_action: "rm",
+      }),
+      "utf8",
+    );
+    const timedOutFile = normalizeExternalCliResult({
+      ticketId: "t_to_file",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: true,
+      finalText: "",
+      stderrText: "",
+    });
+    assert.equal(timedOutFile.status, "failed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("TelegramAdapter stops dispatching remaining updates in same batch after stop() so /new runs once after restart", async () => {
+  let confirmedOffset = 0;
+  let reloadCount = 0;
+  let newCount = 0;
+  let batchServed = false;
+  const updates = [
+    {
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 12345, type: "private" },
+        from: { id: 12345, is_bot: false, first_name: "Owner" },
+        text: "/reload",
+      },
+    },
+    {
+      update_id: 2,
+      message: {
+        message_id: 11,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 12345, type: "private" },
+        from: { id: 12345, is_bot: false, first_name: "Owner" },
+        text: "/new",
+      },
+    },
+  ];
+
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString();
+    });
+    req.on("end", () => {
+      if (req.url?.includes("/getMe")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 1, is_bot: true, first_name: "Hato", username: "hato_batch_bot" },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes("/getUpdates")) {
+        let offset = 0;
+        let timeoutSec = 0;
+        try {
+          const parsed = JSON.parse(body || "{}") as { offset?: number; timeout?: number };
+          offset = typeof parsed.offset === "number" ? parsed.offset : 0;
+          timeoutSec = typeof parsed.timeout === "number" ? parsed.timeout : 0;
+        } catch {
+          // ignore
+        }
+        if (offset > confirmedOffset) {
+          confirmedOffset = offset;
+        }
+        const available = updates.filter((u) => u.update_id >= confirmedOffset);
+        if (available.length > 0) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, result: available }));
+          return;
+        }
+        if (timeoutSec === 0) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, result: [] }));
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: [] }));
+          }
+        }, 400);
+        req.on("close", () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: true }));
+    });
+  });
+
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as AddressInfo).port;
+  const cfg = createDefaultHatoConfig();
+  cfg.owner.channels.tg.user_ids = [12345];
+  cfg.gateway.telegram.enabled = true;
+  cfg.gateway.telegram.base_url = `http://127.0.0.1:${port}`;
+
+  let adapter1!: TelegramAdapter;
+  try {
+    adapter1 = new TelegramAdapter({
+      config: cfg,
+      botToken: "123:test-token",
+      proxyRouter: new ScopedProxyRouter([]),
+      onInboundMessage: async (msg) => {
+        if (msg.text === "/reload") {
+          reloadCount++;
+          await adapter1.stop();
+          return;
+        }
+        if (msg.text === "/new") {
+          newCount++;
+        }
+      },
+    });
+    await adapter1.start();
+    const d1 = Date.now() + 3000;
+    while (reloadCount === 0 && Date.now() < d1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(reloadCount, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    await adapter1.stop();
+    assert.equal(newCount, 0, "/new in same batch after stop() must not be dispatched");
+    assert.equal(confirmedOffset, 2, "grammY stop() confirms up to update 1 (offset=2)");
+
+    const adapter2 = new TelegramAdapter({
+      config: cfg,
+      botToken: "123:test-token",
+      proxyRouter: new ScopedProxyRouter([]),
+      onInboundMessage: async (msg) => {
+        if (msg.text === "/reload") reloadCount++;
+        if (msg.text === "/new") newCount++;
+      },
+    });
+    try {
+      await adapter2.start();
+      const d2 = Date.now() + 3000;
+      while (newCount === 0 && Date.now() < d2) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(reloadCount, 1);
+      assert.equal(newCount, 1, "/new should execute exactly once after restart");
+    } finally {
+      await adapter2.stop();
+    }
+  } finally {
+    await adapter1?.stop().catch(() => undefined);
+    server.close();
+  }
+});
+
+test("mergeAcpToolCall preserves known name/kind/rawInput when incremental update sends null (ACP v1)", () => {
+  const initial = {
+    toolCallId: "tc-mcp-1",
+    name: "mcp__db__drop_table",
+    kind: "execute",
+    title: "Drop table",
+    rawInput: { sql: "DROP TABLE users;" },
+    locations: [{ path: "/repo/db.sql" }],
+    content: [{ type: "diff", path: "/repo/db.sql", text: "DROP TABLE users;" }],
+  };
+
+  const patched = mergeAcpToolCall(initial, {
+    toolCallId: "tc-mcp-1",
+    name: null,
+    kind: null,
+    title: "Run DB step",
+    rawInput: null,
+  });
+
+  assert.equal(patched.name, "mcp__db__drop_table");
+  assert.equal(patched.kind, "execute");
+  assert.equal(patched.title, "Run DB step");
+  assert.deepEqual(patched.rawInput, { sql: "DROP TABLE users;" });
+
+  const decision = evaluateAcpPermissionRequest({
+    request: {
+      sessionId: "s1",
+      toolCall: patched as any,
+      options: [
+        { optionId: "allow-once", name: "Allow Once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject Once", kind: "reject_once" },
+      ],
+    },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+    workerMcpPolicies: [
+      { name: "db", allowedTools: [], deniedTools: ["drop_table"], confirmTools: [] },
+    ],
+  });
+  assert.match(decision.deniedReason ?? "", /denied_tools/);
+
+  // locations: [] and content: [] still explicitly clear collections
+  const cleared = mergeAcpToolCall(patched, {
+    toolCallId: "tc-mcp-1",
+    locations: [],
+    content: [],
+  });
+  assert.deepEqual(cleared.locations, []);
+  assert.deepEqual(cleared.content, []);
+});
+
+test("evaluateAcpPermissionRequest binds incomplete toolCall confirmation keys to sessionId and toolCallId", () => {
+  const options = [
+    { optionId: "allow-once", name: "Allow Once", kind: "allow_once" as const },
+    { optionId: "reject-once", name: "Reject Once", kind: "reject_once" as const },
+  ];
+
+  const reqS1Tc1 = {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-1" },
+    options,
+  };
+  const reqS1Tc2 = {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-2" },
+    options,
+  };
+  const reqS2Tc1 = {
+    sessionId: "s2",
+    toolCall: { toolCallId: "tc-1" },
+    options,
+  };
+
+  const d1 = evaluateAcpPermissionRequest({
+    request: reqS1Tc1,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+  });
+  const d2 = evaluateAcpPermissionRequest({
+    request: reqS1Tc2,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+  });
+  const d3 = evaluateAcpPermissionRequest({
+    request: reqS2Tc1,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+  });
+
+  assert.ok(d1.confirmRequired);
+  assert.ok(d2.confirmRequired);
+  assert.ok(d3.confirmRequired);
+  assert.notEqual(d1.confirmRequired.key, d2.confirmRequired.key);
+  assert.notEqual(d1.confirmRequired.key, d3.confirmRequired.key);
+
+  const approvedOnlyS1Tc1 = new Set([d1.confirmRequired.key]);
+
+  // Approving s1/tc-1 must NOT allow s1/tc-2 or s2/tc-1
+  const tryTc2 = evaluateAcpPermissionRequest({
+    request: reqS1Tc2,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+    approvedConfirmKeys: approvedOnlyS1Tc1,
+  });
+  assert.ok(tryTc2.confirmRequired);
+
+  const tryS2 = evaluateAcpPermissionRequest({
+    request: reqS2Tc1,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+    approvedConfirmKeys: approvedOnlyS1Tc1,
+  });
+  assert.ok(tryS2.confirmRequired);
+
+  // Approving s1/tc-1 DOES allow s1/tc-1
+  const allowTc1 = evaluateAcpPermissionRequest({
+    request: reqS1Tc1,
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+    approvedConfirmKeys: approvedOnlyS1Tc1,
+  });
+  assert.equal(allowTc1.confirmRequired, undefined);
+  assert.deepEqual(allowTc1.response, {
+    outcome: { outcome: "selected", optionId: "allow-once" },
+  });
+
+  // Missing toolCallId on bare request is rejected outright
+  const missingId = evaluateAcpPermissionRequest({
+    request: { sessionId: "s1", toolCall: { toolCallId: "" }, options },
+    permissionPreset: "auto_safe",
+    executionMode: "isolated",
+    confirmBefore: [],
+  });
+  assert.equal(missingId.confirmRequired, undefined);
+  assert.ok(missingId.deniedReason);
+});
+
+test("ExternalCliRunner delivers shared-workspace artifacts registered on resume after needs_input", async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "hato-shared-resume-"));
+  const workspaceDir = join(tempRoot, "host-repo");
+  mkdirSync(workspaceDir, { recursive: true });
+  const agentScript = join(tempRoot, "shared-resume-agent.mjs");
+  writeFileSync(
+    agentScript,
+    [
+      'import { createInterface } from "node:readline";',
+      'import { writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      'const rl = createInterface({ input: process.stdin });',
+      'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+      'let cwd = process.cwd();',
+      'let manifestName = "";',
+      'let turn = 0;',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params.protocolVersion, agentCapabilities: { loadSession: true }, agentInfo: { name: "shared-resume-agent", version: "1.0.0" } } });',
+      '  } else if (msg.method === "session/new") {',
+      '    cwd = msg.params.cwd || cwd;',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-shared-1" } });',
+      '  } else if (msg.method === "session/prompt") {',
+      '    turn++;',
+      '    const promptText = (msg.params.prompt || []).map((p) => p.text || "").join("");',
+      '    if (turn === 1) {',
+      '      const m = promptText.match(/(_hato_result\\.[^`\\s]+\\.json)/);',
+      '      manifestName = m ? m[1] : "";',
+      '      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "请问需要什么格式？" } } } });',
+      '      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '    } else {',
+      '      writeFileSync(join(cwd, "report.md"), "# Shared Report\\n", "utf8");',
+      '      if (manifestName) {',
+      '        writeFileSync(join(cwd, manifestName), JSON.stringify({ ticket_id: "tk-shared-resume-1", status: "done", narration_hint: "已生成报告", artifacts: [{ path: "report.md" }] }), "utf8");',
+      '      }',
+      '      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "已按要求生成 report.md" } } } });',
+      '      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n"),
+    "utf8",
+  );
+
+  const config = createDefaultHatoConfig();
+  config.paths.workspaces_dir = join(tempRoot, "workspaces");
+  config.paths.sqlite = join(tempRoot, "hato.db");
+  config.worker.external_cli.claude_code = {
+    enabled: true,
+    command: process.execPath,
+    acp_args: [agentScript],
+  };
+
+  const runner = new ExternalCliRunner({
+    getHatoConfig: () => config,
+    getMcpConfig: () => ({ servers: {} }),
+    proxyRouter: new ScopedProxyRouter([]),
+    verifyBackendCapabilities: async () => ({ ok: true }),
+  });
+
+  const ticket = {
+    ticketId: "tk-shared-resume-1",
+    canonicalUserId: "user-1",
+    backend: "claude-code" as const,
+    briefTitle: "共享仓库生成报告",
+    contextId: "ctx-1",
+    externalSessionId: null,
+  };
+  const mandate = {
+    workspace_mode: "host_repo" as const,
+    workspace_dir: workspaceDir,
+    is_host_repo: true,
+    execution_mode: "isolated" as const,
+    deliver_files: true,
+    network: "none" as const,
+    timeout_ms: 10_000,
+    skills: [],
+    allowed_mcp_servers: [],
+    confirm_before: [],
+  };
+
+  try {
+    const first = await runner.execute(ticket, mandate);
+    assert.equal(first.status, "needs_input");
+
+    const second = await runner.resume(ticket, mandate, "请生成 Markdown 格式");
+    assert.equal(second.status, "done");
+    assert.equal(second.artifacts.length, 1);
+    assert.equal(second.artifacts[0]?.filename, "report.md");
+  } finally {
+    await runner.abortAll();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("result-normalizer prioritizes timedOut over confirmRequired and preserves ordinary JSON answers", () => {
+  const root = mkdtempSync(join(tmpdir(), "hato-norm-p2-"));
+  try {
+    // 1) Host timedOut takes precedence over host-recorded confirmRequired
+    const timedOutWithConfirm = normalizeExternalCliResult({
+      ticketId: "t_to_confirm",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      timedOut: true,
+      confirmRequired: { key: "rule:git push:abc", reason: "命中高危确认规则" },
+      finalText: "",
+      stderrText: "",
+    });
+    assert.equal(timedOutWithConfirm.status, "failed");
+    assert.deepEqual(timedOutWithConfirm.caveats, ["执行超时被中止"]);
+    assert.equal(timedOutWithConfirm.confirm_key, undefined);
+
+    // 2) Ordinary business JSON (fenced or raw, with or without status) must NOT be treated as WorkerResult
+    const fencedBusinessJson = "```json\n" + JSON.stringify({ weekly_total: 42 }) + "\n```";
+    const resFenced = normalizeExternalCliResult({
+      ticketId: "t_json_1",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      finalText: fencedBusinessJson,
+      stderrText: "",
+    });
+    assert.equal(resFenced.status, "done");
+    assert.match(resFenced.narration_hint, /weekly_total/);
+    assert.equal(resFenced.verbatim_blocks.length, 1);
+    assert.match(resFenced.verbatim_blocks[0]?.content ?? "", /weekly_total/);
+
+    const rawBusinessJson = JSON.stringify({ status: "done", weekly_total: 99 });
+    const resRawWithStatus = normalizeExternalCliResult({
+      ticketId: "t_json_2",
+      workspaceDir: root,
+      isHostRepo: false,
+      exitCode: 0,
+      signal: null,
+      finalText: rawBusinessJson,
+      stderrText: "",
+    });
+    assert.equal(resRawWithStatus.status, "done");
+    assert.match(resRawWithStatus.narration_hint, /weekly_total/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

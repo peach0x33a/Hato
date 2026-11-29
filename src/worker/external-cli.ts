@@ -93,7 +93,6 @@ function redactInlineArgSecret(arg: string): string {
 const SAFE_STARTUP_VALUE_FLAGS = new Set([
   "--model",
   "-m",
-  "--sandbox",
   "--approval-mode",
   "--permission-mode",
   "--mode",
@@ -103,20 +102,32 @@ const SAFE_STARTUP_VALUE_FLAGS = new Set([
   "--dir",
 ]);
 
+const BACKEND_BOOLEAN_FLAGS: Partial<Record<ExternalCliBackend, ReadonlySet<string>>> = {
+  "antigravity-cli": new Set(["--sandbox", "--dangerously-skip-permissions"]),
+};
+
 /**
  * Format CLI startup args for application logs using an allowlist so arbitrary flag values
  * (such as `--access-token <secret>`) are never logged in plaintext.
  */
-export function formatSafeStartupArgsForLog(args: readonly string[]): string {
+export function formatSafeStartupArgsForLog(
+  args: readonly string[],
+  backend?: ExternalCliBackend,
+): string {
   const out: string[] = [];
+  const booleanFlags = backend ? BACKEND_BOOLEAN_FLAGS[backend] : undefined;
   let expectAllowlistedValue = false;
   let expectRedactedValue = false;
 
   for (const arg of args) {
     if (expectAllowlistedValue) {
-      out.push(arg);
-      expectAllowlistedValue = false;
-      continue;
+      if (arg.startsWith("-")) {
+        expectAllowlistedValue = false;
+      } else {
+        out.push(redactInlineArgSecret(arg));
+        expectAllowlistedValue = false;
+        continue;
+      }
     }
     if (expectRedactedValue) {
       if (arg.startsWith("-")) {
@@ -131,10 +142,17 @@ export function formatSafeStartupArgsForLog(args: readonly string[]): string {
       const eqIdx = arg.indexOf("=");
       if (eqIdx > 0) {
         const flagName = arg.slice(0, eqIdx);
-        out.push(SAFE_STARTUP_VALUE_FLAGS.has(flagName) ? arg : `${flagName}=[REDACTED]`);
+        const val = arg.slice(eqIdx + 1);
+        out.push(
+          SAFE_STARTUP_VALUE_FLAGS.has(flagName) && !booleanFlags?.has(flagName)
+            ? `${flagName}=${redactInlineArgSecret(val)}`
+            : `${flagName}=[REDACTED]`,
+        );
       } else {
         out.push(arg);
-        if (SAFE_STARTUP_VALUE_FLAGS.has(arg)) {
+        if (booleanFlags?.has(arg)) {
+          // Boolean switch: takes no value argument.
+        } else if (SAFE_STARTUP_VALUE_FLAGS.has(arg)) {
           expectAllowlistedValue = true;
         } else {
           expectRedactedValue = true;
@@ -442,8 +460,10 @@ export class ExternalCliRunner implements ExecutionRunner {
     const executionMode: WorkerExecutionMode =
       mandate.execution_mode === "vm_unrestricted" ? "vm_unrestricted" : "isolated";
     const isVmUnrestricted = executionMode === "vm_unrestricted";
+    const isSharedWorkspace =
+      isVmUnrestricted || mandate.is_host_repo || mandate.workspace_mode === "host_repo";
     mkdirSync(mandate.workspace_dir, { recursive: true });
-    const beforeSnapshot = isVmUnrestricted
+    const beforeSnapshot = isSharedWorkspace
       ? undefined
       : snapshotWorkspaceFiles(mandate.workspace_dir);
 
@@ -519,7 +539,7 @@ export class ExternalCliRunner implements ExecutionRunner {
 
     logInfo(
       "WORKER",
-      `starting ACP ${backend} ticket=${ticket.ticketId} cwd=${mandate.workspace_dir} cmd=${overlay.command} args=${formatSafeStartupArgsForLog(overlay.args)}`,
+      `starting ACP ${backend} ticket=${ticket.ticketId} cwd=${mandate.workspace_dir} cmd=${overlay.command} args=${formatSafeStartupArgsForLog(overlay.args, backend)}`,
     );
 
     const logStream = createWriteStream(acpLogPath, { flags: "a", encoding: "utf8" });
@@ -580,8 +600,11 @@ export class ExternalCliRunner implements ExecutionRunner {
           this.pendingConfirmKeyByTicket.set(ticket.ticketId, decision.confirmRequired.key);
           conn.recordConfirmRequired(decision.confirmRequired);
         } else {
-          if (decision.consumedConfirmKey) {
-            approvedConfirmKeys?.delete(decision.consumedConfirmKey);
+          const keysToConsume =
+            decision.consumedConfirmKeys ??
+            (decision.consumedConfirmKey ? [decision.consumedConfirmKey] : []);
+          for (const key of keysToConsume) {
+            approvedConfirmKeys?.delete(key);
           }
           if (decision.deniedReason) {
             conn.recordPermissionDenied(decision.deniedReason);
@@ -658,6 +681,7 @@ export class ExternalCliRunner implements ExecutionRunner {
             mandate,
             stagedSkillsDir: overlay.stagedSkillsDir,
             skillNames: selectedSkills.map((s) => s.name),
+            runEpoch,
             extraUserNote:
               params.mode === "resume" ? params.userReply : params.userReplyFallback,
           });
@@ -819,11 +843,12 @@ export function buildContextMcpSpec(params: {
   };
 }
 
-function buildWorkerStartPrompt(params: {
+export function buildWorkerStartPrompt(params: {
   ticket: TicketExecutionHandle;
   mandate: WorkerMandate;
   stagedSkillsDir: string | null;
   skillNames: string[];
+  runEpoch?: number;
   extraUserNote?: string;
 }): string {
   const lines = [
@@ -852,9 +877,23 @@ function buildWorkerStartPrompt(params: {
       `- 边界约束：遇到以下高危动作 [${params.mandate.confirm_before.join(", ")}] 时，不要擅自执行，请说明需确认动作后结束等待确认。`,
     );
   }
-  lines.push(
-    "- 请直接完成任务并在最后输出清晰客观的结果总结（如生成文件或命令结果请给出准确路径与事实）。",
-  );
+  const isSharedWorkspace =
+    params.mandate.execution_mode === "vm_unrestricted" ||
+    params.mandate.is_host_repo ||
+    params.mandate.workspace_mode === "host_repo";
+  if (isSharedWorkspace && params.mandate.deliver_files) {
+    const safeTicketId = params.ticket.ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
+    const resultFileName = `_hato_result.${safeTicketId}.json`;
+    lines.push(
+      "- 本工单运行在共享工作区且开启了 `deliver_files`（文件交付）；为避免误发其他工单文件，系统不会扫描整目录。请务必显式登记本单生成的附件 `artifacts`（仅在自然语言中提及路径不会触发文件交付；也不要登记其他工单或无关文件）：",
+      `  1) 方式 A：最终回复仅输出纯 JSON 对象：{"ticket_id":"${params.ticket.ticketId}","status":"done","narration_hint":"<客观结果总结>","artifacts":[{"path":"<本单产物相对或绝对路径>"}]}；或`,
+      `  2) 方式 B：在工作区根目录写入 \`${resultFileName}\`（内容为上述 JSON 对象），随后再输出自然语言结果总结。`,
+    );
+  } else {
+    lines.push(
+      "- 请直接完成任务并在最后输出清晰客观的结果总结（如生成文件或命令结果请给出准确路径与事实）。",
+    );
+  }
   if (params.extraUserNote?.trim()) {
     lines.push(`\n补充信息：${params.extraUserNote.trim()}`);
   }
