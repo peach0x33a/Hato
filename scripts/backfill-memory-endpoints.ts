@@ -122,9 +122,17 @@ if (import.meta.main) {
       config: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       overwrite: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
     },
     strict: true,
   });
+
+  if (values.help) {
+    console.log(
+      "Usage: bun scripts/backfill-memory-endpoints.ts --db <sqlite-path> --provider <hindsight|memoryecho> (--endpoint <url> | --config <hato.toml>) [--dry-run] [--overwrite]",
+    );
+    process.exit(0);
+  }
 
   if (!values.db || !values.provider || (!values.endpoint && !values.config)) {
     console.error(
