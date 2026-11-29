@@ -664,3 +664,42 @@ test("Issue 3b: /new reset excludes all messages at or before cutoff timestamp (
     dbHandle.close();
   }
 });
+
+test("Issue 3c: existing /new reset boundary with non-null compactedUntilMsgId still excludes same-ms archived messages", () => {
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+
+    const a = repo.appendRawMessage({
+      id: "msg_1_legacy",
+      canonicalUserId: "owner",
+      channel: "web",
+      role: "user",
+      content: "archived 1",
+      createdAt: 6000,
+    });
+    repo.appendRawMessage({
+      id: "msg_2_legacy",
+      canonicalUserId: "owner",
+      channel: "web",
+      role: "assistant",
+      content: "archived 2",
+      createdAt: 6000,
+    });
+
+    // Simulate pre-existing DB state created by an earlier /new where compactedUntilMsgId was non-null
+    repo.commitCompaction({
+      canonicalUserId: "owner",
+      summaryText: "",
+      compactedUntilMsgId: a.id,
+      compactedUntilTs: 6000,
+    });
+    repo.setRuntimeSetting("session_reset_at:owner", { resetAt: 6000 });
+
+    const wm = repo.getWorkingMemory("owner");
+    const hot = repo.getHotMessages("owner", wm.compactedUntilTs, wm.compactedUntilMsgId);
+    assert.equal(hot.length, 0);
+  } finally {
+    dbHandle.close();
+  }
+});

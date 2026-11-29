@@ -339,16 +339,18 @@ export class HatoRepository {
     compactedUntilTs: number,
     compactedUntilMsgId?: string | null,
   ): RawMessageRecord[] {
-    const cursorFilter =
-      compactedUntilMsgId
-        ? or(
-            gt(rawMessages.createdAt, compactedUntilTs),
-            and(
-              eq(rawMessages.createdAt, compactedUntilTs),
-              gt(rawMessages.id, compactedUntilMsgId),
-            ),
-          )!
-        : gt(rawMessages.createdAt, compactedUntilTs);
+    const resetAt = this.getSessionResetAt(canonicalUserId);
+    const isResetBoundary =
+      !compactedUntilMsgId || (resetAt !== null && compactedUntilTs <= resetAt);
+    const cursorFilter = isResetBoundary
+      ? gt(rawMessages.createdAt, compactedUntilTs)
+      : or(
+          gt(rawMessages.createdAt, compactedUntilTs),
+          and(
+            eq(rawMessages.createdAt, compactedUntilTs),
+            gt(rawMessages.id, compactedUntilMsgId),
+          ),
+        )!;
 
     const rows = this.db
       .select()

@@ -139,7 +139,7 @@ export class MemoryCurator {
       return fallback.isConfigured() ? fallback : null;
     }
 
-    if (normalized === "hindsight") {
+    if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
       const hsCfg = resolveHindsightConfig(this.hatoConfig);
       const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
       return fallback.isConfigured() ? fallback : null;

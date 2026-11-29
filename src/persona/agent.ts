@@ -1918,6 +1918,10 @@ export class PersonaRuntime {
       : "\n";
 
     if (sentParts.length === 0) {
+      const resetAt = this.repo.getSessionResetAt(params.canonicalUserId);
+      const isResetBoundary =
+        params.compactedUntilMsgId === null ||
+        (resetAt !== null && params.compactedUntilTs <= resetAt);
       const recent = this.repo.listRecentMessages(params.canonicalUserId, 8);
       for (let i = recent.length - 1; i >= 0; i--) {
         const msg = recent[i]!;
@@ -1926,9 +1930,9 @@ export class PersonaRuntime {
         }
         const isAfterCursor =
           msg.createdAt > params.compactedUntilTs ||
-          (params.compactedUntilMsgId !== null &&
+          (!isResetBoundary &&
             msg.createdAt === params.compactedUntilTs &&
-            msg.id > params.compactedUntilMsgId);
+            msg.id > params.compactedUntilMsgId!);
         if (msg.role === "assistant" && isAfterCursor) {
           const parsed = parsePureErrorInterruptionNotice(msg.content);
           if (parsed) {

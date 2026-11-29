@@ -2142,14 +2142,14 @@ async function main(): Promise<void> {
     clearInterval(updatePeriodicTimer);
     proactiveCareScheduler.dispose();
     scriptScheduler.dispose();
-    compactionManager.dispose();
-    memoryCurator.dispose();
     await webConsoleServer?.stop();
     await tgAdapter?.stop();
     await qqAdapter?.stop();
     await debouncer.flushNow();
     await debouncer.waitForIdle();
     debouncer.dispose();
+    compactionManager.dispose();
+    memoryCurator.dispose();
     await ticketCoordinator.abortAll().catch(() => undefined);
     await browserRuntime.dispose();
     await markdownRenderer.dispose();
