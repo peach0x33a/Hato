@@ -1,0 +1,610 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { EventBus } from "../src/bus/actor-bus.js";
+import type { WorkerExecutionDispatcher } from "../src/contracts/worker.js";
+import { openDatabase } from "../src/db/client.js";
+import { HatoRepository } from "../src/db/repo.js";
+import { partitionTicketArtifacts } from "../src/dispatch/artifact-delivery.js";
+import { TicketCoordinator } from "../src/dispatch/coordinator.js";
+import type { NeutralRouter } from "../src/dispatch/router.js";
+import { parseWorkerMandate, type RouterDecision, type WorkerResult } from "../src/dispatch/schema.js";
+import { ConfirmationService } from "../src/gateway/confirmation.js";
+import type { InboundBatch } from "../src/gateway/types.js";
+import { createDefaultHatoConfig } from "../src/setup/presets.js";
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeBatch(text: string, msgId = `pm_${Date.now()}_${Math.random()}`): InboundBatch {
+  return {
+    canonicalUserId: "owner",
+    originChannel: "tg",
+    combinedText: text,
+    attachments: [],
+    latestPlatformMsgId: msgId,
+    firstTimestampMs: Date.now(),
+    lastTimestampMs: Date.now(),
+  };
+}
+
+function setupRepo() {
+  const dbHandle = openDatabase(":memory:");
+  const repo = new HatoRepository(dbHandle.db);
+  repo.ensureOwner({
+    canonicalUserId: "owner",
+    timezone: "Asia/Shanghai",
+    proactiveChannel: "tg",
+  });
+  return { dbHandle, repo };
+}
+
+test("Issue 1A: cancelling a needs_input ticket while classifier is pending prevents resurrection and duplicate reply", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    const classifierGate = createDeferred<{
+      route: "reply_ticket" | "persona_chat";
+      ticket_id?: string;
+      objective_reply?: string;
+    }>();
+
+    let workerExecuteCount = 0;
+    let workerResumeCount = 0;
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async (ticket) => {
+        workerExecuteCount += 1;
+        return {
+          ticket_id: ticket.ticketId,
+          status: "done",
+          narration_hint: "done",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [],
+        };
+      },
+      resume: async (ticket) => {
+        workerResumeCount += 1;
+        return {
+          ticket_id: ticket.ticketId,
+          status: "done",
+          narration_hint: "resumed",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [],
+        };
+      },
+      abort: async () => {},
+      abortAll: async () => {},
+    };
+
+    const router = {
+      routeDelegation: async (): Promise<RouterDecision> => ({
+        decision: "needs_input",
+        brief_title: "需要补充信息",
+        question: "请提供目标路径",
+      }),
+      classifyNeedsInputReply: async () => classifierGate.promise,
+    } as unknown as NeutralRouter;
+
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+    });
+
+    const ticket = repo.createTicket({
+      id: "t_cancel_race",
+      canonicalUserId: "owner",
+      status: "needs_input",
+      backend: "builtin-pi",
+      briefTitle: "测试取消竞态",
+      originChannel: "tg",
+      mandateJson: JSON.stringify({
+        workspace_mode: "isolated",
+        workspace_dir: "/tmp/ws",
+        is_host_repo: false,
+        network: "egress",
+        timeout_ms: 60000,
+        skills: [],
+        allowed_mcp_servers: [],
+        confirm_before: [],
+      }),
+    });
+
+    const msgCountBefore = repo.listRecentMessages("owner", 50).length;
+
+    const routePromise = coordinator.tryRouteInboundToTicket(makeBatch("路径是 /tmp/a"));
+    // Wait a microtask so classifyNeedsInputReply is awaiting classifierGate
+    await Promise.resolve();
+
+    const abortMsg = await coordinator.abortTicket(ticket.id);
+    assert.match(abortMsg, /已中止工单/);
+    assert.equal(repo.getTicket(ticket.id)?.status, "cancelled");
+
+    classifierGate.resolve({
+      route: "reply_ticket",
+      ticket_id: ticket.id,
+      objective_reply: "路径是 /tmp/a",
+    });
+
+    const routeRes = await routePromise;
+    await coordinator.waitForIdle();
+
+    assert.equal(routeRes.handledByTicket, false);
+    assert.equal(repo.getTicket(ticket.id)?.status, "cancelled");
+    assert.equal(workerExecuteCount, 0);
+    assert.equal(workerResumeCount, 0);
+    assert.equal(repo.listRecentMessages("owner", 50).length, msgCountBefore);
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Issue 1A: two concurrent replies for the same needs_input ticket only resume once", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    const gate1 = createDeferred<{
+      route: "reply_ticket" | "persona_chat";
+      ticket_id?: string;
+      objective_reply?: string;
+    }>();
+    const gate2 = createDeferred<{
+      route: "reply_ticket" | "persona_chat";
+      ticket_id?: string;
+      objective_reply?: string;
+    }>();
+    let callIdx = 0;
+    let resumeCount = 0;
+
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async () => {
+        throw new Error("unexpected execute");
+      },
+      resume: async (ticket) => {
+        resumeCount += 1;
+        return {
+          ticket_id: ticket.ticketId,
+          status: "done",
+          narration_hint: "ok",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [],
+        };
+      },
+      abort: async () => {},
+      abortAll: async () => {},
+    };
+
+    const router = {
+      routeDelegation: async () => {
+        throw new Error("unexpected routeDelegation");
+      },
+      classifyNeedsInputReply: async () => {
+        callIdx += 1;
+        return callIdx === 1 ? gate1.promise : gate2.promise;
+      },
+    } as unknown as NeutralRouter;
+
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+    });
+
+    const ticket = repo.createTicket({
+      id: "t_conc_reply",
+      canonicalUserId: "owner",
+      status: "needs_input",
+      backend: "builtin-pi",
+      briefTitle: "并发回复",
+      originChannel: "tg",
+      mandateJson: JSON.stringify({
+        workspace_mode: "isolated",
+        workspace_dir: "/tmp/ws",
+        is_host_repo: false,
+        network: "egress",
+        timeout_ms: 60000,
+        skills: [],
+        allowed_mcp_servers: [],
+        confirm_before: [],
+      }),
+    });
+
+    const p1 = coordinator.tryRouteInboundToTicket(makeBatch("回复1"));
+    const p2 = coordinator.tryRouteInboundToTicket(makeBatch("回复2"));
+
+    gate1.resolve({ route: "reply_ticket", ticket_id: ticket.id, objective_reply: "回复1" });
+    gate2.resolve({ route: "reply_ticket", ticket_id: ticket.id, objective_reply: "回复2" });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    await coordinator.waitForIdle();
+
+    assert.equal([r1.handledByTicket, r2.handledByTicket].filter(Boolean).length, 1);
+    assert.equal(resumeCount, 1);
+    assert.equal(repo.getTicket(ticket.id)?.status, "done");
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Issue 1B: worker returning failed while abortTicket is cancelling preserves cancelled and emits no failure notification", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    const workerGate = createDeferred<WorkerResult>();
+    const emittedResults: WorkerResult[] = [];
+    bus.on("ticket_result", (ev) => {
+      emittedResults.push(ev.result);
+    });
+
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async () => workerGate.promise,
+      resume: async () => {
+        throw new Error("unexpected resume");
+      },
+      abort: async (ticketId) => {
+        // Simulate worker emitting failed right during dispatcher.abort()
+        workerGate.resolve({
+          ticket_id: ticketId,
+          status: "failed",
+          narration_hint: "aborted by signal",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: ["aborted"],
+        });
+        // Even if backend cleanup throws, cancelled must be preserved
+        throw new Error("backend cleanup socket closed");
+      },
+      abortAll: async () => {},
+    };
+
+    const router = {
+      routeDelegation: async (): Promise<RouterDecision> => ({
+        decision: "ticket",
+        backend: "builtin-pi",
+        brief_title: "执行任务",
+        context_range: { from_msg_id: "m1", to_msg_id: "m2" },
+        workspace_mode: "isolated",
+      }),
+      classifyNeedsInputReply: async () => ({ route: "persona_chat" as const }),
+    } as unknown as NeutralRouter;
+
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+    });
+
+    const { ticketId } = coordinator.enqueueDelegation({
+      canonicalUserId: "owner",
+      originChannel: "tg",
+      hint: "run task",
+    });
+
+    // Wait until ticket transitions to running and worker is awaiting workerGate
+    for (let i = 0; i < 20 && repo.getTicket(ticketId)?.status !== "running"; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(repo.getTicket(ticketId)?.status, "running");
+
+    const abortMsg = await coordinator.abortTicket(ticketId);
+    await coordinator.waitForIdle();
+
+    assert.match(abortMsg, /已中止工单/);
+    assert.equal(repo.getTicket(ticketId)?.status, "cancelled");
+    assert.equal(emittedResults.length, 0);
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Issue 2: deliverFiles survives two consecutive needs_input rounds across TicketCoordinator reconstruction, and defaults to false", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-deliver-files-"));
+  const dbPath = join(tempDir, "hato.sqlite");
+  const dbHandle1 = openDatabase(dbPath);
+  try {
+    const repo1 = new HatoRepository(dbHandle1.db);
+    repo1.ensureOwner({
+      canonicalUserId: "owner",
+      timezone: "Asia/Shanghai",
+      proactiveChannel: "tg",
+    });
+    const seedMsg = repo1.appendRawMessage({
+      canonicalUserId: "owner",
+      channel: "tg",
+      role: "user",
+      content: "帮我生成报告并发给我",
+    });
+
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.workspaces_dir = join(tempDir, "workspaces");
+
+    let routerRound = 0;
+    const makeRouter = (r: HatoRepository) =>
+      ({
+        routeDelegation: async (): Promise<RouterDecision> => {
+          routerRound += 1;
+          if (routerRound === 1) {
+            return {
+              decision: "needs_input",
+              brief_title: "生成报告",
+              question: "请问要什么格式？",
+            };
+          }
+          if (routerRound === 2) {
+            return {
+              decision: "needs_input",
+              brief_title: "生成报告",
+              question: "请问标题叫什么？",
+            };
+          }
+          const msgs = r.listRecentMessages("owner", 10);
+          return {
+            decision: "ticket",
+            backend: "builtin-pi",
+            brief_title: "生成报告",
+            context_range: {
+              from_msg_id: msgs[0]?.id ?? seedMsg.id,
+              to_msg_id: msgs[msgs.length - 1]?.id ?? seedMsg.id,
+            },
+            workspace_mode: "isolated",
+          };
+        },
+        classifyNeedsInputReply: async (input: {
+          needsInputTickets: Array<{ id: string }>;
+        }) => ({
+          route: "reply_ticket" as const,
+          ticket_id: input.needsInputTickets[0]!.id,
+          objective_reply: "用户补充",
+        }),
+      }) as unknown as NeutralRouter;
+
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async (ticket) => ({
+        ticket_id: ticket.ticketId,
+        status: "done",
+        narration_hint: "报告已生成",
+        verbatim_blocks: [],
+        artifacts: [{ path: "/tmp/report.pdf", filename: "report.pdf", send_as: "file" }],
+        required_secrets: [],
+        caveats: [],
+      }),
+      resume: async () => {
+        throw new Error("unexpected resume");
+      },
+      abort: async () => {},
+      abortAll: async () => {},
+    };
+
+    // Instance 1: enqueue with deliverFiles: true -> hits needs_input round 1
+    const coord1 = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo: repo1,
+      router: makeRouter(repo1),
+      dispatcher,
+      bus,
+    });
+    const { ticketId } = coord1.enqueueDelegation({
+      canonicalUserId: "owner",
+      originChannel: "tg",
+      hint: "生成报告",
+      deliverFiles: true,
+    });
+    await coord1.waitForIdle();
+    assert.equal(repo1.getTicket(ticketId)?.status, "needs_input");
+    assert.equal(repo1.getTicket(ticketId)?.mandateJson, null);
+    dbHandle1.close();
+
+    // Instance 2: reopen SQLite DB and reconstruct TicketCoordinator -> round 2 needs_input
+    const dbHandle2 = openDatabase(dbPath);
+    try {
+      const repo2 = new HatoRepository(dbHandle2.db);
+      const coord2 = new TicketCoordinator({
+        getHatoConfig: () => cfg,
+        repo: repo2,
+        router: makeRouter(repo2),
+        dispatcher,
+        bus,
+      });
+      const res1 = await coord2.tryRouteInboundToTicket(makeBatch("PDF格式"));
+      assert.equal(res1.handledByTicket, true);
+      await coord2.waitForIdle();
+      assert.equal(repo2.getTicket(ticketId)?.status, "needs_input");
+      assert.equal(repo2.getTicket(ticketId)?.mandateJson, null);
+    } finally {
+      dbHandle2.close();
+    }
+
+    // Instance 3: reopen SQLite DB and reconstruct TicketCoordinator -> dispatch
+    const dbHandle3 = openDatabase(dbPath);
+    try {
+      const repo3 = new HatoRepository(dbHandle3.db);
+      const coord3 = new TicketCoordinator({
+        getHatoConfig: () => cfg,
+        repo: repo3,
+        router: makeRouter(repo3),
+        dispatcher,
+        bus,
+      });
+      const res2 = await coord3.tryRouteInboundToTicket(makeBatch("年度总结"));
+      assert.equal(res2.handledByTicket, true);
+      await coord3.waitForIdle();
+
+      const finalRow = repo3.getTicket(ticketId)!;
+      assert.equal(finalRow.status, "done");
+      const mandate = parseWorkerMandate(finalRow.mandateJson);
+      assert.equal(mandate?.deliver_files, true);
+
+      const partitioned = partitionTicketArtifacts({
+        artifacts: [{ path: "/tmp/report.pdf", filename: "report.pdf", send_as: "file" }],
+        canAutoSend: true,
+        deliverFiles: Boolean(mandate?.deliver_files),
+      });
+      assert.equal(partitioned.autoDelivered.length, 1);
+      assert.equal(partitioned.onDemand.length, 0);
+
+      // Default (deliverFiles omitted) should NOT auto-deliver
+      routerRound = 0;
+      const { ticketId: defaultTicketId } = coord3.enqueueDelegation({
+        canonicalUserId: "owner",
+        originChannel: "tg",
+        hint: "生成报告默认不自动发",
+      });
+      await coord3.waitForIdle();
+      assert.equal(repo3.getTicket(defaultTicketId)?.status, "needs_input");
+      await coord3.tryRouteInboundToTicket(makeBatch("PDF"));
+      await coord3.waitForIdle();
+      await coord3.tryRouteInboundToTicket(makeBatch("标题"));
+      await coord3.waitForIdle();
+
+      const defaultRow = repo3.getTicket(defaultTicketId)!;
+      assert.equal(defaultRow.status, "done");
+      const defaultMandate = parseWorkerMandate(defaultRow.mandateJson);
+      assert.equal(Boolean(defaultMandate?.deliver_files), false);
+      const defaultPartitioned = partitionTicketArtifacts({
+        artifacts: [{ path: "/tmp/report.pdf", filename: "report.pdf", send_as: "file" }],
+        canAutoSend: true,
+        deliverFiles: Boolean(defaultMandate?.deliver_files),
+      });
+      assert.equal(defaultPartitioned.autoDelivered.length, 0);
+      assert.equal(defaultPartitioned.onDemand.length, 1);
+    } finally {
+      dbHandle3.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue 3A: bare confirm asks to choose when 9 needs_input sit between 2 awaiting_confirm, and explicit confirm targets older ticket", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const service = new ConfirmationService({ repo, bus });
+    const executed: string[] = [];
+    service.registerHandler<{ label: string }>("op", async (_uid, payload) => {
+      executed.push(payload.label);
+      return { ok: true, message: payload.label };
+    });
+
+    const oldReq = await service.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "tg",
+      kind: "op",
+      briefTitle: "旧待确认",
+      progressNote: "waiting",
+      promptText: "confirm old?",
+      payload: { label: "old" },
+    });
+
+    for (let i = 0; i < 9; i++) {
+      repo.createTicket({
+        id: `t_wait_${i}`,
+        canonicalUserId: "owner",
+        status: "needs_input",
+        backend: "builtin-pi",
+        briefTitle: `追问 ${i}`,
+        originChannel: "tg",
+      });
+    }
+
+    const newReq = await service.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "tg",
+      kind: "op",
+      briefTitle: "新待确认",
+      progressNote: "waiting",
+      promptText: "confirm new?",
+      payload: { label: "new" },
+    });
+
+    const bareRes = await service.tryHandleConfirmText("owner", "确认");
+    assert.equal(bareRes.handled, true);
+    assert.match(bareRes.reply ?? "", /多个待确认工单/);
+    assert.equal(executed.length, 0);
+    assert.equal(repo.getTicket(oldReq.ticketId)?.status, "awaiting_confirm");
+    assert.equal(repo.getTicket(newReq.ticketId)?.status, "awaiting_confirm");
+
+    const explicitRes = await service.tryHandleConfirmText("owner", `确认 ${oldReq.ticketId}`);
+    assert.equal(explicitRes.handled, true);
+    assert.match(explicitRes.reply ?? "", /已确认并执行：old/);
+    assert.deepEqual(executed, ["old"]);
+    assert.equal(repo.getTicket(oldReq.ticketId)?.status, "done");
+    assert.equal(repo.getTicket(newReq.ticketId)?.status, "awaiting_confirm");
+
+    // Wrong user or already done
+    const wrongUserRes = await service.tryHandleConfirmText("other_user", `确认 ${newReq.ticketId}`);
+    assert.equal(wrongUserRes.handled, true);
+    assert.match(wrongUserRes.reply ?? "", /未找到待确认的工单/);
+
+    const alreadyDoneRes = await service.tryHandleConfirmText("owner", `确认 ${oldReq.ticketId}`);
+    assert.equal(alreadyDoneRes.handled, true);
+    assert.match(alreadyDoneRes.reply ?? "", /当前状态为 done/);
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Issue 3B: concurrent confirmations from two entry points execute handler/resume exactly once", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const service = new ConfirmationService({ repo, bus });
+    const handlerGate = createDeferred<{ ok: boolean; message: string }>();
+    let handlerCalls = 0;
+
+    service.registerHandler<{ label: string }>("slow_op", async () => {
+      handlerCalls += 1;
+      return handlerGate.promise;
+    });
+
+    const req = await service.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "tg",
+      kind: "slow_op",
+      briefTitle: "并发确认",
+      progressNote: "waiting",
+      promptText: "confirm?",
+      payload: { label: "once" },
+    });
+
+    const p1 = service.handleConfirmAction(req.ticketId, true);
+    const p2 = service.tryHandleConfirmText("owner", `确认 ${req.ticketId}`);
+
+    handlerGate.resolve({ ok: true, message: "completed" });
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    assert.equal(handlerCalls, 1);
+    assert.match(r1, /已确认并执行：completed/);
+    assert.equal(r2.handled, true);
+    assert.match(r2.reply ?? "", /无需确认/);
+    assert.equal(repo.getTicket(req.ticketId)?.status, "done");
+  } finally {
+    dbHandle.close();
+  }
+});

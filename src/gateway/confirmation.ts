@@ -102,30 +102,37 @@ export class ConfirmationService {
     const approved = ["确认", "同意", "批准"].includes(match[1]!);
     const explicitId = match[2]?.trim();
 
-    const active = this.deps.repo
-      .listActiveTickets(canonicalUserId, 10)
-      .filter((t) => t.status === "awaiting_confirm");
-    if (active.length === 0) {
-      return { handled: false };
-    }
-
-    let targetId = explicitId;
-    if (!targetId) {
-      if (active.length > 1) {
+    if (explicitId) {
+      const ticket = this.deps.repo.getTicket(explicitId);
+      if (!ticket || ticket.canonicalUserId !== canonicalUserId) {
+        return { handled: true, reply: `未找到待确认的工单 ${explicitId}。` };
+      }
+      if (ticket.status !== "awaiting_confirm") {
         return {
           handled: true,
-          reply: `当前有多个待确认工单（${active.map((t) => t.id).join(", ")}），请携带工单号回复，例如：确认 ${active[0]!.id}`,
+          reply: `工单 ${explicitId} 当前状态为 ${ticket.status}，无需确认。`,
         };
       }
-      targetId = active[0]!.id;
+      const reply = await this.handleConfirmAction(explicitId, approved);
+      return { handled: true, reply };
     }
 
-    const existsForUser = active.some((t) => t.id === targetId);
-    if (!existsForUser) {
-      return { handled: true, reply: `未找到待确认的工单 ${targetId}。` };
+    const pending = this.deps.repo.listTicketsByStatus(
+      canonicalUserId,
+      "awaiting_confirm",
+      2,
+    );
+    if (pending.length === 0) {
+      return { handled: false };
+    }
+    if (pending.length > 1) {
+      return {
+        handled: true,
+        reply: `当前有多个待确认工单（${pending.map((t) => `${t.id}：${t.briefTitle}`).join("；")}），请携带工单号回复，例如：确认 ${pending[0]!.id}`,
+      };
     }
 
-    const reply = await this.handleConfirmAction(targetId, approved);
+    const reply = await this.handleConfirmAction(pending[0]!.id, approved);
     return { handled: true, reply };
   }
 
@@ -144,49 +151,79 @@ export class ConfirmationService {
         return this.deps.onFallbackConfirm(ticketId, approved);
       }
       if (!approved) {
-        this.deps.repo.updateTicket(ticketId, {
-          status: "cancelled",
-          progressNote: "用户已取消执行",
+        const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
+          fromStatuses: ["awaiting_confirm"],
+          toStatus: "cancelled",
+          patch: { progressNote: "用户已取消执行" },
         });
+        if (!cancelled) {
+          const latest = this.deps.repo.getTicket(ticketId);
+          return latest
+            ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
+            : `未找到工单 ${ticketId}`;
+        }
         return `已取消工单 ${ticketId}`;
       }
       return `工单 ${ticketId} 缺少确认处理器。`;
     }
 
     if (!approved) {
-      this.deps.repo.updateTicket(ticketId, {
-        status: "cancelled",
-        progressNote: "用户已取消执行",
+      const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "cancelled",
+        patch: { progressNote: "用户已取消执行" },
       });
+      if (!cancelled) {
+        const latest = this.deps.repo.getTicket(ticketId);
+        return latest
+          ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
+          : `未找到工单 ${ticketId}`;
+      }
       return `已取消工单 ${ticketId}`;
     }
 
     const handler = this.handlers.get(parsed.kind);
     if (!handler) {
-      this.deps.repo.updateTicket(ticketId, {
-        status: "failed",
-        progressNote: `缺少确认执行器 (${parsed.kind})`,
+      const failed = this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "failed",
+        patch: { progressNote: `缺少确认执行器 (${parsed.kind})` },
       });
+      if (!failed) {
+        const latest = this.deps.repo.getTicket(ticketId);
+        return latest
+          ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
+          : `未找到工单 ${ticketId}`;
+      }
       return `工单 ${ticketId} 执行失败：未接入 ${parsed.kind} 执行器。`;
     }
 
-    this.deps.repo.updateTicket(ticketId, {
-      status: "running",
-      progressNote: "主人已确认，正在执行",
+    const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
+      fromStatuses: ["awaiting_confirm"],
+      toStatus: "running",
+      patch: { progressNote: "主人已确认，正在执行" },
     });
+    if (!claimed) {
+      const latest = this.deps.repo.getTicket(ticketId);
+      return latest
+        ? `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`
+        : `未找到工单 ${ticketId}`;
+    }
 
     try {
-      const res = await handler(ticket.canonicalUserId, parsed.payload);
-      this.deps.repo.updateTicket(ticketId, {
-        status: res.ok ? "done" : "failed",
-        progressNote: res.message.slice(0, 120),
+      const res = await handler(claimed.canonicalUserId, parsed.payload);
+      this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["running"],
+        toStatus: res.ok ? "done" : "failed",
+        patch: { progressNote: res.message.slice(0, 120) },
       });
       return res.ok ? `已确认并执行：${res.message}` : `执行失败：${res.message}`;
     } catch (err) {
       const msg = summarizeError(err);
-      this.deps.repo.updateTicket(ticketId, {
-        status: "failed",
-        progressNote: msg.slice(0, 120),
+      this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["running"],
+        toStatus: "failed",
+        patch: { progressNote: msg.slice(0, 120) },
       });
       return `执行失败：${msg}`;
     }

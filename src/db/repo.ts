@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, asc, desc, eq, gt, gte, inArray, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import type { HatoDb } from "./client.js";
 import { computeTurnMetrics, type TraceStepRecord } from "../stats/metrics.js";
 import {
@@ -932,6 +932,16 @@ export class HatoRepository {
       .all();
   }
 
+  listTicketsByStatus(canonicalUserId: string, status: string, limit = 15) {
+    return this.db
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.canonicalUserId, canonicalUserId), eq(tickets.status, status)))
+      .orderBy(desc(tickets.updatedAt))
+      .limit(limit)
+      .all();
+  }
+
   listExpiredWorkspaceTickets(nowMs = Date.now(), limit = 50) {
     return this.db
       .select()
@@ -1029,6 +1039,186 @@ export class HatoRepository {
       .where(eq(tickets.id, ticketId))
       .run();
     return this.getTicket(ticketId);
+  }
+
+  updateTicketIfStatus(
+    ticketId: string,
+    expectedStatuses: readonly string[],
+    patch: Partial<{
+      backend: string;
+      briefTitle: string;
+      contextId: string | null;
+      contextFromMsgId: string | null;
+      contextToMsgId: string | null;
+      maxLookbackMsgId: string | null;
+      externalSessionId: string | null;
+      progressNote: string | null;
+      mandateJson: string | null;
+      modelSnapshotJson: string | null;
+      resultJson: string | null;
+      workspaceExpiresAt: number | null;
+    }>,
+  ) {
+    if (expectedStatuses.length === 0) return null;
+    return (
+      this.db
+        .update(tickets)
+        .set({
+          ...patch,
+          updatedAt: Date.now(),
+        })
+        .where(and(eq(tickets.id, ticketId), inArray(tickets.status, [...expectedStatuses])))
+        .returning()
+        .get() ?? null
+    );
+  }
+
+  transitionTicketStatus(
+    ticketId: string,
+    params: {
+      fromStatuses: readonly string[];
+      toStatus: string;
+      canonicalUserId?: string;
+      patch?: Partial<{
+        backend: string;
+        briefTitle: string;
+        contextId: string | null;
+        contextFromMsgId: string | null;
+        contextToMsgId: string | null;
+        maxLookbackMsgId: string | null;
+        externalSessionId: string | null;
+        progressNote: string | null;
+        mandateJson: string | null;
+        modelSnapshotJson: string | null;
+        resultJson: string | null;
+        workspaceExpiresAt: number | null;
+      }>;
+    },
+  ) {
+    if (params.fromStatuses.length === 0) return null;
+    const conditions: SQL[] = [
+      eq(tickets.id, ticketId),
+      inArray(tickets.status, [...params.fromStatuses]),
+    ];
+    if (params.canonicalUserId !== undefined) {
+      conditions.push(eq(tickets.canonicalUserId, params.canonicalUserId));
+    }
+    return (
+      this.db
+        .update(tickets)
+        .set({
+          ...(params.patch ?? {}),
+          status: params.toStatus,
+          updatedAt: Date.now(),
+        })
+        .where(and(...conditions))
+        .returning()
+        .get() ?? null
+    );
+  }
+
+  claimNeedsInputTicket(params: {
+    ticketId: string;
+    canonicalUserId: string;
+    expectedUpdatedAt: number;
+    expectedResultJson: string | null;
+    expectedContextToMsgId: string | null;
+    replyMessage: {
+      channel: ChannelName;
+      platformMsgId?: string | null;
+      replyToId?: string | null;
+      content: string;
+      attachments?: InboundAttachment[];
+      createdAt?: number;
+    };
+  }) {
+    return this.db.transaction((tx) => {
+      const current = tx
+        .select()
+        .from(tickets)
+        .where(and(eq(tickets.id, params.ticketId), eq(tickets.canonicalUserId, params.canonicalUserId)))
+        .get();
+      if (!current || current.status !== "needs_input") {
+        return null;
+      }
+      if (current.updatedAt !== params.expectedUpdatedAt) {
+        return null;
+      }
+      if ((current.resultJson ?? null) !== (params.expectedResultJson ?? null)) {
+        return null;
+      }
+      if ((current.contextToMsgId ?? null) !== (params.expectedContextToMsgId ?? null)) {
+        return null;
+      }
+
+      const nextStatus = current.mandateJson ? "running" : "routing";
+      const progressNote = current.mandateJson
+        ? "收到补充回复，继续执行中"
+        : "收到补充回复，正在重新规划任务";
+      const replyMsgId = `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
+      const replyCreatedAt = params.replyMessage.createdAt ?? Date.now();
+      const attachments = params.replyMessage.attachments ?? [];
+
+      const updated = tx
+        .update(tickets)
+        .set({
+          status: nextStatus,
+          progressNote,
+          contextToMsgId: replyMsgId,
+          updatedAt: Date.now(),
+        })
+        .where(
+          and(
+            eq(tickets.id, params.ticketId),
+            eq(tickets.canonicalUserId, params.canonicalUserId),
+            eq(tickets.status, "needs_input"),
+            eq(tickets.updatedAt, params.expectedUpdatedAt),
+            params.expectedResultJson === null
+              ? isNull(tickets.resultJson)
+              : eq(tickets.resultJson, params.expectedResultJson),
+            params.expectedContextToMsgId === null
+              ? isNull(tickets.contextToMsgId)
+              : eq(tickets.contextToMsgId, params.expectedContextToMsgId),
+          ),
+        )
+        .returning()
+        .get();
+      if (!updated) {
+        return null;
+      }
+
+      tx.insert(rawMessages)
+        .values({
+          id: replyMsgId,
+          canonicalUserId: params.canonicalUserId,
+          channel: params.replyMessage.channel,
+          platformMsgId: params.replyMessage.platformMsgId ?? null,
+          replyToId: params.replyMessage.replyToId ?? null,
+          role: "user",
+          content: params.replyMessage.content,
+          attachmentsJson: JSON.stringify(attachments),
+          createdAt: replyCreatedAt,
+        })
+        .run();
+
+      const replyRecord: RawMessageRecord = {
+        id: replyMsgId,
+        canonicalUserId: params.canonicalUserId,
+        channel: params.replyMessage.channel,
+        platformMsgId: params.replyMessage.platformMsgId ?? null,
+        replyToId: params.replyMessage.replyToId ?? null,
+        role: "user",
+        content: params.replyMessage.content,
+        attachments,
+        createdAt: replyCreatedAt,
+      };
+
+      return {
+        ticket: updated,
+        previousResultJson: current.resultJson,
+        replyMessage: replyRecord,
+      };
+    });
   }
 
   updateScriptSchedule(

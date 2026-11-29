@@ -41,6 +41,13 @@ export interface TicketCoordinatorDeps {
 }
 
 const DEFAULT_MAX_CONCURRENT_TICKETS = 5;
+const ACTIVE_TICKET_STATUSES = [
+  "routing",
+  "pending",
+  "running",
+  "needs_input",
+  "awaiting_confirm",
+] as const;
 
 /**
  * Coordinates fast `delegate()` queueing, asynchronous Neutral Router boundary setting,
@@ -83,19 +90,26 @@ export class TicketCoordinator {
   }
 
   async abortTicket(ticketId: string): Promise<string> {
-    const row = this.deps.repo.getTicket(ticketId);
-    if (!row) {
-      return `未找到工单 ${ticketId}`;
-    }
-    if (row.status === "done" || row.status === "failed" || row.status === "cancelled") {
+    const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
+      fromStatuses: ACTIVE_TICKET_STATUSES,
+      toStatus: "cancelled",
+      patch: {
+        progressNote: "已手动中止任务",
+      },
+    });
+    if (!cancelled) {
+      const row = this.deps.repo.getTicket(ticketId);
+      if (!row) {
+        return `未找到工单 ${ticketId}`;
+      }
       return `工单 ${ticketId} 已结束（${row.status}）。`;
     }
-    await this.deps.dispatcher.abort(ticketId);
-    this.deps.repo.updateTicket(ticketId, {
-      status: "cancelled",
-      progressNote: "已手动中止任务",
-    });
     this.emitTicketLiveMeta(ticketId);
+    try {
+      await this.deps.dispatcher.abort(ticketId);
+    } catch (err) {
+      logError("DISPATCH", `abort backend cleanup failed for ${ticketId}`, err);
+    }
     return `已中止工单 ${ticketId}`;
   }
 
@@ -162,13 +176,25 @@ export class TicketCoordinator {
     handledByTicket: boolean;
     ticketId?: string;
   }> {
-    const active = this.deps.repo.listActiveTickets(batch.canonicalUserId, 10);
-    const waitingTickets = active.filter((t) => t.status === "needs_input");
+    const waitingTickets = this.deps.repo.listTicketsByStatus(
+      batch.canonicalUserId,
+      "needs_input",
+      20,
+    );
     if (waitingTickets.length === 0) {
       return { handledByTicket: false };
     }
 
+    const candidateSnapshots = new Map<
+      string,
+      { updatedAt: number; resultJson: string | null; contextToMsgId: string | null }
+    >();
     const parsedQuestions = waitingTickets.map((t) => {
+      candidateSnapshots.set(t.id, {
+        updatedAt: t.updatedAt,
+        resultJson: t.resultJson ?? null,
+        contextToMsgId: t.contextToMsgId ?? null,
+      });
       let question: string | undefined;
       if (t.resultJson) {
         try {
@@ -191,40 +217,43 @@ export class TicketCoordinator {
       return { handledByTicket: false };
     }
 
-    const target = waitingTickets.find((t) => t.id === decision.ticket_id);
-    if (!target) {
+    const snapshot = candidateSnapshots.get(decision.ticket_id);
+    if (!snapshot) {
       return { handledByTicket: false };
     }
 
-    const appendedReply = this.deps.repo.appendRawMessage({
+    const claimed = this.deps.repo.claimNeedsInputTicket({
+      ticketId: decision.ticket_id,
       canonicalUserId: batch.canonicalUserId,
-      channel: batch.originChannel,
-      platformMsgId: batch.latestPlatformMsgId,
-      replyToId: batch.replyToPlatformMsgId ?? null,
-      role: "user",
-      content: batch.combinedText,
-      attachments: batch.attachments,
-      createdAt: batch.lastTimestampMs,
+      expectedUpdatedAt: snapshot.updatedAt,
+      expectedResultJson: snapshot.resultJson,
+      expectedContextToMsgId: snapshot.contextToMsgId,
+      replyMessage: {
+        channel: batch.originChannel,
+        platformMsgId: batch.latestPlatformMsgId,
+        replyToId: batch.replyToPlatformMsgId ?? null,
+        content: batch.combinedText,
+        attachments: batch.attachments,
+        createdAt: batch.lastTimestampMs,
+      },
     });
+    if (!claimed) {
+      return { handledByTicket: false };
+    }
 
+    const target = claimed.ticket;
     const cfg = this.deps.getHatoConfig();
     const replyText = decision.objective_reply?.trim() || batch.combinedText;
 
-    this.deps.repo.updateTicket(target.id, {
-      contextToMsgId: appendedReply.id,
-    });
-
     if (!target.mandateJson) {
-      this.deps.repo.updateTicket(target.id, {
-        status: "routing",
-        progressNote: "收到补充回复，正在重新规划任务",
-      });
+      const deliverFiles = parseDeliverFilesFromResultJson(claimed.previousResultJson);
       const detach = this.deps.runDetached ?? (<T>(fn: () => T) => fn());
       const job = detach(() =>
         this.processDelegation(target.id, {
           canonicalUserId: target.canonicalUserId,
           originChannel: target.originChannel as ChannelName,
           hint: `${target.briefTitle}\n用户补充：${replyText}`,
+          deliverFiles,
         }).catch((err) => {
           logError("DISPATCH", `re-route ${target.id} failed`, err);
         }),
@@ -236,11 +265,6 @@ export class TicketCoordinator {
     const mandate =
       parseWorkerMandate(target.mandateJson) ??
       buildDefaultMandate(cfg, target.id);
-
-    this.deps.repo.updateTicket(target.id, {
-      status: "running",
-      progressNote: "收到补充回复，继续执行中",
-    });
 
     const detach = this.deps.runDetached ?? (<T>(fn: () => T) => fn());
     const job = detach(() =>
@@ -269,43 +293,57 @@ export class TicketCoordinator {
     ticketId: string,
     approved: boolean,
   ): Promise<string> {
-    const ticket = this.deps.repo.getTicket(ticketId);
-    if (!ticket) {
-      return `未找到工单 ${ticketId}`;
-    }
-    if (ticket.status !== "awaiting_confirm") {
-      return `工单 ${ticketId} 当前状态为 ${ticket.status}，无需确认。`;
+    if (!approved) {
+      const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "cancelled",
+        patch: {
+          progressNote: "用户已取消执行",
+        },
+      });
+      if (!cancelled) {
+        const current = this.deps.repo.getTicket(ticketId);
+        if (!current) {
+          return `未找到工单 ${ticketId}`;
+        }
+        return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+      }
+      this.emitTicketLiveMeta(ticketId);
+      return `已取消工单 ${ticketId}`;
     }
 
-    if (!approved) {
-      this.deps.repo.updateTicket(ticketId, {
-        status: "cancelled",
-        progressNote: "用户已取消执行",
-      });
-      return `已取消工单 ${ticketId}`;
+    const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
+      fromStatuses: ["awaiting_confirm"],
+      toStatus: "running",
+      patch: {
+        progressNote: "用户已确认，恢复执行",
+      },
+    });
+    if (!claimed) {
+      const current = this.deps.repo.getTicket(ticketId);
+      if (!current) {
+        return `未找到工单 ${ticketId}`;
+      }
+      return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
     }
 
     const cfg = this.deps.getHatoConfig();
     const mandate =
-      parseWorkerMandate(ticket.mandateJson) ?? buildDefaultMandate(cfg, ticket.id);
-    this.deps.repo.updateTicket(ticketId, {
-      status: "running",
-      progressNote: "用户已确认，恢复执行",
-    });
+      parseWorkerMandate(claimed.mandateJson) ?? buildDefaultMandate(cfg, claimed.id);
 
     const detach = this.deps.runDetached ?? (<T>(fn: () => T) => fn());
     const job = detach(() =>
       this.runTicketResume(
         {
-          ticketId: ticket.id,
-          canonicalUserId: ticket.canonicalUserId,
-          backend: ticket.backend as any,
-          briefTitle: ticket.briefTitle,
-          contextId: ticket.contextId || `ctx_${ticket.id}`,
-          externalSessionId: ticket.externalSessionId,
+          ticketId: claimed.id,
+          canonicalUserId: claimed.canonicalUserId,
+          backend: claimed.backend as any,
+          briefTitle: claimed.briefTitle,
+          contextId: claimed.contextId || `ctx_${claimed.id}`,
+          externalSessionId: claimed.externalSessionId,
         },
         mandate,
-        ticket.originChannel as ChannelName,
+        claimed.originChannel as ChannelName,
         "用户已确认批准该高危操作，请继续完成任务。",
         true,
       ).catch((err) => {
@@ -414,11 +452,17 @@ export class TicketCoordinator {
         ? `已执行调度修改: ${decision.summary}`
         : `未找到目标调度项 (${decision.target_id})，未作变更`;
 
-      this.deps.repo.updateTicket(ticketId, {
-        status: applied ? "done" : "failed",
-        briefTitle: decision.summary.slice(0, 48),
-        progressNote: summary,
+      const updated = this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["routing"],
+        toStatus: applied ? "done" : "failed",
+        patch: {
+          briefTitle: decision.summary.slice(0, 48),
+          progressNote: summary,
+        },
       });
+      if (!updated) {
+        return;
+      }
 
       await this.deps.bus.emit({
         type: "executed_event",
@@ -434,24 +478,31 @@ export class TicketCoordinator {
       const recentMsgs = this.deps.repo.listRecentMessages(canonicalUserId, 20);
       const fromMsgId = recentMsgs[0]?.id ?? null;
       const toMsgId = recentMsgs[recentMsgs.length - 1]?.id ?? null;
-      this.deps.repo.updateTicket(ticketId, {
-        status: "needs_input",
-        briefTitle: decision.brief_title,
-        contextId: `ctx_${ticketId}`,
-        ...(fromMsgId ? { contextFromMsgId: fromMsgId } : {}),
-        ...(toMsgId ? { contextToMsgId: toMsgId } : {}),
-        progressNote: "等待补充信息",
-        resultJson: JSON.stringify({
-          ticket_id: ticketId,
-          status: "needs_input",
-          narration_hint: decision.question,
-          verbatim_blocks: [],
-          artifacts: [],
-          required_secrets: [],
-          caveats: [],
-          question: decision.question,
-        } satisfies WorkerResult),
+      const updated = this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["routing"],
+        toStatus: "needs_input",
+        patch: {
+          briefTitle: decision.brief_title,
+          contextId: `ctx_${ticketId}`,
+          ...(fromMsgId ? { contextFromMsgId: fromMsgId } : {}),
+          ...(toMsgId ? { contextToMsgId: toMsgId } : {}),
+          progressNote: "等待补充信息",
+          resultJson: JSON.stringify({
+            ticket_id: ticketId,
+            status: "needs_input",
+            narration_hint: decision.question,
+            verbatim_blocks: [],
+            artifacts: [],
+            required_secrets: [],
+            caveats: [],
+            question: decision.question,
+            ...(deliverFiles ? { deliver_files: true } : {}),
+          }),
+        },
       });
+      if (!updated) {
+        return;
+      }
       await this.deps.bus.emit({
         type: "ticket_needs_input",
         canonicalUserId,
@@ -470,17 +521,23 @@ export class TicketCoordinator {
       mandate.deliver_files = true;
     }
 
-    this.deps.repo.updateTicket(ticketId, {
-      status: "running",
-      backend: decision.backend,
-      briefTitle: decision.brief_title,
-      contextId,
-      contextFromMsgId: decision.context_range.from_msg_id,
-      contextToMsgId: decision.context_range.to_msg_id,
-      progressNote: `已派发给 ${decision.backend} 执行`,
-      mandateJson: JSON.stringify(mandate),
-      workspaceExpiresAt: Date.now() + cfg.worker.workspace_ttl_days * 24 * 60 * 60 * 1000,
+    const dispatched = this.deps.repo.transitionTicketStatus(ticketId, {
+      fromStatuses: ["routing"],
+      toStatus: "running",
+      patch: {
+        backend: decision.backend,
+        briefTitle: decision.brief_title,
+        contextId,
+        contextFromMsgId: decision.context_range.from_msg_id,
+        contextToMsgId: decision.context_range.to_msg_id,
+        progressNote: `已派发给 ${decision.backend} 执行`,
+        mandateJson: JSON.stringify(mandate),
+        workspaceExpiresAt: Date.now() + cfg.worker.workspace_ttl_days * 24 * 60 * 60 * 1000,
+      },
     });
+    if (!dispatched) {
+      return;
+    }
     this.emitTicketLiveMeta(ticketId);
 
     logInfo("DISPATCH", `ticket=${ticketId} backend=${decision.backend} ctx=${contextId}`);
@@ -516,11 +573,12 @@ export class TicketCoordinator {
         mandate,
         {
           onSessionId: (sid) => {
-            this.deps.repo.updateTicket(ticketId, { externalSessionId: sid });
+            this.deps.repo.updateTicketIfStatus(ticketId, ["running"], { externalSessionId: sid });
           },
           onProgress: (note) => {
-            if (this.deps.repo.getTicket(ticketId)?.status === "cancelled") return;
-            this.deps.repo.updateTicket(ticketId, { progressNote: note });
+            if (!this.deps.repo.updateTicketIfStatus(ticketId, ["running"], { progressNote: note })) {
+              return;
+            }
             this.emitTicketLiveMeta(ticketId);
             if (extLiveTraceId) {
               this.deps.liveTraceTracker?.update(extLiveTraceId, { progressNote: note });
@@ -608,11 +666,18 @@ export class TicketCoordinator {
             }
           : {}),
         onSessionId: (sid) => {
-          this.deps.repo.updateTicket(ticket.ticketId, { externalSessionId: sid });
+          this.deps.repo.updateTicketIfStatus(ticket.ticketId, ["running"], {
+            externalSessionId: sid,
+          });
         },
         onProgress: (note) => {
-          if (this.deps.repo.getTicket(ticket.ticketId)?.status === "cancelled") return;
-          this.deps.repo.updateTicket(ticket.ticketId, { progressNote: note });
+          if (
+            !this.deps.repo.updateTicketIfStatus(ticket.ticketId, ["running"], {
+              progressNote: note,
+            })
+          ) {
+            return;
+          }
           this.emitTicketLiveMeta(ticket.ticketId);
           if (extLiveTraceId) {
             this.deps.liveTraceTracker?.update(extLiveTraceId, { progressNote: note });
@@ -745,16 +810,19 @@ export class TicketCoordinator {
     briefTitle: string,
     result: WorkerResult,
   ): Promise<void> {
-    if (this.deps.repo.getTicket(ticketId)?.status === "cancelled") {
+    const { trace: _trace, ...persistedResult } = result;
+    const updated = this.deps.repo.transitionTicketStatus(ticketId, {
+      fromStatuses: ["running"],
+      toStatus: result.status,
+      patch: {
+        progressNote: result.narration_hint.slice(0, 120),
+        resultJson: JSON.stringify(persistedResult),
+      },
+    });
+    if (!updated) {
       this.emitTicketLiveMeta(ticketId);
       return;
     }
-    const { trace: _trace, ...persistedResult } = result;
-    this.deps.repo.updateTicket(ticketId, {
-      status: result.status,
-      progressNote: result.narration_hint.slice(0, 120),
-      resultJson: JSON.stringify(persistedResult),
-    });
     this.emitTicketLiveMeta(ticketId);
 
     if (result.status === "needs_input") {
@@ -788,6 +856,16 @@ export class TicketCoordinator {
       briefTitle,
       result,
     });
+  }
+}
+
+function parseDeliverFilesFromResultJson(resultJson: string | null | undefined): boolean {
+  if (!resultJson) return false;
+  try {
+    const parsed = JSON.parse(resultJson) as { deliver_files?: unknown };
+    return parsed.deliver_files === true;
+  } catch {
+    return false;
   }
 }
 
