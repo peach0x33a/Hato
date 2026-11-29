@@ -419,6 +419,14 @@ export class MemoryCurator {
 
     for (const group of groups.values()) {
       const store = this.resolveStoreForTarget(group.provider, group.endpointKey);
+      if (!group.endpointKey && store && normalizeMemoryEndpointKey(store.endpointKey)) {
+        summary.failedCount += group.records.length;
+        const vaultLabel = group.vaultId ? ` (vault=${group.vaultId})` : "";
+        summary.errors.push(
+          `记忆提供商 ${group.provider}${vaultLabel} 的 ${group.records.length} 条记录缺少原始服务端点记录（可能来自升级前），无法确认归属实例；请先运行 scripts/backfill-memory-endpoints.ts 回填端点映射后再删除`,
+        );
+        continue;
+      }
       if (!store || !store.isConfigured()) {
         summary.failedCount += group.records.length;
         const endpointLabel = group.endpointKey ? ` @ ${group.endpointKey}` : "";
@@ -593,7 +601,7 @@ export class MemoryCurator {
             content: formatted,
           });
 
-          const inserted = this.repo.insertMemorySyncRecord({
+          this.repo.insertMemorySyncRecord({
             canonicalUserId,
             provider: storeForItem.providerName,
             bank,
@@ -604,10 +612,8 @@ export class MemoryCurator {
             status: res.status,
             errorCode: res.errorCode ?? null,
             errorMessage: res.errorMessage ?? null,
+            endpointKey: storeForItem.endpointKey ?? null,
           });
-          if (storeForItem.endpointKey) {
-            this.repo.setMemoryRecordEndpoint(inserted.id, storeForItem.endpointKey);
-          }
 
           if (res.status === "synced") summary.syncedCount++;
           else if (res.status === "degraded") summary.degradedCount++;
@@ -679,7 +685,10 @@ export class MemoryCurator {
 
     const maxRetries = 40;
     const pageSize = 40;
-    let cursor: { createdAt: number; id: string } | undefined;
+    let cursor: { createdAt: number; id: string } | undefined =
+      this.repo.getMemoryRetryCursor(canonicalUserId) ?? undefined;
+    let wrappedAround = false;
+    let lastVisitedCursor: { createdAt: number; id: string } | null = null;
 
     while (out.retriedCount < maxRetries) {
       const retryables = this.repo.listRetryableMemorySyncRecords(canonicalUserId, {
@@ -687,10 +696,20 @@ export class MemoryCurator {
         limit: pageSize,
         cursor,
       });
-      if (retryables.length === 0) break;
+      if (retryables.length === 0) {
+        if (cursor !== undefined && !wrappedAround) {
+          wrappedAround = true;
+          cursor = undefined;
+          this.repo.setMemoryRetryCursor(canonicalUserId, null);
+          continue;
+        }
+        this.repo.setMemoryRetryCursor(canonicalUserId, null);
+        break;
+      }
 
       for (const rec of retryables) {
         if (out.retriedCount >= maxRetries) break;
+        lastVisitedCursor = { createdAt: rec.createdAt, id: rec.id };
 
         const expectedEndpoint = this.repo.getMemoryRecordEndpoint(rec.id);
         const targetStore = this.resolveStoreForTarget(rec.provider, expectedEndpoint);
@@ -712,10 +731,8 @@ export class MemoryCurator {
           status: res.status,
           errorCode: res.errorCode ?? null,
           errorMessage: res.errorMessage ?? null,
+          endpointKey: targetStore.endpointKey ?? null,
         });
-        if (targetStore.endpointKey) {
-          this.repo.setMemoryRecordEndpoint(rec.id, targetStore.endpointKey);
-        }
 
         if (res.status === "synced") out.syncedCount++;
         else if (res.status === "degraded") out.degradedCount++;
@@ -726,7 +743,14 @@ export class MemoryCurator {
         if (res.errorMessage) out.lastErrorMessage = res.errorMessage;
       }
 
-      if (retryables.length < pageSize) break;
+      if (out.retriedCount >= maxRetries) {
+        this.repo.setMemoryRetryCursor(canonicalUserId, lastVisitedCursor);
+        break;
+      }
+      if (retryables.length < pageSize) {
+        this.repo.setMemoryRetryCursor(canonicalUserId, null);
+        break;
+      }
       const last = retryables[retryables.length - 1]!;
       cursor = { createdAt: last.createdAt, id: last.id };
     }

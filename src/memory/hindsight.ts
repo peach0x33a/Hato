@@ -28,6 +28,7 @@ function sanitizeBankSegment(raw: string): string {
 export class HindsightStore implements MemoryStore {
   readonly providerName = "hindsight";
   private readonly ensuredBanks = new Set<string>();
+  private boundApiKey: string | undefined;
 
   get endpointKey(): string | undefined {
     return normalizeMemoryEndpointKey(this.config.baseUrl);
@@ -38,11 +39,30 @@ export class HindsightStore implements MemoryStore {
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly apiKeyOverride?: string,
-  ) {}
+  ) {
+    this.boundApiKey = this.resolveInitialApiKey(config, apiKeyOverride);
+  }
 
   updateConfig(nextConfig: ResolvedHindsightConfig): void {
     this.config = nextConfig;
+    this.boundApiKey = this.resolveInitialApiKey(nextConfig, this.apiKeyOverride);
     this.ensuredBanks.clear();
+  }
+
+  private resolveInitialApiKey(
+    cfg: ResolvedHindsightConfig,
+    override?: string,
+  ): string | undefined {
+    if (override?.trim()) return override.trim();
+    return getOptionalSecret(cfg.apiKeyEnv);
+  }
+
+  private captureRequestTarget(): { baseUrl: string; apiKey: string | undefined; timeoutMs: number } {
+    return {
+      baseUrl: this.config.baseUrl.trim().replace(/\/+$/, ""),
+      apiKey: this.boundApiKey,
+      timeoutMs: this.config.timeoutMs,
+    };
   }
 
   isConfigured(): boolean {
@@ -55,12 +75,13 @@ export class HindsightStore implements MemoryStore {
     opts?: { createIfMissing?: boolean },
   ): Promise<string | null> {
     if (!this.isConfigured()) return null;
+    const target = this.captureRequestTarget();
     const baseBank = sanitizeBankSegment(this.config.banks[bank] || bank);
     const userSeg = sanitizeBankSegment(canonicalUserId);
     const bankId = `${baseBank}_${userSeg}`;
 
     if (opts?.createIfMissing && !this.ensuredBanks.has(bankId)) {
-      const ok = await this.ensureBankExists(bankId, bank);
+      const ok = await this.ensureBankExists(bankId, bank, target);
       if (ok) {
         this.ensuredBanks.add(bankId);
       }
@@ -77,6 +98,7 @@ export class HindsightStore implements MemoryStore {
       };
     }
 
+    const target = this.captureRequestTarget();
     const bankId =
       input.vaultId?.trim() ||
       (await this.resolveVaultId(canonicalUserId, input.bank, { createIfMissing: true }));
@@ -89,7 +111,7 @@ export class HindsightStore implements MemoryStore {
     }
 
     if (!this.ensuredBanks.has(bankId)) {
-      const ok = await this.ensureBankExists(bankId, input.bank);
+      const ok = await this.ensureBankExists(bankId, input.bank, target);
       if (ok) {
         this.ensuredBanks.add(bankId);
       }
@@ -111,6 +133,7 @@ export class HindsightStore implements MemoryStore {
         ],
         async: false,
       },
+      target,
     );
 
     if (!res.ok) {
@@ -135,7 +158,7 @@ export class HindsightStore implements MemoryStore {
 
   async recall(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; query: string; limit?: number },
+    params: { bank: MemorySyncBank; query: string; limit?: number; signal?: AbortSignal },
   ): Promise<MemoryRecallResult> {
     if (!this.isConfigured()) {
       return {
@@ -148,6 +171,7 @@ export class HindsightStore implements MemoryStore {
       };
     }
 
+    const target = this.captureRequestTarget();
     const bankId = await this.resolveVaultId(canonicalUserId, params.bank, { createIfMissing: false });
     if (!bankId) {
       return {
@@ -169,6 +193,8 @@ export class HindsightStore implements MemoryStore {
         max_tokens: limit * 256,
         top_k: limit,
       },
+      target,
+      params.signal,
     );
 
     if (!res.ok) {
@@ -253,6 +279,7 @@ export class HindsightStore implements MemoryStore {
       };
     }
 
+    const target = this.captureRequestTarget();
     const bankId =
       params.vaultId?.trim() ||
       (await this.resolveVaultId(canonicalUserId, params.bank, { createIfMissing: false }));
@@ -277,6 +304,8 @@ export class HindsightStore implements MemoryStore {
       const res = await this.requestJson<Record<string, unknown>>(
         "DELETE",
         `/v1/default/banks/${encodeURIComponent(bankId)}/memories/${encodeURIComponent(id)}`,
+        undefined,
+        target,
       );
       if (res.ok) {
         erased.push(id);
@@ -300,7 +329,13 @@ export class HindsightStore implements MemoryStore {
 
   async listVaults(): Promise<MemoryVaultInfo[]> {
     if (!this.isConfigured()) return [];
-    const res = await this.requestJson<Record<string, unknown>>("GET", "/v1/default/banks");
+    const target = this.captureRequestTarget();
+    const res = await this.requestJson<Record<string, unknown>>(
+      "GET",
+      "/v1/default/banks",
+      undefined,
+      target,
+    );
     if (!res.ok || !res.data) return [];
     const banks = Array.isArray(res.data.banks)
       ? res.data.banks
@@ -322,7 +357,11 @@ export class HindsightStore implements MemoryStore {
       .filter((v) => v.id);
   }
 
-  private async ensureBankExists(bankId: string, bank: MemorySyncBank): Promise<boolean> {
+  private async ensureBankExists(
+    bankId: string,
+    bank: MemorySyncBank,
+    target: { baseUrl: string; apiKey: string | undefined; timeoutMs: number },
+  ): Promise<boolean> {
     const res = await this.requestJson<Record<string, unknown>>(
       "PUT",
       `/v1/default/banks/${encodeURIComponent(bankId)}`,
@@ -335,6 +374,7 @@ export class HindsightStore implements MemoryStore {
               ? "Technical environment, workflows, and engineering preferences."
               : "Index of Hato's notebook entries (reusable notes and images) with entry IDs, titles, summaries, and reasons for saving.",
       },
+      target,
     );
     return res.ok;
   }
@@ -369,24 +409,24 @@ export class HindsightStore implements MemoryStore {
     }));
   }
 
-  private resolveApiKey(): string | undefined {
-    if (this.apiKeyOverride?.trim()) return this.apiKeyOverride.trim();
-    return getOptionalSecret(this.config.apiKeyEnv);
-  }
-
   private async requestJson<T>(
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: unknown,
+    target?: { baseUrl: string; apiKey: string | undefined; timeoutMs: number },
+    externalSignal?: AbortSignal,
   ): Promise<{ ok: boolean; status: number; data?: T; errorMessage?: string }> {
-    const base = this.config.baseUrl.trim().replace(/\/+$/, "");
-    const url = `${base}${path}`;
-    const apiKey = this.resolveApiKey();
+    const snapshot = target ?? this.captureRequestTarget();
+    const url = `${snapshot.baseUrl}${path}`;
+    const apiKey = snapshot.apiKey;
     const scopedFetch = this.proxyRouter.createScopedFetch(HINDSIGHT_PROXY_SCOPE);
 
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), snapshot.timeoutMs);
+      const signal = externalSignal
+        ? AbortSignal.any([controller.signal, externalSignal])
+        : controller.signal;
       try {
         const res = await this.proxyRouter.runWithScope(HINDSIGHT_PROXY_SCOPE, () =>
           scopedFetch(url, {
@@ -396,7 +436,7 @@ export class HindsightStore implements MemoryStore {
               ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
             },
             ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-            signal: controller.signal,
+            signal,
           }),
         );
         const text = await res.text();

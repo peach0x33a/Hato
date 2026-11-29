@@ -84,7 +84,7 @@ export interface MemoryStore {
   retain(canonicalUserId: string, input: MemoryRetainInput): Promise<MemoryRetainResult>;
   recall(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; query: string; limit?: number },
+    params: { bank: MemorySyncBank; query: string; limit?: number; signal?: AbortSignal },
   ): Promise<MemoryRecallResult>;
   erase(
     canonicalUserId: string,

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
-import { loadHatoConfig } from "../src/config/app.js";
+import { loadHatoConfig, resolveHindsightConfig, resolveMemoryEchoConfig } from "../src/config/app.js";
+import { backfillMemoryEndpoints } from "../scripts/backfill-memory-endpoints.js";
 import { writeHatoConfig } from "../src/config/store.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { ModelRegistry } from "../src/config/models.js";
@@ -1022,6 +1023,484 @@ test("Issue 4c: retryPendingSyncs paginates past unavailable provider records an
     assert.equal(env.repo.listMemorySyncRecords("owner", { status: "synced", limit: 10 }).length, 2);
   } finally {
     server.stop(true);
+    env.cleanup();
+  }
+});
+
+test("Round-3 P1: pre-upgrade unknown-endpoint /forget refuses fallback to B, sidecar backfill enables /forget on A, and insertMemorySyncRecord is atomic", async () => {
+  const env = setupCuratorTestEnv();
+  const fileDbPath = join(env.dir, "pre-upgrade.db");
+  const fileDb = openDatabase(fileDbPath);
+  const fileRepo = new HatoRepository(fileDb.db);
+  const requestsA: string[] = [];
+  const requestsB: string[] = [];
+
+  const serverA = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      requestsA.push(`${req.method} ${url.pathname}`);
+      if (req.method === "DELETE" && url.pathname.includes("/memories/")) {
+        return Response.json({ success: true });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const serverB = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      requestsB.push(`${req.method} ${url.pathname}`);
+      return new Response(JSON.stringify({ detail: "not found" }), { status: 404 });
+    },
+  });
+
+  try {
+    const urlA = `http://127.0.0.1:${serverA.port}`;
+    const urlB = `http://127.0.0.1:${serverB.port}`;
+
+    // Verify transactional write: insertMemorySyncRecord stores endpointKey atomically
+    const atomicRec = fileRepo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "persona",
+      vaultId: "hato-persona_owner",
+      sourceMsgIds: ["m_atomic"],
+      content: "原子写入端点测试",
+      externalMemoryId: "ext_atomic",
+      status: "synced",
+      endpointKey: urlA,
+    });
+    assert.equal(fileRepo.getMemoryRecordEndpoint(atomicRec.id), urlA);
+
+    // Pre-upgrade record: has externalMemoryId, NO endpoint metadata
+    const preUpgradeRec = fileRepo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "persona",
+      vaultId: "hato-persona_owner",
+      sourceMsgIds: ["m_pre"],
+      content: "升级前的旧记忆条目",
+      externalMemoryId: "ext_pre_1",
+      status: "synced",
+    });
+    assert.equal(fileRepo.getMemoryRecordEndpoint(preUpgradeRec.id), null);
+
+    // Configure Hindsight B as active store
+    const cfgB = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "hindsight" as const,
+        hindsight: { ...env.hatoConfig.memory.hindsight, enabled: true, base_url: urlB },
+      },
+    };
+    const storeB = new HindsightStore(resolveHindsightConfig(cfgB), env.proxyRouter, fileRepo);
+    const curator = new MemoryCurator(cfgB, env.registry, env.proxyRouter, fileRepo, storeB);
+
+    const refusedForget = await curator.forgetByQuery("owner", "升级前的旧记忆");
+    assert.equal(requestsB.length, 0);
+    assert.equal(refusedForget.failedCount, 1);
+    assert.equal(refusedForget.erasedLocalCount, 0);
+    assert.ok(refusedForget.errors.some((e) => e.includes("backfill-memory-endpoints.ts")));
+    assert.equal(fileRepo.searchMemorySyncRecords("owner", "升级前的旧记忆", 10).length, 1);
+
+    // Run external sidecar backfill script targeting A
+    const backfillRes = backfillMemoryEndpoints({
+      dbPath: fileDbPath,
+      provider: "hindsight",
+      endpoint: urlA,
+    });
+    assert.equal(backfillRes.backfilled, 1);
+    assert.equal(backfillRes.skippedExisting, 1); // atomicRec already had urlA
+    assert.equal(fileRepo.getMemoryRecordEndpoint(preUpgradeRec.id), urlA);
+
+    // Register A (e.g. restored A config) while B is also known
+    const cfgA = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "hindsight" as const,
+        hindsight: { ...env.hatoConfig.memory.hindsight, enabled: true, base_url: urlA },
+      },
+    };
+    const storeA = new HindsightStore(resolveHindsightConfig(cfgA), env.proxyRouter, fileRepo);
+    curator.registerProviderStore(storeA);
+
+    const okForget = await curator.forgetByQuery("owner", "升级前的旧记忆");
+    assert.equal(requestsB.length, 0);
+    assert.equal(requestsA.length, 1);
+    assert.ok(requestsA[0]!.startsWith("DELETE "));
+    assert.equal(okForget.erasedRemoteCount, 1);
+    assert.equal(okForget.erasedLocalCount, 1);
+    assert.equal(okForget.failedCount, 0);
+  } finally {
+    fileDb.close();
+    serverA.stop(true);
+    serverB.stop(true);
+    env.cleanup();
+  }
+});
+
+test("Round-3 P1: hot-reload + secret rotation isolates credentials for in-flight, /forget, and retry across A and B", async () => {
+  const env = setupCuratorTestEnv();
+  const envVarName = "HINDSIGHT_API_KEY";
+  const prevEnv = process.env[envVarName];
+  const tokensSeenByA: string[] = [];
+  const tokensSeenByB: string[] = [];
+
+  let releaseInFlightA!: () => void;
+  const inFlightGate = new Promise<void>((resolve) => {
+    releaseInFlightA = resolve;
+  });
+  let inFlightStartedResolve!: () => void;
+  const inFlightStarted = new Promise<void>((resolve) => {
+    inFlightStartedResolve = resolve;
+  });
+
+  const serverA = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const auth = req.headers.get("authorization") ?? "";
+      tokensSeenByA.push(auth);
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname.endsWith("/memories")) {
+        const body = (await req.json()) as { items?: Array<{ content?: string }> };
+        const content = body.items?.[0]?.content ?? "";
+        if (content.includes("inflight")) {
+          inFlightStartedResolve();
+          await inFlightGate;
+        }
+        return Response.json({ ids: [`hs_a_${tokensSeenByA.length}`] });
+      }
+      if (req.method === "DELETE") {
+        return Response.json({ success: true });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const serverB = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const auth = req.headers.get("authorization") ?? "";
+      tokensSeenByB.push(auth);
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname.endsWith("/memories")) {
+        return Response.json({ ids: [`hs_b_${tokensSeenByB.length}`] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  try {
+    const urlA = `http://127.0.0.1:${serverA.port}`;
+    const urlB = `http://127.0.0.1:${serverB.port}`;
+
+    process.env[envVarName] = "TOKEN_A";
+    const cfgA = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "hindsight" as const,
+        hindsight: {
+          ...env.hatoConfig.memory.hindsight,
+          enabled: true,
+          base_url: urlA,
+          api_key_env: envVarName,
+        },
+      },
+    };
+    const storeA = new HindsightStore(resolveHindsightConfig(cfgA), env.proxyRouter, env.repo);
+    const curator = new MemoryCurator(cfgA, env.registry, env.proxyRouter, env.repo, storeA);
+
+    // Insert a historical synced record on A (for /forget after reload) and a degraded record on A (for retry after reload)
+    const histSynced = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "persona",
+      vaultId: "hato-persona_owner",
+      sourceMsgIds: ["m1"],
+      content: "旧服务A的历史记忆",
+      externalMemoryId: "ext_a_hist",
+      status: "synced",
+      endpointKey: urlA,
+    });
+    const histDegraded = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "tech",
+      vaultId: "hato-tech_owner",
+      sourceMsgIds: ["m2"],
+      content: "旧服务A的待重试记忆",
+      externalMemoryId: null,
+      status: "degraded",
+      endpointKey: urlA,
+    });
+
+    // (a) Start an in-flight retain on A
+    const inflightPromise = storeA.retain("owner", {
+      bank: "persona",
+      role: "user",
+      content: "inflight request on A",
+    });
+    await inFlightStarted;
+
+    // Hot-reload to B and rotate the SAME env var to TOKEN_B
+    process.env[envVarName] = "TOKEN_B";
+    const cfgB = {
+      ...cfgA,
+      memory: {
+        ...cfgA.memory,
+        hindsight: {
+          ...cfgA.memory.hindsight,
+          base_url: urlB,
+        },
+      },
+    };
+    const storeB = new HindsightStore(resolveHindsightConfig(cfgB), env.proxyRouter, env.repo);
+    curator.updateConfig(cfgB, storeB);
+
+    // Release in-flight A request and verify it completes with TOKEN_A
+    releaseInFlightA();
+    const inflightRes = await inflightPromise;
+    assert.equal(inflightRes.ok, true);
+
+    // (b) /forget of historical A record after reload + rotation
+    const forgetRes = await curator.forgetByQuery("owner", "旧服务A的历史记忆");
+    assert.equal(forgetRes.erasedRemoteCount, 1);
+    assert.equal(env.repo.getMemorySyncRecordsByIds("owner", [histSynced.id]).length, 0);
+
+    // (c) Retry of historical A record + retain on new active store B
+    const retryRes = await curator.retryPendingSyncs("owner");
+    assert.equal(retryRes.syncedCount, 1);
+    const updatedDegraded = env.repo.getMemorySyncRecordsByIds("owner", [histDegraded.id]);
+    assert.equal(updatedDegraded[0]?.status, "synced");
+
+    const retainBRes = await storeB.retain("owner", {
+      bank: "persona",
+      role: "user",
+      content: "new memory on B",
+    });
+    assert.equal(retainBRes.ok, true);
+
+    assert.ok(tokensSeenByA.length >= 3);
+    assert.ok(tokensSeenByA.every((t) => t === "Bearer TOKEN_A"));
+    assert.ok(tokensSeenByB.length >= 1);
+    assert.ok(tokensSeenByB.every((t) => t === "Bearer TOKEN_B"));
+  } finally {
+    if (prevEnv === undefined) delete process.env[envVarName];
+    else process.env[envVarName] = prevEnv;
+    serverA.stop(true);
+    serverB.stop(true);
+    env.cleanup();
+  }
+});
+
+test("Round-3 P2: MemoryEcho scopes vault cache by normalized endpoint when switching A -> B", async () => {
+  const env = setupCuratorTestEnv();
+  const envVarName = "HATO_TEST_ME_VAULT_KEY";
+  const prevEnv = process.env[envVarName];
+  const writesA: string[] = [];
+  const writesB: string[] = [];
+
+  const makeMeServer = (vaultId: string, writes: string[]) =>
+    Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/api/v1/memory/vaults") {
+          return Response.json([
+            { id: vaultId, name: "hato-owner-persona", vault_type: "normal", memory_count: 0, storage_bytes: 0 },
+          ]);
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/memory/append-user-message") {
+          const body = (await req.json()) as { library_id?: string };
+          writes.push(String(body.library_id ?? ""));
+          return Response.json({ status: "ok", memory_id: `mem_${writes.length}`, pipeline: "ok" });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+  const serverA = makeMeServer("v_a", writesA);
+  const serverB = makeMeServer("v_b", writesB);
+
+  try {
+    process.env[envVarName] = "ME_TOKEN";
+    const cfgA = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "memoryecho" as const,
+        memoryecho: {
+          ...env.hatoConfig.memory.memoryecho,
+          enabled: true,
+          base_url: `http://127.0.0.1:${serverA.port}`,
+          api_key_env: envVarName,
+        },
+      },
+    };
+    const storeA = new MemoryEchoStore(resolveMemoryEchoConfig(cfgA), env.proxyRouter, env.repo);
+    const resA = await storeA.retain("owner", { bank: "persona", role: "user", content: "write to A" });
+    assert.equal(resA.ok, true);
+    assert.equal(resA.vaultId, "v_a");
+
+    const cfgB = {
+      ...cfgA,
+      memory: {
+        ...cfgA.memory,
+        memoryecho: {
+          ...cfgA.memory.memoryecho,
+          base_url: `http://127.0.0.1:${serverB.port}`,
+        },
+      },
+    };
+    const storeB = new MemoryEchoStore(resolveMemoryEchoConfig(cfgB), env.proxyRouter, env.repo);
+    const resB = await storeB.retain("owner", { bank: "persona", role: "user", content: "write to B" });
+    assert.equal(resB.ok, true);
+    assert.equal(resB.vaultId, "v_b");
+
+    assert.deepEqual(writesA, ["v_a"]);
+    assert.deepEqual(writesB, ["v_b"]);
+  } finally {
+    if (prevEnv === undefined) delete process.env[envVarName];
+    else process.env[envVarName] = prevEnv;
+    serverA.stop(true);
+    serverB.stop(true);
+    env.cleanup();
+  }
+});
+
+test("Round-3 P2: 40 failing 503 records do not starve #41 healthy record, and wrap-around recovers all 40 when 503 clears", async () => {
+  const env = setupCuratorTestEnv();
+  let return503 = true;
+
+  const serverFailing = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "PUT" && url.pathname.includes("/banks/")) {
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/memories")) {
+        if (return503) {
+          return new Response(JSON.stringify({ detail: "unavailable" }), { status: 503 });
+        }
+        return Response.json({ ids: ["hs_recovered"] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const serverHealthy = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "PUT" && url.pathname.includes("/banks/")) {
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/memories")) {
+        return Response.json({ ids: ["hs_healthy_41"] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  try {
+    const urlFailing = `http://127.0.0.1:${serverFailing.port}`;
+    const urlHealthy = `http://127.0.0.1:${serverHealthy.port}`;
+
+    const cfgFailing = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "hindsight" as const,
+        hindsight: { ...env.hatoConfig.memory.hindsight, enabled: true, base_url: urlFailing },
+      },
+    };
+    const cfgHealthy = {
+      ...env.hatoConfig,
+      memory: {
+        ...env.hatoConfig.memory,
+        provider: "hindsight" as const,
+        hindsight: { ...env.hatoConfig.memory.hindsight, enabled: true, base_url: urlHealthy },
+      },
+    };
+    const storeFailing = new HindsightStore(resolveHindsightConfig(cfgFailing), env.proxyRouter, env.repo);
+    const storeHealthy = new HindsightStore(resolveHindsightConfig(cfgHealthy), env.proxyRouter, env.repo);
+
+    for (let i = 0; i < 40; i++) {
+      env.repo.insertMemorySyncRecord({
+        canonicalUserId: "owner",
+        provider: "hindsight",
+        bank: "persona",
+        vaultId: "hato-persona_owner",
+        sourceMsgIds: [`m_fail_${i}`],
+        content: `持续503失败_${i}`,
+        externalMemoryId: null,
+        status: "degraded",
+        endpointKey: urlFailing,
+      });
+    }
+
+    const healthyRec = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "persona",
+      vaultId: "hato-persona_owner",
+      sourceMsgIds: ["m_ok_41"],
+      content: "第41条健康记录",
+      externalMemoryId: null,
+      status: "degraded",
+      endpointKey: urlHealthy,
+    });
+    // Ensure #41 sorts strictly after all 40 failing records even if inserted within the same ms
+    env.dbHandle.sqlite
+      .prepare("UPDATE memory_sync_records SET created_at = ? WHERE id = ?")
+      .run(Date.now() + 10_000, healthyRec.id);
+
+    const curator = new MemoryCurator(
+      cfgHealthy,
+      env.registry,
+      env.proxyRouter,
+      env.repo,
+      storeHealthy,
+      [storeFailing, storeHealthy],
+    );
+
+    // Pass 1: processes 40 failing records (hits 40-item cap)
+    const pass1 = await curator.retryPendingSyncs("owner");
+    assert.equal(pass1.retriedCount, 40);
+    assert.equal(pass1.syncedCount, 0);
+
+    // Pass 2: cursor resumes at #41 -> #41 succeeds!
+    const pass2 = await curator.retryPendingSyncs("owner");
+    assert.equal(pass2.retriedCount, 1);
+    assert.equal(pass2.syncedCount, 1);
+    assert.equal(env.repo.getMemorySyncRecordsByIds("owner", [healthyRec.id])[0]?.status, "synced");
+
+    // Clear 503 and run Pass 3: cursor wrapped around to start -> all 40 failing records recover!
+    return503 = false;
+    const pass3 = await curator.retryPendingSyncs("owner");
+    assert.equal(pass3.retriedCount, 40);
+    assert.equal(pass3.syncedCount, 40);
+    assert.equal(env.repo.listRetryableMemorySyncRecords("owner", { limit: 50 }).length, 0);
+
+    // Verify recall honors AbortSignal immediately
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRecall = await storeHealthy.recall("owner", {
+      bank: "persona",
+      query: "test",
+      signal: ac.signal,
+    });
+    assert.equal(abortedRecall.ok, false);
+    assert.equal(abortedRecall.degraded, true);
+  } finally {
+    serverFailing.stop(true);
+    serverHealthy.stop(true);
     env.cleanup();
   }
 });

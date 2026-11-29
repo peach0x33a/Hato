@@ -240,4 +240,30 @@ describe("script-scheduler", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("matchesCronExpression handles Sunday DOW ranges (7, 5-7, 5-7/2, 0-7)", () => {
+    // 2026-11-23 (Mon=1) through 2026-11-29 (Sun=0) in Asia/Singapore
+    const weekDays = [
+      { dow: 1, ts: parseLocalDateTimeToEpochMs("2026-11-23 09:00", "Asia/Singapore")! },
+      { dow: 2, ts: parseLocalDateTimeToEpochMs("2026-11-24 09:00", "Asia/Singapore")! },
+      { dow: 3, ts: parseLocalDateTimeToEpochMs("2026-11-25 09:00", "Asia/Singapore")! },
+      { dow: 4, ts: parseLocalDateTimeToEpochMs("2026-11-26 09:00", "Asia/Singapore")! },
+      { dow: 5, ts: parseLocalDateTimeToEpochMs("2026-11-27 09:00", "Asia/Singapore")! },
+      { dow: 6, ts: parseLocalDateTimeToEpochMs("2026-11-28 09:00", "Asia/Singapore")! },
+      { dow: 0, ts: parseLocalDateTimeToEpochMs("2026-11-29 09:00", "Asia/Singapore")! },
+    ];
+
+    expect(weekDays.filter((d) => matchesCronExpression("0 9 * * 7", d.ts, "Asia/Singapore")).map((d) => d.dow)).toEqual([
+      0,
+    ]);
+    expect(weekDays.filter((d) => matchesCronExpression("0 9 * * 5-7", d.ts, "Asia/Singapore")).map((d) => d.dow)).toEqual([
+      5, 6, 0,
+    ]);
+    expect(
+      weekDays.filter((d) => matchesCronExpression("0 9 * * 5-7/2", d.ts, "Asia/Singapore")).map((d) => d.dow),
+    ).toEqual([5, 0]);
+    expect(weekDays.filter((d) => matchesCronExpression("0 9 * * 0-7", d.ts, "Asia/Singapore")).map((d) => d.dow)).toEqual([
+      1, 2, 3, 4, 5, 6, 0,
+    ]);
+  });
 });

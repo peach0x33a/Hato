@@ -21,6 +21,8 @@ const WEEKDAY_INDEX: Record<string, number> = {
 
 function matchCronField(field: string, value: number, min: number, max: number): boolean {
   const parts = field.split(",");
+  const foldDow = (n: number): number => (max === 7 && n === 7 ? 0 : n);
+
   for (const rawPart of parts) {
     const part = rawPart.trim();
     if (!part) continue;
@@ -30,7 +32,9 @@ function matchCronField(field: string, value: number, min: number, max: number):
     if (!Number.isInteger(step) || step <= 0) continue;
 
     if (rangePart === "*") {
-      if ((value - min) % step === 0) return true;
+      for (let n = min; n <= max; n += step) {
+        if (foldDow(n) === value) return true;
+      }
       continue;
     }
 
@@ -38,16 +42,17 @@ function matchCronField(field: string, value: number, min: number, max: number):
       const [startStr, endStr] = rangePart!.split("-");
       const start = Number(startStr);
       const end = Number(endStr);
-      if (Number.isInteger(start) && Number.isInteger(end) && value >= start && value <= end) {
-        if ((value - start) % step === 0) return true;
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= min && end <= max && start <= end) {
+        for (let n = start; n <= end; n += step) {
+          if (foldDow(n) === value) return true;
+        }
       }
       continue;
     }
 
     const exact = Number(rangePart);
-    if (Number.isInteger(exact)) {
-      const normalizedExact = max === 7 && exact === 7 ? 0 : exact;
-      if (value === normalizedExact) return true;
+    if (Number.isInteger(exact) && exact >= min && exact <= max) {
+      if (foldDow(exact) === value) return true;
     }
   }
   return false;

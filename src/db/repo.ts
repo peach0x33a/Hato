@@ -1891,27 +1891,34 @@ export class HatoRepository {
     status: MemorySyncStatus;
     errorCode?: string | null;
     errorMessage?: string | null;
+    endpointKey?: string | null;
   }): MemorySyncRecordView {
     const now = Date.now();
     const id = `mem_${now}_${randomUUID().slice(0, 8)}`;
-    this.db
-      .insert(memorySyncRecords)
-      .values({
-        id,
-        canonicalUserId: params.canonicalUserId,
-        provider: params.provider,
-        bank: params.bank,
-        vaultId: params.vaultId ?? null,
-        sourceMsgIdsJson: JSON.stringify(params.sourceMsgIds),
-        content: params.content,
-        externalMemoryId: params.externalMemoryId ?? null,
-        status: params.status,
-        errorCode: params.errorCode ?? null,
-        errorMessage: params.errorMessage ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
+    this.db.transaction(() => {
+      this.db
+        .insert(memorySyncRecords)
+        .values({
+          id,
+          canonicalUserId: params.canonicalUserId,
+          provider: params.provider,
+          bank: params.bank,
+          vaultId: params.vaultId ?? null,
+          sourceMsgIdsJson: JSON.stringify(params.sourceMsgIds),
+          content: params.content,
+          externalMemoryId: params.externalMemoryId ?? null,
+          status: params.status,
+          errorCode: params.errorCode ?? null,
+          errorMessage: params.errorMessage ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      if (params.endpointKey?.trim()) {
+        this.setMemoryRecordEndpoint(id, params.endpointKey);
+      }
+    });
 
     return {
       id,
@@ -1938,20 +1945,27 @@ export class HatoRepository {
       status: MemorySyncStatus;
       errorCode?: string | null;
       errorMessage?: string | null;
+      endpointKey?: string | null;
     },
   ): void {
-    this.db
-      .update(memorySyncRecords)
-      .set({
-        ...(patch.vaultId !== undefined ? { vaultId: patch.vaultId } : {}),
-        ...(patch.externalMemoryId !== undefined ? { externalMemoryId: patch.externalMemoryId } : {}),
-        status: patch.status,
-        errorCode: patch.errorCode ?? null,
-        errorMessage: patch.errorMessage ?? null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(memorySyncRecords.id, id))
-      .run();
+    this.db.transaction(() => {
+      this.db
+        .update(memorySyncRecords)
+        .set({
+          ...(patch.vaultId !== undefined ? { vaultId: patch.vaultId } : {}),
+          ...(patch.externalMemoryId !== undefined ? { externalMemoryId: patch.externalMemoryId } : {}),
+          status: patch.status,
+          errorCode: patch.errorCode ?? null,
+          errorMessage: patch.errorMessage ?? null,
+          updatedAt: Date.now(),
+        })
+        .where(eq(memorySyncRecords.id, id))
+        .run();
+
+      if (patch.endpointKey?.trim()) {
+        this.setMemoryRecordEndpoint(id, patch.endpointKey);
+      }
+    });
   }
 
   listMemorySyncRecords(
@@ -2009,6 +2023,37 @@ export class HatoRepository {
     );
     if (keys.length === 0) return;
     this.db.delete(runtimeSettings).where(inArray(runtimeSettings.key, keys)).run();
+  }
+
+  private memoryRetryCursorKey(canonicalUserId: string): string {
+    return `memory_retry_cursor:${canonicalUserId.trim()}`;
+  }
+
+  getMemoryRetryCursor(canonicalUserId: string): { createdAt: number; id: string } | null {
+    const raw = this.getRuntimeSetting<{ createdAt?: unknown; id?: unknown }>(
+      this.memoryRetryCursorKey(canonicalUserId),
+    );
+    if (
+      typeof raw?.createdAt === "number" &&
+      Number.isFinite(raw.createdAt) &&
+      typeof raw?.id === "string" &&
+      raw.id.trim()
+    ) {
+      return { createdAt: raw.createdAt, id: raw.id.trim() };
+    }
+    return null;
+  }
+
+  setMemoryRetryCursor(
+    canonicalUserId: string,
+    cursor: { createdAt: number; id: string } | null,
+  ): void {
+    const key = this.memoryRetryCursorKey(canonicalUserId);
+    if (!cursor) {
+      this.db.delete(runtimeSettings).where(eq(runtimeSettings.key, key)).run();
+      return;
+    }
+    this.setRuntimeSetting(key, { createdAt: cursor.createdAt, id: cursor.id });
   }
 
   listRetryableMemorySyncRecords(

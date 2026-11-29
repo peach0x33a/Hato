@@ -46,6 +46,7 @@ interface RawVaultPayload {
 export class MemoryEchoStore implements MemoryStore {
   readonly providerName = "memoryecho";
   private readonly vaultResolveLocks = new Map<string, Promise<string | null>>();
+  private boundApiKey: string | undefined;
 
   get endpointKey(): string | undefined {
     return normalizeMemoryEndpointKey(this.config.baseUrl);
@@ -56,14 +57,40 @@ export class MemoryEchoStore implements MemoryStore {
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly apiKeyOverride?: string,
-  ) {}
+  ) {
+    this.boundApiKey = this.resolveInitialApiKey(config, apiKeyOverride);
+  }
 
   updateConfig(nextConfig: ResolvedMemoryEchoConfig): void {
     this.config = nextConfig;
+    this.boundApiKey = this.resolveInitialApiKey(nextConfig, this.apiKeyOverride);
+  }
+
+  private resolveInitialApiKey(
+    cfg: ResolvedMemoryEchoConfig,
+    override?: string,
+  ): string | undefined {
+    const clean = override?.trim();
+    if (clean) return clean;
+    return getOptionalSecret(cfg.apiKeyEnv);
+  }
+
+  private captureRequestTarget(): {
+    baseUrl: string;
+    endpointKey: string | undefined;
+    apiKey: string | undefined;
+    timeoutMs: number;
+  } {
+    return {
+      baseUrl: this.config.baseUrl.replace(/\/+$/, ""),
+      endpointKey: normalizeMemoryEndpointKey(this.config.baseUrl),
+      apiKey: this.boundApiKey,
+      timeoutMs: this.config.timeoutMs,
+    };
   }
 
   isConfigured(): boolean {
-    return this.config.enabled && Boolean(this.resolveApiKey());
+    return this.config.enabled && Boolean(this.boundApiKey);
   }
 
   async resolveVaultId(
@@ -71,20 +98,36 @@ export class MemoryEchoStore implements MemoryStore {
     bank: MemorySyncBank,
     opts?: { createIfMissing?: boolean },
   ): Promise<string | null> {
+    const target = this.captureRequestTarget();
+    return this.resolveVaultIdWithTarget(canonicalUserId, bank, target, opts);
+  }
+
+  private async resolveVaultIdWithTarget(
+    canonicalUserId: string,
+    bank: MemorySyncBank,
+    target: { baseUrl: string; endpointKey: string | undefined; apiKey: string | undefined; timeoutMs: number },
+    opts?: { createIfMissing?: boolean },
+  ): Promise<string | null> {
     const configured = this.config.vaults[bank]?.trim();
     if (configured) return configured;
 
-    const settingKey = vaultSettingKey(canonicalUserId, bank);
+    const settingKey = vaultSettingKey(target.endpointKey, canonicalUserId, bank);
     const cached = this.repo.getRuntimeSetting<{ vaultId?: string }>(settingKey);
     if (cached?.vaultId && typeof cached.vaultId === "string" && cached.vaultId.trim()) {
       return cached.vaultId.trim();
     }
 
-    const lockKey = `${canonicalUserId}:${bank}`;
+    const lockKey = `${target.endpointKey ?? "default"}:${canonicalUserId}:${bank}`;
     const inflight = this.vaultResolveLocks.get(lockKey);
     if (inflight) return inflight;
 
-    const promise = this.discoverOrCreateVault(canonicalUserId, bank, settingKey, opts?.createIfMissing ?? false);
+    const promise = this.discoverOrCreateVault(
+      canonicalUserId,
+      bank,
+      settingKey,
+      opts?.createIfMissing ?? false,
+      target,
+    );
     this.vaultResolveLocks.set(lockKey, promise);
     try {
       return await promise;
@@ -96,7 +139,8 @@ export class MemoryEchoStore implements MemoryStore {
   }
 
   async retain(canonicalUserId: string, input: MemoryRetainInput): Promise<MemoryRetainResult> {
-    const apiKey = this.resolveApiKey();
+    const target = this.captureRequestTarget();
+    const apiKey = target.apiKey;
     if (!this.config.enabled || !apiKey) {
       return {
         ok: false,
@@ -113,7 +157,7 @@ export class MemoryEchoStore implements MemoryStore {
     let vaultId: string | null = input.vaultId?.trim() || null;
     if (!vaultId) {
       try {
-        vaultId = await this.resolveVaultId(canonicalUserId, input.bank, {
+        vaultId = await this.resolveVaultIdWithTarget(canonicalUserId, input.bank, target, {
           createIfMissing: this.config.autoCreateVaults,
         });
       } catch (err) {
@@ -154,6 +198,8 @@ export class MemoryEchoStore implements MemoryStore {
       method: "POST",
       body: { library_id: vaultId, message: text },
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
     });
 
     if (res.statusCode === 402) {
@@ -207,9 +253,10 @@ export class MemoryEchoStore implements MemoryStore {
 
   async recall(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; query: string; limit?: number },
+    params: { bank: MemorySyncBank; query: string; limit?: number; signal?: AbortSignal },
   ): Promise<MemoryRecallResult> {
-    const apiKey = this.resolveApiKey();
+    const target = this.captureRequestTarget();
+    const apiKey = target.apiKey;
     if (!this.config.enabled || !apiKey) {
       return {
         ok: false,
@@ -225,7 +272,7 @@ export class MemoryEchoStore implements MemoryStore {
       return { ok: true, bank: params.bank, items: [], degraded: false };
     }
 
-    const vaultId = await this.resolveVaultId(canonicalUserId, params.bank, {
+    const vaultId = await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
       createIfMissing: false,
     });
     if (!vaultId) {
@@ -240,6 +287,9 @@ export class MemoryEchoStore implements MemoryStore {
       method: "POST",
       body: { library_id: vaultId, message: query },
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
+      signal: params.signal,
     });
 
     if (res.statusCode === 402) {
@@ -297,7 +347,8 @@ export class MemoryEchoStore implements MemoryStore {
       };
     }
 
-    const apiKey = this.resolveApiKey();
+    const target = this.captureRequestTarget();
+    const apiKey = target.apiKey;
     if (!this.config.enabled || !apiKey) {
       return {
         ok: false,
@@ -312,7 +363,7 @@ export class MemoryEchoStore implements MemoryStore {
 
     const vaultId =
       params.vaultId?.trim() ||
-      (await this.resolveVaultId(canonicalUserId, params.bank, {
+      (await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
         createIfMissing: false,
       }));
     if (!vaultId) {
@@ -349,6 +400,8 @@ export class MemoryEchoStore implements MemoryStore {
         method: "POST",
         body: { memory_ids: chunk },
         apiKey,
+        baseUrl: target.baseUrl,
+        timeoutMs: target.timeoutMs,
       });
 
       if (!res.ok) {
@@ -372,12 +425,15 @@ export class MemoryEchoStore implements MemoryStore {
   }
 
   async listVaults(): Promise<MemoryVaultInfo[]> {
-    const apiKey = this.resolveApiKey();
+    const target = this.captureRequestTarget();
+    const apiKey = target.apiKey;
     if (!apiKey) return [];
 
     const res = await this.requestJson<RawVaultPayload[]>("/api/v1/memory/vaults", {
       method: "GET",
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
     });
     if (!res.ok || !Array.isArray(res.data)) {
       throw new Error(res.errorMessage ?? `列出记忆库失败 (HTTP ${res.statusCode})`);
@@ -386,7 +442,8 @@ export class MemoryEchoStore implements MemoryStore {
   }
 
   async getUsage(): Promise<MemoryUsageSummary | null> {
-    const apiKey = this.resolveApiKey();
+    const target = this.captureRequestTarget();
+    const apiKey = target.apiKey;
     if (!apiKey) return null;
 
     const res = await this.requestJson<{
@@ -398,6 +455,8 @@ export class MemoryEchoStore implements MemoryStore {
     }>("/api/v1/memory/usage", {
       method: "GET",
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
     });
 
     if (!res.ok || !res.data) return null;
@@ -427,14 +486,17 @@ export class MemoryEchoStore implements MemoryStore {
     bank: MemorySyncBank,
     settingKey: string,
     createIfMissing: boolean,
+    target: { baseUrl: string; apiKey: string | undefined; timeoutMs: number },
   ): Promise<string | null> {
-    const apiKey = this.resolveApiKey();
+    const apiKey = target.apiKey;
     if (!apiKey) return null;
 
     const targetName = canonicalVaultName(canonicalUserId, bank);
     const existingListRes = await this.requestJson<RawVaultPayload[]>("/api/v1/memory/vaults", {
       method: "GET",
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
     });
 
     if (existingListRes.ok && Array.isArray(existingListRes.data)) {
@@ -470,6 +532,8 @@ export class MemoryEchoStore implements MemoryStore {
         vault_type: "normal",
       },
       apiKey,
+      baseUrl: target.baseUrl,
+      timeoutMs: target.timeoutMs,
     });
 
     if (createRes.statusCode === 402) {
@@ -496,23 +560,23 @@ export class MemoryEchoStore implements MemoryStore {
     return created.id;
   }
 
-  private resolveApiKey(): string | undefined {
-    const override = this.apiKeyOverride?.trim();
-    if (override) return override;
-    return getOptionalSecret(this.config.apiKeyEnv);
-  }
-
   private async requestJson<T>(
     path: string,
-    opts: { method: "GET" | "POST" | "PATCH" | "DELETE"; body?: unknown; apiKey: string },
+    opts: {
+      method: "GET" | "POST" | "PATCH" | "DELETE";
+      body?: unknown;
+      apiKey: string;
+      baseUrl: string;
+      timeoutMs: number;
+      signal?: AbortSignal;
+    },
   ): Promise<{
     ok: boolean;
     statusCode: number;
     data: (T & MemoryEchoErrorPayload) | null;
     errorMessage?: string;
   }> {
-    const baseUrl = this.config.baseUrl.replace(/\/+$/, "");
-    const url = `${baseUrl}${path}`;
+    const url = `${opts.baseUrl}${path}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${opts.apiKey}`,
     };
@@ -521,6 +585,8 @@ export class MemoryEchoStore implements MemoryStore {
     }
 
     try {
+      const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
+      const signal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
       const response = await this.proxyRouter.runWithScope(MEMORYECHO_PROXY_SCOPE, () =>
         this.proxyRouter.scopedFetch(
           url,
@@ -528,7 +594,7 @@ export class MemoryEchoStore implements MemoryStore {
             method: opts.method,
             headers,
             ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-            signal: AbortSignal.timeout(this.config.timeoutMs),
+            signal,
           },
           MEMORYECHO_PROXY_SCOPE,
         ),
@@ -582,8 +648,13 @@ class MemoryEchoBillingError extends Error {
   }
 }
 
-function vaultSettingKey(canonicalUserId: string, bank: MemorySyncBank): string {
-  return `memoryecho_vault:${canonicalUserId}:${bank}`;
+function vaultSettingKey(
+  endpointKey: string | undefined,
+  canonicalUserId: string,
+  bank: MemorySyncBank,
+): string {
+  const scope = endpointKey?.trim() || "default";
+  return `memoryecho_vault:${scope}:${canonicalUserId}:${bank}`;
 }
 
 function canonicalVaultName(canonicalUserId: string, bank: MemorySyncBank): string {
