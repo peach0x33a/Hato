@@ -1474,8 +1474,8 @@ async function main(): Promise<void> {
               channel: outbound.channel,
               kind: "send_env_file",
               briefTitle: `确认发送敏感文件: ${sensitive.filename}`,
-              progressNote: "等待主人确认外发敏感 .env 文件",
-              promptText: `工单 ${result.ticket_id} 产出敏感凭据文件：${sensitive.path}（目标通道：${outbound.channel.toUpperCase()}）。请确认是否允许发送该 .env 文件。`,
+              progressNote: "等待主人确认外发敏感文件",
+              promptText: `工单 ${result.ticket_id} 产出敏感文件 ${sensitive.filename}（${sensitive.path}，目标通道：${outbound.channel.toUpperCase()}）。请确认是否允许发送该敏感文件。`,
               payload: {
                 kind: "send_env_file",
                 channel: outbound.channel,

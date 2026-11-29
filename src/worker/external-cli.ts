@@ -288,6 +288,41 @@ interface PooledAcpSession {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ActiveAcpExecution {
+  controller: AbortController;
+  conn?: AcpSessionConnection;
+}
+
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return { aborted: true };
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value });
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
 const SESSION_POOL_TTL_MS = 15 * 60 * 1000;
 
 /**
@@ -297,9 +332,8 @@ const SESSION_POOL_TTL_MS = 15 * 60 * 1000;
  * MCP injection, permission mediation, live activity streaming, and cancellation.
  */
 export class ExternalCliRunner implements ExecutionRunner {
-  private readonly activeConnections = new Map<string, AcpSessionConnection>();
+  private readonly activeExecutions = new Map<string, ActiveAcpExecution>();
   private readonly pooledSessions = new Map<string, PooledAcpSession>();
-  private readonly abortedTickets = new Set<string>();
   private readonly pendingConfirmKeyByTicket = new Map<string, string>();
   private readonly approvedConfirmKeysByTicket = new Map<string, Set<string>>();
 
@@ -356,26 +390,49 @@ export class ExternalCliRunner implements ExecutionRunner {
   }
 
   async abort(ticketId: string): Promise<void> {
-    this.abortedTickets.add(ticketId);
     const pooled = this.pooledSessions.get(ticketId);
     if (pooled) {
       clearTimeout(pooled.timer);
       this.pooledSessions.delete(ticketId);
       await pooled.conn.close().catch(() => undefined);
     }
-    const active = this.activeConnections.get(ticketId);
-    if (active) {
-      await active.cancel().catch(() => undefined);
-      await active.close().catch(() => undefined);
+    const execution = this.activeExecutions.get(ticketId);
+    if (execution) {
+      execution.controller.abort();
+      if (execution.conn) {
+        await execution.conn.cancel().catch(() => undefined);
+        await execution.conn.close().catch(() => undefined);
+      }
     }
   }
 
   async abortAll(): Promise<void> {
     const ids = new Set<string>([
-      ...this.activeConnections.keys(),
+      ...this.activeExecutions.keys(),
       ...this.pooledSessions.keys(),
     ]);
     await Promise.all([...ids].map((id) => this.abort(id)));
+  }
+
+  private buildAbortedResult(ticketId: string, activityPersistDir: string): WorkerResult {
+    workerActivityHub.upsert(
+      ticketId,
+      {
+        kind: "lifecycle",
+        state: "error",
+        title: "任务已手动中止",
+      },
+      { persistDir: activityPersistDir, flushImmediate: true },
+    );
+    return {
+      ticket_id: ticketId,
+      status: "failed",
+      narration_hint: "后台任务已被手动中止。",
+      verbatim_blocks: [],
+      artifacts: [],
+      required_secrets: [],
+      caveats: ["用户取消或系统中止"],
+    };
   }
 
   private takePooledSession(
@@ -442,20 +499,38 @@ export class ExternalCliRunner implements ExecutionRunner {
       };
     }
 
-    const capCheck = await this.checkBackendCapabilitiesGate(backend, hatoConfig);
-    if (!capCheck.ok) {
-      const reason =
-        capCheck.reason || `外部 CLI 后端 "${backend}" 未通过 ACP 协议握手校验。`;
-      return {
-        ticket_id: ticket.ticketId,
-        status: "failed",
-        narration_hint: reason,
-        verbatim_blocks: [],
-        artifacts: [],
-        required_secrets: [],
-        caveats: [reason],
-      };
-    }
+    const workerCliRoot = resolve(dirname(hatoConfig.paths.workspaces_dir), "worker-cli");
+    const activityPersistDir = join(workerCliRoot, "activity");
+
+    const execution: ActiveAcpExecution = {
+      controller: new AbortController(),
+    };
+    this.activeExecutions.set(ticket.ticketId, execution);
+    const { signal } = execution.controller;
+    let logStream: ReturnType<typeof createWriteStream> | null = null;
+
+    try {
+      const capRace = await raceWithAbort(
+        this.checkBackendCapabilitiesGate(backend, hatoConfig),
+        signal,
+      );
+      if (capRace.aborted || signal.aborted) {
+        return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
+      }
+      const capCheck = capRace.value;
+      if (!capCheck.ok) {
+        const reason =
+          capCheck.reason || `外部 CLI 后端 "${backend}" 未通过 ACP 协议握手校验。`;
+        return {
+          ticket_id: ticket.ticketId,
+          status: "failed",
+          narration_hint: reason,
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [reason],
+        };
+      }
 
     const executionMode: WorkerExecutionMode =
       mandate.execution_mode === "vm_unrestricted" ? "vm_unrestricted" : "isolated";
@@ -513,8 +588,6 @@ export class ExternalCliRunner implements ExecutionRunner {
     });
 
     const extCfg = resolveWorkerExternalCliConfig(hatoConfig);
-    const workerCliRoot = resolve(dirname(hatoConfig.paths.workspaces_dir), "worker-cli");
-    const activityPersistDir = join(workerCliRoot, "activity");
     const acpLogPath = join(
       workerCliRoot,
       "logs",
@@ -542,7 +615,7 @@ export class ExternalCliRunner implements ExecutionRunner {
       `starting ACP ${backend} ticket=${ticket.ticketId} cwd=${mandate.workspace_dir} cmd=${overlay.command} args=${formatSafeStartupArgsForLog(overlay.args, backend)}`,
     );
 
-    const logStream = createWriteStream(acpLogPath, { flags: "a", encoding: "utf8" });
+    logStream = createWriteStream(acpLogPath, { flags: "a", encoding: "utf8" });
     logStream.on("error", () => {
       // best-effort protocol trace logging
     });
@@ -561,7 +634,7 @@ export class ExternalCliRunner implements ExecutionRunner {
         workerActivityHub.upsert(ticket.ticketId, patch, { persistDir: activityPersistDir });
       },
       onProtocolLog: (direction: "rx" | "tx", line: string) => {
-        logStream.write(`[${direction}] ${redactAcpProtocolLogLine(line)}\n`);
+        logStream?.write(`[${direction}] ${redactAcpProtocolLogLine(line)}\n`);
       },
       onStderr: (strChunk: string) => {
         const filteredLines = strChunk
@@ -614,6 +687,10 @@ export class ExternalCliRunner implements ExecutionRunner {
       },
     };
 
+    if (signal.aborted) {
+      return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
+    }
+
     const pooled =
       params.mode === "resume" ? this.takePooledSession(ticket.ticketId, backend) : null;
 
@@ -636,7 +713,11 @@ export class ExternalCliRunner implements ExecutionRunner {
       promptText = "";
     }
 
-    this.activeConnections.set(ticket.ticketId, conn);
+    execution.conn = conn;
+    if (signal.aborted) {
+      await conn.close().catch(() => undefined);
+      return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
+    }
 
     let promptResult: {
       finalText: string;
@@ -653,71 +734,53 @@ export class ExternalCliRunner implements ExecutionRunner {
     try {
       if (!pooled) {
         await conn.initialize();
-
-        if (
-          params.mode === "resume" &&
-          ticket.externalSessionId &&
-          conn.capabilities.loadSession
-        ) {
-          await conn.loadSession({
-            sessionId: ticket.externalSessionId,
-            cwd: mandate.workspace_dir,
-            mcpServers: overlay.mcpServers,
-            desiredModel: overlay.desiredModel,
-            desiredEffort: overlay.desiredEffort,
-            desiredMode: overlay.desiredMode,
-          });
-          promptText = params.userReply ?? "";
-        } else {
-          await conn.startSession({
-            cwd: mandate.workspace_dir,
-            mcpServers: overlay.mcpServers,
-            desiredModel: overlay.desiredModel,
-            desiredEffort: overlay.desiredEffort,
-            desiredMode: overlay.desiredMode,
-          });
-          promptText = buildWorkerStartPrompt({
-            ticket,
-            mandate,
-            stagedSkillsDir: overlay.stagedSkillsDir,
-            skillNames: selectedSkills.map((s) => s.name),
-            runEpoch,
-            extraUserNote:
-              params.mode === "resume" ? params.userReply : params.userReplyFallback,
-          });
+        if (!signal.aborted) {
+          if (
+            params.mode === "resume" &&
+            ticket.externalSessionId &&
+            conn.capabilities.loadSession
+          ) {
+            await conn.loadSession({
+              sessionId: ticket.externalSessionId,
+              cwd: mandate.workspace_dir,
+              mcpServers: overlay.mcpServers,
+              desiredModel: overlay.desiredModel,
+              desiredEffort: overlay.desiredEffort,
+              desiredMode: overlay.desiredMode,
+            });
+            promptText = params.userReply ?? "";
+          } else {
+            await conn.startSession({
+              cwd: mandate.workspace_dir,
+              mcpServers: overlay.mcpServers,
+              desiredModel: overlay.desiredModel,
+              desiredEffort: overlay.desiredEffort,
+              desiredMode: overlay.desiredMode,
+            });
+            promptText = buildWorkerStartPrompt({
+              ticket,
+              mandate,
+              stagedSkillsDir: overlay.stagedSkillsDir,
+              skillNames: selectedSkills.map((s) => s.name),
+              runEpoch,
+              extraUserNote:
+                params.mode === "resume" ? params.userReply : params.userReplyFallback,
+            });
+          }
         }
       }
 
-      promptResult = await conn.prompt(promptText, mandate.timeout_ms);
+      if (!signal.aborted) {
+        promptResult = await conn.prompt(promptText, mandate.timeout_ms);
+      }
     } catch (err) {
       const exitInfo = conn.getExitInfo();
       promptResult.structuredError = exitInfo.spawnError || summarizeError(err);
-    } finally {
-      this.activeConnections.delete(ticket.ticketId);
-      logStream.end();
     }
 
-    const aborted = this.abortedTickets.delete(ticket.ticketId);
-    if (aborted && !promptResult.timedOut) {
+    if (signal.aborted && !promptResult.timedOut) {
       await conn.close().catch(() => undefined);
-      workerActivityHub.upsert(
-        ticket.ticketId,
-        {
-          kind: "lifecycle",
-          state: "error",
-          title: "任务已手动中止",
-        },
-        { persistDir: activityPersistDir, flushImmediate: true },
-      );
-      return {
-        ticket_id: ticket.ticketId,
-        status: "failed",
-        narration_hint: "后台任务已被手动中止。",
-        verbatim_blocks: [],
-        artifacts: [],
-        required_secrets: [],
-        caveats: ["用户取消或系统中止"],
-      };
+      return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
 
     const exitInfo = conn.getExitInfo();
@@ -782,6 +845,12 @@ export class ExternalCliRunner implements ExecutionRunner {
     );
 
     return normalized;
+    } finally {
+      if (this.activeExecutions.get(ticket.ticketId) === execution) {
+        this.activeExecutions.delete(ticket.ticketId);
+      }
+      logStream?.end();
+    }
   }
 
   private async checkBackendCapabilitiesGate(

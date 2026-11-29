@@ -812,6 +812,64 @@ export class BuiltinPiRunner implements ExecutionRunner {
     return finalRes;
   }
 
+  private signalChildProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+    if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {
+        // Fall through to direct child.kill if process group is already gone or unavailable.
+      }
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // ignore
+    }
+  }
+
+  private terminateChildProcess(
+    child: ChildProcess,
+    options?: { graceMs?: number; onForceKill?: () => void },
+  ): () => void {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return () => undefined;
+    }
+    let exited = false;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    const onExit = () => {
+      exited = true;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+    };
+    child.once("exit", onExit);
+
+    if (child.exitCode !== null || child.signalCode !== null) {
+      child.removeListener("exit", onExit);
+      return () => undefined;
+    }
+
+    this.signalChildProcessTree(child, "SIGTERM");
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (!exited && child.exitCode === null && child.signalCode === null) {
+        this.signalChildProcessTree(child, "SIGKILL");
+      }
+      options?.onForceKill?.();
+    }, options?.graceMs ?? 1500);
+    graceTimer.unref();
+
+    return () => {
+      child.removeListener("exit", onExit);
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+    };
+  }
+
   async abort(ticketId: string): Promise<void> {
     this.activeAborts.add(ticketId);
     const session = this.sessions.get(ticketId);
@@ -819,21 +877,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
     const children = this.activeChildren.get(ticketId);
     if (children) {
       for (const child of children) {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-        const killFallback = setTimeout(() => {
-          if (!child.killed && child.exitCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-          }
-        }, 1500);
-        killFallback.unref();
+        this.terminateChildProcess(child, { graceMs: 1500 });
       }
     }
   }
@@ -1192,6 +1236,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
                 HOME: isVmUnrestricted ? homedir() : workspaceRoot,
                 ...proxyEnv,
               },
+              detached: process.platform !== "win32",
               stdio: ["ignore", "pipe", "pipe"],
             });
             let ticketChildren = this.activeChildren.get(params.ticket.ticketId);
@@ -1206,7 +1251,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
             let totalBytes = 0;
             let killedByTimeout = false;
             let flushTimer: ReturnType<typeof setTimeout> | null = null;
-            let killTimer: ReturnType<typeof setTimeout> | null = null;
+            let cancelTermination: (() => void) | null = null;
             let drainTimer: ReturnType<typeof setTimeout> | null = null;
             let settled = false;
 
@@ -1247,7 +1292,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
               }
               if (flushTimer) clearTimeout(flushTimer);
               if (timeoutHandle) clearTimeout(timeoutHandle);
-              if (killTimer) clearTimeout(killTimer);
+              if (cancelTermination) cancelTermination();
               if (drainTimer) clearTimeout(drainTimer);
               resolveCmd({
                 code: res.code,
@@ -1260,15 +1305,13 @@ export class BuiltinPiRunner implements ExecutionRunner {
 
             const timeoutHandle = setTimeout(() => {
               killedByTimeout = true;
-              child.kill("SIGTERM");
-              killTimer = setTimeout(() => {
-                if (!child.killed && child.exitCode === null) {
-                  child.kill("SIGKILL");
-                }
-                child.stdout?.destroy();
-                child.stderr?.destroy();
-              }, 2000);
-              killTimer.unref();
+              cancelTermination = this.terminateChildProcess(child, {
+                graceMs: 2000,
+                onForceKill: () => {
+                  child.stdout?.destroy();
+                  child.stderr?.destroy();
+                },
+              });
             }, cmdTimeoutMs);
             timeoutHandle.unref();
 

@@ -104,7 +104,9 @@ export function normalizeExternalCliResult(
       params.signal ||
       params.structuredError ||
       params.stopReason === "refusal" ||
-      params.stopReason === "cancelled",
+      params.stopReason === "cancelled" ||
+      params.stopReason === "max_tokens" ||
+      params.stopReason === "max_turn_requests",
   );
   const explicit = tryReadExplicitResultFile(
     params.ticketId,
@@ -186,6 +188,25 @@ export function normalizeExternalCliResult(
       artifacts: newFiles,
       required_secrets: [],
       caveats: ["ACP stopReason=cancelled"],
+    };
+  }
+
+  if (params.stopReason === "max_tokens" || params.stopReason === "max_turn_requests") {
+    const limitLabel =
+      params.stopReason === "max_tokens"
+        ? "达到最大输出 token 限制 (max_tokens)"
+        : "达到最大轮次请求限制 (max_turn_requests)";
+    const partialSummary = summarizeCleanText(params.finalText);
+    return {
+      ticket_id: params.ticketId,
+      status: "failed",
+      narration_hint: partialSummary
+        ? `后台任务未完成（${limitLabel}）：${partialSummary}`
+        : `后台任务未完成：${limitLabel}。`,
+      verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
+      artifacts: newFiles,
+      required_secrets: [],
+      caveats: [`ACP stopReason=${params.stopReason}`],
     };
   }
 
@@ -441,38 +462,60 @@ function coerceWorkerResult(
     return null;
   }
   const rawArtifacts = Array.isArray(raw.artifacts) ? raw.artifacts : [];
-  const normalizedArtifacts = rawArtifacts
-    .map((item) => {
-      if (!item || typeof item !== "object") return item;
-      const rec = item as Record<string, unknown>;
-      const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
-      const resolvedPath = workspaceDir
-        ? resolveAuthorizedWorkspacePath(rawPath, workspaceDir)
-        : rawPath;
-      if (!resolvedPath) {
-        return null;
+  const dedupedArtifacts = new Map<string, Record<string, unknown>>();
+  const nonObjectArtifacts: unknown[] = [];
+  for (const item of rawArtifacts) {
+    if (!item || typeof item !== "object") {
+      nonObjectArtifacts.push(item);
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
+    const resolvedPath = workspaceDir
+      ? resolveAuthorizedWorkspacePath(rawPath, workspaceDir)
+      : rawPath;
+    if (!resolvedPath) {
+      continue;
+    }
+    const filename =
+      typeof rec.filename === "string" && rec.filename
+        ? rec.filename
+        : (rawPath ? basename(rawPath) : "") || resolvedPath.split("/").pop() || rawPath;
+    const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+    const sendAs =
+      rec.send_as === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
+    const isSensitive =
+      rec.sensitive === true ||
+      isSensitiveEnvFilePath(rawPath) ||
+      isSensitiveEnvFilePath(filename) ||
+      isSensitiveEnvFilePath(resolvedPath);
+    const { sensitive: _ignoredSensitive, ...restRec } = rec;
+    const normalizedItem: Record<string, unknown> = {
+      ...restRec,
+      path: resolvedPath,
+      filename,
+      send_as: sendAs,
+      ...(isSensitive ? { sensitive: true } : {}),
+    };
+    const existing = dedupedArtifacts.get(resolvedPath);
+    if (existing) {
+      const mergedSensitive = existing.sensitive === true || isSensitive;
+      if (mergedSensitive && existing.sensitive !== true) {
+        existing.sensitive = true;
       }
-      const filename =
-        typeof rec.filename === "string" && rec.filename
-          ? rec.filename
-          : (rawPath ? basename(rawPath) : "") || resolvedPath.split("/").pop() || rawPath;
-      const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
-      const sendAs =
-        rec.send_as === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
-      const isSensitive =
-        isSensitiveEnvFilePath(rawPath) ||
-        isSensitiveEnvFilePath(filename) ||
-        isSensitiveEnvFilePath(resolvedPath);
-      const { sensitive: _ignoredSensitive, ...restRec } = rec;
-      return {
-        ...restRec,
-        path: resolvedPath,
-        filename,
-        send_as: sendAs,
-        ...(isSensitive ? { sensitive: true } : {}),
-      };
-    })
-    .filter((item) => item !== null);
+      if (
+        isSensitive &&
+        typeof existing.filename === "string" &&
+        !isSensitiveEnvFilePath(existing.filename) &&
+        isSensitiveEnvFilePath(filename)
+      ) {
+        existing.filename = filename;
+      }
+    } else {
+      dedupedArtifacts.set(resolvedPath, normalizedItem);
+    }
+  }
+  const normalizedArtifacts = [...dedupedArtifacts.values(), ...nonObjectArtifacts];
   const candidate: Record<string, unknown> = {
     ticket_id: ticketId,
     status: raw.status ?? "done",
