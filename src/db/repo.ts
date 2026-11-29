@@ -1300,14 +1300,13 @@ export class HatoRepository {
       .all();
   }
 
-  listEnabledScripts(limit = 50) {
-    return this.db
+  listEnabledScripts(limit?: number) {
+    const query = this.db
       .select()
       .from(scriptRegistry)
       .where(eq(scriptRegistry.enabled, true))
-      .orderBy(desc(scriptRegistry.updatedAt))
-      .limit(limit)
-      .all();
+      .orderBy(desc(scriptRegistry.updatedAt));
+    return typeof limit === "number" ? query.limit(limit).all() : query.all();
   }
 
   registerScript(params: {

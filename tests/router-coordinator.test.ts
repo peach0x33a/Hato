@@ -3,7 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type AssistantMessage,
+} from "@earendil-works/pi-ai";
 import { EventBus } from "../src/bus/actor-bus.js";
 import {
   listEnabledWorkerBackends,
@@ -700,4 +706,117 @@ test("formatRouterTechFacts caps per-item and total tech_bank_context length", (
   assert.ok(formatted.includes("..."));
   assert.ok(formatted.includes("已省略"));
   assert.equal(formatRouterTechFacts([]), "(无)");
+});
+
+test("NeutralRouter records real TTFT on first upstream delta rather than total generation time", async () => {
+  const fauxRouter = fauxProvider({
+    api: "hato-faux-router-ttft",
+    provider: "faux-router-ttft",
+    models: [{ id: "r1", name: "Faux Router" }],
+    tokensPerSecond: 10_000,
+  });
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-router-ttft-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const cfgObj = createDefaultHatoConfig();
+  cfgObj.paths.workspaces_dir = join(tempDir, "workspaces");
+  writeHatoConfig(hatoTomlPath, cfgObj, { backup: false });
+  writeFileSync(
+    modelsTomlPath,
+    `
+[slots]
+persona = "faux-router-ttft/r1"
+router = "faux-router-ttft/r1"
+curator = "faux-router-ttft/r1"
+worker = "faux-router-ttft/r1"
+hindsight_llm = "faux-router-ttft/r1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const hatoConfig = loadHatoConfig(hatoTomlPath);
+    const repo = new HatoRepository(dbHandle.db);
+    repo.ensureOwner({
+      canonicalUserId: "owner",
+      tgUserId: "1",
+      qqOpenId: null,
+      timezone: "Asia/Shanghai",
+      proactiveChannel: "tg",
+    });
+    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+      extraProviders: [fauxRouter.provider],
+    });
+
+    (modelRegistry.models as unknown as { streamSimple: () => ReturnType<typeof createAssistantMessageEventStream> }).streamSimple =
+      () => {
+        const s = createAssistantMessageEventStream();
+        void (async () => {
+          const jsonText = JSON.stringify({ route: "persona_chat" });
+          const okMsg: AssistantMessage = {
+            role: "assistant",
+            content: [{ type: "text", text: jsonText }],
+            api: "hato-faux-router-ttft",
+            provider: "faux-router-ttft",
+            model: "r1",
+            usage: {
+              input: 10,
+              output: 5,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 15,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+          s.push({ type: "start", partial: okMsg });
+          s.push({ type: "text_start", contentIndex: 0, partial: okMsg });
+          s.push({ type: "text_delta", contentIndex: 0, delta: jsonText, partial: okMsg });
+          // Pause 120ms before emitting done: TTFT must be much smaller than latencyMs
+          await new Promise((r) => setTimeout(r, 120));
+          s.push({ type: "text_end", contentIndex: 0, content: jsonText, partial: okMsg });
+          s.push({ type: "done", reason: "stop", message: okMsg });
+          s.end();
+        })();
+        return s;
+      };
+
+    const router = new NeutralRouter({
+      getHatoConfig: () => hatoConfig,
+      getMcpConfig: () => ({ mcpServers: {} }),
+      modelRegistry,
+      proxyRouter: new ScopedProxyRouter([]),
+      repo,
+    });
+
+    const decision = await router.classifyNeedsInputReply({
+      canonicalUserId: "owner",
+      userText: "hi",
+      needsInputTickets: [
+        {
+          id: "t_need_1",
+          briefTitle: "test",
+          question: "which file?",
+        },
+      ],
+    });
+    assert.equal(decision.route, "persona_chat");
+
+    const traces = repo.listTurnTraces("owner", 10);
+    const routerTrace = traces.find((t) => t.slot === "router");
+    assert.ok(routerTrace);
+    assert.ok(routerTrace.latencyMs >= 100, `expected latencyMs >= 100, got ${routerTrace.latencyMs}`);
+    assert.ok(
+      routerTrace.ttftMs < routerTrace.latencyMs - 50,
+      `expected ttftMs (${routerTrace.ttftMs}) << latencyMs (${routerTrace.latencyMs})`,
+    );
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

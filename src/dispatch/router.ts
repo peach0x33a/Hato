@@ -272,6 +272,11 @@ export class NeutralRouter {
             {
               model: resolved.model,
               slot: "ROUTER",
+              onFirstDelta: () => {
+                if (firstDeltaPerf === null) {
+                  firstDeltaPerf = performance.now();
+                }
+              },
             },
           );
           for await (const ev of stream) {

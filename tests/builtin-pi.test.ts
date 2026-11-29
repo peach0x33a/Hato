@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type AssistantMessage,
+} from "@earendil-works/pi-ai";
+import { workerActivityHub } from "../src/worker/activity-stream.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { openDatabase } from "../src/db/client.js";
@@ -274,4 +281,172 @@ test("foldStaleWorkerToolOutputs folds older large toolResult outputs while keep
 
   // Original array must not be mutated
   assert.equal((messages[0]!.content[0] as { type: "text"; text: string }).text, bigText);
+});
+
+test("BuiltinPiRunner emits live workerActivityHub progress while paused and resets failed attempt text on mid-stream retry", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-builtin-pi-live-"));
+  const { cfg, dbHandle, repo } = setupBuiltinPiHarness(tempDir);
+  cfg.llm = {
+    retry: {
+      max_retries: 2,
+      initial_delay_ms: 1,
+      backoff_multiplier: 1,
+      max_delay_ms: 10,
+      jitter: false,
+      notify_after_retry: 0,
+    },
+  };
+  try {
+    const workdir = join(tempDir, "workspaces", "t_live");
+    repo.createTicket({
+      id: "t_live",
+      canonicalUserId: "owner",
+      status: "running",
+      backend: "builtin-pi",
+      briefTitle: "实时进度测试",
+      originChannel: "qq",
+    });
+
+    const modelsTomlPath = join(tempDir, "models.toml");
+    const faux = fauxProvider({
+      api: "hato-faux-api",
+      provider: "faux-provider",
+      models: [{ id: "faux-worker-1", name: "Faux Worker" }],
+      tokensPerSecond: 10000,
+    });
+    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+      extraProviders: [faux.provider],
+    });
+
+    let calls = 0;
+    let releaseAttempt2Done!: () => void;
+    const attempt2Paused = new Promise<void>((resolve) => {
+      releaseAttempt2Done = resolve;
+    });
+    let attempt2FirstDelta!: () => void;
+    const waitAttempt2FirstDelta = new Promise<void>((resolve) => {
+      attempt2FirstDelta = resolve;
+    });
+
+    const makePartial = (extra: Partial<AssistantMessage> = {}): AssistantMessage => ({
+      role: "assistant",
+      content: [],
+      api: "hato-faux-api",
+      provider: "faux-provider",
+      model: "faux-worker-1",
+      usage: {
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: Date.now(),
+      ...extra,
+    });
+
+    (modelRegistry.models as unknown as { streamSimple: () => ReturnType<typeof createAssistantMessageEventStream> }).streamSimple =
+      () => {
+        calls++;
+        const s = createAssistantMessageEventStream();
+        void (async () => {
+          const partial = makePartial();
+          s.push({ type: "start", partial });
+          if (calls === 1) {
+            s.push({ type: "text_start", contentIndex: 0, partial });
+            s.push({ type: "text_delta", contentIndex: 0, delta: "STALE_ATTEMPT_1_", partial });
+            s.push({
+              type: "error",
+              reason: "error",
+              error: makePartial({ stopReason: "error", errorMessage: "503 Service Unavailable" }),
+            });
+            s.end();
+            return;
+          }
+
+          const finishCall = {
+            type: "toolCall" as const,
+            id: "tc_finish",
+            name: "finish_task",
+            arguments: {
+              status: "done",
+              narration_hint: "completed cleanly",
+            },
+          };
+          const okMsg = makePartial({
+            stopReason: "toolUse",
+            content: [{ type: "text", text: "CLEAN_ATTEMPT_2" }, finishCall],
+          });
+          s.push({ type: "text_start", contentIndex: 0, partial: okMsg });
+          s.push({ type: "text_delta", contentIndex: 0, delta: "CLEAN_ATTEMPT_2", partial: okMsg });
+          attempt2FirstDelta();
+          await attempt2Paused;
+          s.push({ type: "text_end", contentIndex: 0, content: "CLEAN_ATTEMPT_2", partial: okMsg });
+          s.push({ type: "toolcall_start", contentIndex: 1, partial: okMsg });
+          s.push({ type: "toolcall_end", contentIndex: 1, toolCall: finishCall, partial: okMsg });
+          s.push({ type: "done", reason: "toolUse", message: okMsg });
+          s.end();
+        })();
+        return s;
+      };
+
+    const backend = new BuiltinPiRunner({
+      getHatoConfig: () => cfg,
+      getMcpConfig: () => ({ mcpServers: {} }),
+      modelRegistry,
+      proxyRouter: new ScopedProxyRouter([]),
+      repo,
+    });
+
+    const mandate: WorkerMandate = {
+      ticket_id: "t_live",
+      execution_mode: "workspace_sandboxed",
+      workspace_mode: "shared_host",
+      workspace_dir: workdir,
+      skills: [],
+      mcp_servers: [],
+      required_secrets: [],
+      timeout_ms: 15_000,
+      goal: "test live progress",
+      constraints: [],
+      acceptance_criteria: [],
+    };
+
+    const execPromise = backend.execute(
+      {
+        ticketId: "t_live",
+        contextId: "ctx_live",
+        canonicalUserId: "owner",
+        originChannel: "qq",
+        briefTitle: "实时进度测试",
+      },
+      mandate,
+    );
+
+    await waitAttempt2FirstDelta;
+    // Allow microtasks to flush onAttemptDelta -> workerActivityHub.upsert
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Assert WHILE PAUSED before attempt 2 emits `done`:
+    const liveItems = workerActivityHub.getItems("t_live");
+    const assistantItem = liveItems.find((i) => i.kind === "assistant");
+    assert.ok(assistantItem, "expected live assistant progress item while paused");
+    assert.equal(assistantItem.text, "CLEAN_ATTEMPT_2");
+    assert.equal(assistantItem.state, "running");
+
+    releaseAttempt2Done();
+    const res = await execPromise;
+    assert.equal(res.status, "done");
+    assert.equal(calls, 2);
+
+    const settledAssistant = workerActivityHub.getItems("t_live").find((i) => i.kind === "assistant");
+    assert.ok(settledAssistant);
+    assert.equal(settledAssistant.text, "CLEAN_ATTEMPT_2");
+    assert.equal(settledAssistant.state, "done");
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

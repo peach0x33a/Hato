@@ -103,6 +103,10 @@ export function isValidCronExpression(expr: string): boolean {
 /**
  * Evaluates a standard 5-field cron expression (`min hour dom month dow`)
  * in the target IANA timezone.
+ *
+ * Per standard Vixie cron semantics:
+ * - When both DOM and DOW are restricted (neither is plain `*`), the day matches if EITHER matches (OR).
+ * - When one is plain `*` and the other is restricted (including stepped wildcards like `*\/2`), the restricted field governs.
  */
 export function matchesCronExpression(expr: string, epochMs: number, timeZone: string): boolean {
   const fields = expr.trim().split(/\s+/);
@@ -112,13 +116,29 @@ export function matchesCronExpression(expr: string, epochMs: number, timeZone: s
   const local = formatLocalDateTime(epochMs, timeZone);
   const dow = WEEKDAY_INDEX[local.weekdayZh] ?? 0;
 
-  return (
-    matchCronField(minF, local.minute, 0, 59) &&
-    matchCronField(hourF, local.hour, 0, 23) &&
-    matchCronField(domF, local.day, 1, 31) &&
-    matchCronField(monF, local.month, 1, 12) &&
-    matchCronField(dowF, dow, 0, 7)
-  );
+  if (
+    !matchCronField(minF, local.minute, 0, 59) ||
+    !matchCronField(hourF, local.hour, 0, 23) ||
+    !matchCronField(monF, local.month, 1, 12)
+  ) {
+    return false;
+  }
+
+  const domWildcard = domF.trim() === "*";
+  const dowWildcard = dowF.trim() === "*";
+  const domMatch = matchCronField(domF, local.day, 1, 31);
+  const dowMatch = matchCronField(dowF, dow, 0, 7);
+
+  if (!domWildcard && !dowWildcard) {
+    return domMatch || dowMatch;
+  }
+  if (domWildcard && !dowWildcard) {
+    return dowMatch;
+  }
+  if (!domWildcard && dowWildcard) {
+    return domMatch;
+  }
+  return domMatch && dowMatch;
 }
 
 export interface ScriptExecutionResult {
@@ -283,7 +303,7 @@ export class ScriptScheduler {
 
       this.lastEvaluatedMs = Math.max(this.lastEvaluatedMs ?? 0, nowMs);
 
-      const scripts = this.deps.repo.listEnabledScripts(50);
+      const scripts = this.deps.repo.listEnabledScripts();
       const dueTasks: Array<{ script: (typeof scripts)[number]; stepMs: number }> = [];
 
       for (const { ms: stepMs, minuteKey } of steps) {
@@ -302,8 +322,11 @@ export class ScriptScheduler {
         }
       }
 
-      await Promise.allSettled(
-        dueTasks.map(async ({ script, stepMs }) => {
+      const maxConcurrency = 16;
+      let nextIdx = 0;
+      const runNext = async (): Promise<void> => {
+        while (nextIdx < dueTasks.length) {
+          const { script, stepMs } = dueTasks[nextIdx++]!;
           try {
             const requiredSecrets = parseRequiredSecrets(script.requiredSecretsJson);
             const execResult = this.deps.runScript
@@ -334,7 +357,10 @@ export class ScriptScheduler {
           } catch (err) {
             logWarn("SCRIPT", `script "${script.name}" (${script.id}) failed: ${summarizeError(err)}`);
           }
-        }),
+        }
+      };
+      await Promise.allSettled(
+        Array.from({ length: Math.min(maxConcurrency, dueTasks.length) }, () => runNext()),
       );
     } finally {
       this.running = false;

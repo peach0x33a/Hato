@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve release tag
+      - name: Resolve and checkout release tag
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -35,11 +35,32 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          TAG="$(printf '%s' "$TAG" | tr -d '[:space:]')"
+          if [ -z "$TAG" ]; then
+            echo "Release tag is empty." >&2
+            exit 1
+          fi
           case "$TAG" in
             v*) ;;
             *) TAG="v${TAG}" ;;
           esac
+
+          git fetch --tags --force
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Target tag refs/tags/${TAG} does not exist." >&2
+            exit 1
+          fi
+
+          TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+          git checkout --detach "refs/tags/${TAG}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${HEAD_SHA}" != "${TAG_SHA}" ]; then
+            echo "Checkout mismatch: HEAD (${HEAD_SHA}) != refs/tags/${TAG} (${TAG_SHA})." >&2
+            exit 1
+          fi
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag_sha=${TAG_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -54,7 +75,19 @@ jobs:
       - name: Pack formal release
         run: bash scripts/pack-release.sh "${{ steps.meta.outputs.tag }}"
 
-      - name: Create or update GitHub Release
+      - name: Verify HEAD matches release tag before upload
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TAG_SHA: ${{ steps.meta.outputs.tag_sha }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          ACTUAL_TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+          if [ "${HEAD_SHA}" != "${TAG_SHA}" ] || [ "${HEAD_SHA}" != "${ACTUAL_TAG_SHA}" ]; then
+            echo "Refusing upload: HEAD (${HEAD_SHA}) does not match refs/tags/${TAG} (${ACTUAL_TAG_SHA})." >&2
+            exit 1
+          fi
+
+      - name: Upload assets to curated GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -64,7 +97,6 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ARCHIVE" release/SHA256SUMS --clobber
           else
-            gh release create "$TAG" "$ARCHIVE" release/SHA256SUMS \
-              --title "Hato ${TAG}" \
-              --generate-notes
+            echo "GitHub Release ${TAG} does not exist yet. Per AGENTS.md, create the Release with curated release notes via 'gh release create ${TAG} --title \"Hato ${TAG}\" --notes-file <changelog.md>' before running this workflow." >&2
+            exit 1
           fi

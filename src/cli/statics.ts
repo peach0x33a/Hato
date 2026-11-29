@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadHatoConfig } from "../config/app.js";
+import { resolveHatoHomeDir } from "../config/paths.js";
 import { openDatabase } from "../db/client.js";
 import { HatoRepository } from "../db/repo.js";
 import { parseSinceSpec, renderStaticsReport, summarizeTurnTraces } from "../stats/metrics.js";
 import { logError } from "../utils/logger.js";
 
-const DEFAULT_HATO_CONFIG_PATH = "config/hato.toml";
 const DEFAULT_SQLITE_PATH = "./data/hato.db";
 
 function printHelp(): string {
@@ -22,19 +22,16 @@ function printHelp(): string {
     "      --provider <slug>    按 Provider Slug 筛选",
     "      --model <id>         按模型 ID 筛选",
     "      --since <时间>       只看最近一段时间（如 30m, 2h, 7d 或 2026-11-16）",
-    "      --db <路径>          指定 SQLite 路径（默认读取 config/hato.toml -> ./data/hato.db）",
+    "      --db <路径>          指定 SQLite 路径（默认读取 $HATO_HOME/hato.toml 或 ~/.hato/hato.toml -> ./data/hato.db）",
     "      --json               以 JSON 格式输出汇总与明细",
     "  -h, --help               显示帮助",
   ].join("\n");
 }
 
 function resolveDefaultSqlitePath(): string {
-  if (existsSync(resolve(DEFAULT_HATO_CONFIG_PATH))) {
-    try {
-      return loadHatoConfig(DEFAULT_HATO_CONFIG_PATH).paths.sqlite;
-    } catch {
-      // Fall back cleanly if hato.toml isn't valid yet.
-    }
+  const configPath = join(resolveHatoHomeDir(), "hato.toml");
+  if (existsSync(configPath)) {
+    return loadHatoConfig(configPath).paths.sqlite;
   }
   return DEFAULT_SQLITE_PATH;
 }

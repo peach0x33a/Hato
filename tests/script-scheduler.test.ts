@@ -157,4 +157,69 @@ describe("script-scheduler", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("matchesCronExpression uses Vixie OR semantics when both DOM and DOW are restricted and handles stepped wildcards", () => {
+    const tz = "Asia/Singapore";
+    // 0 9 1 * 1 => 09:00 on the 1st of the month OR on Monday
+    const mondayNot1st = parseLocalDateTimeToEpochMs("2026-11-23 09:00", tz)!; // Monday Nov 23
+    const firstNotMonday = parseLocalDateTimeToEpochMs("2026-12-01 09:00", tz)!; // Tuesday Dec 1
+    const bothFirstAndMonday = parseLocalDateTimeToEpochMs("2026-06-01 09:00", tz)!; // Monday Jun 1
+    const neither = parseLocalDateTimeToEpochMs("2026-11-24 09:00", tz)!; // Tuesday Nov 24
+
+    expect(matchesCronExpression("0 9 1 * 1", mondayNot1st, tz)).toBe(true);
+    expect(matchesCronExpression("0 9 1 * 1", firstNotMonday, tz)).toBe(true);
+    expect(matchesCronExpression("0 9 1 * 1", bothFirstAndMonday, tz)).toBe(true);
+    expect(matchesCronExpression("0 9 1 * 1", neither, tz)).toBe(false);
+
+    // Stepped wildcard in DOW with plain * in DOM: only DOW governs (Sun=0, Tue=2, Thu=4, Sat=6)
+    expect(matchesCronExpression("0 9 * * */2", mondayNot1st, tz)).toBe(false); // Monday = 1
+    expect(matchesCronExpression("0 9 * * */2", neither, tz)).toBe(true); // Tuesday = 2
+
+    // Stepped wildcard in DOM with plain * in DOW: only DOM governs (1, 3, 5, ..., 23)
+    expect(matchesCronExpression("0 9 */2 * *", mondayNot1st, tz)).toBe(true); // 23rd
+    expect(matchesCronExpression("0 9 */2 * *", neither, tz)).toBe(false); // 24th
+  });
+
+  test("ScriptScheduler executes all 51+ every-minute scripts without 50-item cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hato-sched-51-"));
+    try {
+      const dbHandle = openDatabase(join(dir, "test.db"));
+      const repo = new HatoRepository(dbHandle.db);
+      const cfg = createDefaultHatoConfig(dir);
+      cfg.owner.timezone = "Asia/Singapore";
+
+      const ids: string[] = [];
+      for (let i = 1; i <= 51; i++) {
+        const rec = repo.registerScript({
+          ticketId: `t_${i}`,
+          name: `job-${i}`,
+          scriptPath: join(dir, `job-${i}.sh`),
+          cronExpr: "* * * * *",
+          notifyChannel: "tg",
+        });
+        ids.push(rec.id);
+      }
+
+      const executed: string[] = [];
+      const scheduler = new ScriptScheduler({
+        getHatoConfig: () => cfg,
+        repo,
+        runScript: async (scriptPath) => {
+          executed.push(scriptPath);
+          return { exitCode: 0, stdoutTail: "", stderrTail: "" };
+        },
+      });
+
+      const ts = parseLocalDateTimeToEpochMs("2026-11-21 12:00", "Asia/Singapore")!;
+      await scheduler.tick(ts);
+      expect(executed).toHaveLength(51);
+      for (const id of ids) {
+        expect(repo.listJobRuns(id, 5)).toHaveLength(1);
+      }
+
+      dbHandle.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -31,12 +31,19 @@ export interface LlmRetryNotice {
   errorSummary: string;
 }
 
+export type StreamAttemptDeltaEvent = Extract<
+  AssistantMessageEvent,
+  { type: "text_delta" | "thinking_delta" | "toolcall_delta" }
+>;
+
 export interface StreamRetryOptions {
   policy?: Partial<LlmRetryConfig>;
   signal?: AbortSignal;
   model?: Pick<Model<Api>, "api" | "provider" | "id">;
   slot?: string;
   onFirstDelta?: () => void;
+  onAttemptDelta?: (info: { attempt: number; event: StreamAttemptDeltaEvent }) => void;
+  onAttemptReset?: (info: { attempt: number; errorSummary: string }) => void;
   onRetryNotice?: (notice: LlmRetryNotice) => void | Promise<void>;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   randomFn?: () => number;
@@ -251,14 +258,16 @@ export function streamSimpleWithRetry(
             return;
           }
 
-          const hasDelta =
-            (event.type === "text_delta" ||
-              event.type === "thinking_delta" ||
-              event.type === "toolcall_delta") &&
-            event.delta.length > 0;
-          if (hasDelta && !firstDeltaReported) {
-            firstDeltaReported = true;
-            options.onFirstDelta?.();
+          const isDeltaEvent =
+            event.type === "text_delta" ||
+            event.type === "thinking_delta" ||
+            event.type === "toolcall_delta";
+          if (isDeltaEvent && event.delta.length > 0) {
+            if (!firstDeltaReported) {
+              firstDeltaReported = true;
+              options.onFirstDelta?.();
+            }
+            options.onAttemptDelta?.({ attempt, event });
           }
 
           buffered.push(event);
@@ -304,6 +313,11 @@ export function streamSimpleWithRetry(
           return;
         }
       }
+
+      options.onAttemptReset?.({
+        attempt,
+        errorSummary: retryErrorSummary ?? "LLM transient error",
+      });
 
       const retryNumber = attempt + 1;
       const delayMs = computeBackoffDelayMs(attempt, policy, { randomFn: options.randomFn });

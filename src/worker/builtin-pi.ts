@@ -11,7 +11,7 @@ import { resolveHatoHomeDir } from "../config/paths.js";
 import { supportsCustomFetchOption, type ModelRegistry } from "../config/models.js";
 import { aggregateAssistantTraceMetrics, formatLlmTelemetryLog } from "../stats/metrics.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
-import { streamSimpleWithRetry } from "../utils/llm-retry.js";
+import { streamSimpleWithRetry, type StreamAttemptDeltaEvent } from "../utils/llm-retry.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import { expandEarlierContext, readTaskContext } from "../dispatch/context-slice.js";
@@ -268,6 +268,9 @@ interface BuiltinSessionState {
     api: string;
   };
   activeCallStartPerf: number | null;
+  activeCallFirstDeltaPerf: number | null;
+  onAttemptDelta?: (event: StreamAttemptDeltaEvent) => void;
+  onAttemptReset?: () => void;
   lookedBackTotal: number;
   lastActiveAt: number;
   pendingConfirmKey?: string;
@@ -402,6 +405,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
       agent: null as unknown as Agent,
       modelMeta,
       activeCallStartPerf: null,
+      activeCallFirstDeltaPerf: null,
       lookedBackTotal: 0,
       lastActiveAt: Date.now(),
       approvedConfirmKeys: new Set<string>(
@@ -429,6 +433,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
         return streamSimpleWithRetry(
           () => {
             state.activeCallStartPerf = performance.now();
+            state.activeCallFirstDeltaPerf = null;
             return this.deps.proxyRouter.runWithScope(`llm-calling.${model.provider}`, () =>
               Promise.resolve(
                 this.deps.modelRegistry.models.streamSimple(
@@ -450,6 +455,18 @@ export class BuiltinPiRunner implements ExecutionRunner {
             signal: options?.signal,
             model,
             slot: "WORKER",
+            onFirstDelta: () => {
+              if (state.activeCallFirstDeltaPerf === null) {
+                state.activeCallFirstDeltaPerf = performance.now();
+              }
+            },
+            onAttemptDelta: ({ event }) => {
+              state.onAttemptDelta?.(event);
+            },
+            onAttemptReset: () => {
+              state.activeCallFirstDeltaPerf = null;
+              state.onAttemptReset?.();
+            },
           },
         );
       },
@@ -601,11 +618,44 @@ export class BuiltinPiRunner implements ExecutionRunner {
 
     let msgStartPerf = performance.now();
     let msgFirstDeltaPerf: number | null = null;
+    let liveAttemptHasText = false;
+
+    state.onAttemptDelta = (event) => {
+      if (event.type === "text_delta" && event.delta.length > 0) {
+        liveAttemptHasText = true;
+        workerActivityHub.upsert(
+          ticket.ticketId,
+          {
+            stepKey: `pi_assistant_${runEpoch}_${assistantTurnIdx + 1}`,
+            kind: "assistant",
+            state: "running",
+            title: "Worker 进展",
+            appendText: event.delta,
+          },
+          { persistDir: activityPersistDir },
+        );
+      }
+    };
+    state.onAttemptReset = () => {
+      if (!liveAttemptHasText) return;
+      liveAttemptHasText = false;
+      workerActivityHub.upsert(
+        ticket.ticketId,
+        {
+          stepKey: `pi_assistant_${runEpoch}_${assistantTurnIdx + 1}`,
+          kind: "assistant",
+          state: "running",
+          title: "Worker 进展",
+          text: "",
+        },
+        { persistDir: activityPersistDir },
+      );
+    };
 
     const unsubscribe = state.agent.subscribe((ev) => {
       if (ev.type === "message_start" && ev.message.role === "assistant") {
         msgStartPerf = state.activeCallStartPerf ?? performance.now();
-        msgFirstDeltaPerf = null;
+        msgFirstDeltaPerf = state.activeCallFirstDeltaPerf;
         assistantTurnIdx += 1;
         return;
       }
@@ -619,7 +669,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
         ) {
           msgFirstDeltaPerf = performance.now();
         }
-        if (sub.type === "text_delta" && sub.delta.length > 0) {
+        if (!liveAttemptHasText && sub.type === "text_delta" && sub.delta.length > 0) {
           workerActivityHub.upsert(
             ticket.ticketId,
             {
@@ -704,18 +754,23 @@ export class BuiltinPiRunner implements ExecutionRunner {
         const msg = ev.message;
         if (msg.stopReason === "aborted" && outcome.result) {
           state.activeCallStartPerf = null;
+          state.activeCallFirstDeltaPerf = null;
           msgFirstDeltaPerf = null;
+          liveAttemptHasText = false;
           return;
         }
         const nowPerf = performance.now();
         const callStart = state.activeCallStartPerf ?? msgStartPerf;
+        const firstDelta = state.activeCallFirstDeltaPerf ?? msgFirstDeltaPerf;
         const callTotalMs = Math.max(1, Math.round(nowPerf - callStart));
         const callTtftMs =
-          msgFirstDeltaPerf !== null ? Math.max(0, Math.round(msgFirstDeltaPerf - callStart)) : callTotalMs;
+          firstDelta !== null ? Math.max(0, Math.round(firstDelta - callStart)) : callTotalMs;
         const callDecodeMs =
-          msgFirstDeltaPerf !== null ? Math.max(1, nowPerf - msgFirstDeltaPerf) : undefined;
+          firstDelta !== null ? Math.max(1, nowPerf - firstDelta) : undefined;
         state.activeCallStartPerf = null;
+        state.activeCallFirstDeltaPerf = null;
         msgFirstDeltaPerf = null;
+        liveAttemptHasText = false;
 
         const msgTools = msg.content
           .filter((b): b is Extract<AssistantMessage["content"][number], { type: "toolCall" }> => b.type === "toolCall")
@@ -772,6 +827,9 @@ export class BuiltinPiRunner implements ExecutionRunner {
       clearTimeout(timeoutTimer);
       unsubscribe();
       state.activeCallStartPerf = null;
+      state.activeCallFirstDeltaPerf = null;
+      state.onAttemptDelta = undefined;
+      state.onAttemptReset = undefined;
       state.lastActiveAt = Date.now();
       this.deps.liveTraceTracker?.finish(liveTraceId);
     }

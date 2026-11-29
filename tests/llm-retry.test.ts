@@ -531,3 +531,117 @@ test("streamSimpleWithRetry logs ERR and surfaces final error when mid-stream er
   assert.equal(errLogs.length, 1);
   assert.ok(errLogs[0]?.message.includes("[PERSONA]"));
 });
+
+test("streamSimpleWithRetry emits live onFirstDelta/onAttemptDelta while paused and resets on retry without leaking partial text or tool calls", async () => {
+  let calls = 0;
+  let firstDeltaAt = 0;
+  let attemptDeltas: string[] = [];
+  let resets = 0;
+  let releaseDone!: () => void;
+  const pausedUntilDone = new Promise<void>((resolve) => {
+    releaseDone = resolve;
+  });
+  let firstDeltaArrived!: () => void;
+  const waitFirstDelta = new Promise<void>((resolve) => {
+    firstDeltaArrived = resolve;
+  });
+
+  const stream = streamSimpleWithRetry(
+    () => {
+      calls++;
+      const s = createAssistantMessageEventStream();
+      void (async () => {
+        const partial = makeAssistantMessage();
+        s.push({ type: "start", partial });
+        if (calls === 1) {
+          s.push({ type: "text_start", contentIndex: 0, partial });
+          s.push({ type: "text_delta", contentIndex: 0, delta: "stale-partial-", partial });
+          s.push({
+            type: "toolcall_start",
+            contentIndex: 1,
+            partial,
+          });
+          s.push({
+            type: "toolcall_delta",
+            contentIndex: 1,
+            delta: "{\"x\":1}",
+            partial,
+          });
+          s.push({
+            type: "error",
+            reason: "error",
+            error: makeAssistantMessage({
+              stopReason: "error",
+              errorMessage: "503 Service Unavailable",
+            }),
+          });
+          s.end();
+          return;
+        }
+
+        const okMsg = makeAssistantMessage({
+          stopReason: "stop",
+          content: [
+            { type: "text", text: "clean-final" },
+            { type: "toolCall", id: "tc_ok", name: "finish_task", arguments: { ok: true } },
+          ],
+        });
+        s.push({ type: "text_start", contentIndex: 0, partial: okMsg });
+        s.push({ type: "text_delta", contentIndex: 0, delta: "clean-final", partial: okMsg });
+        // Pause before emitting done to verify live callbacks fire before completion
+        await pausedUntilDone;
+        s.push({ type: "text_end", contentIndex: 0, content: "clean-final", partial: okMsg });
+        s.push({ type: "toolcall_start", contentIndex: 1, partial: okMsg });
+        s.push({
+          type: "toolcall_end",
+          contentIndex: 1,
+          toolCall: { type: "toolCall", id: "tc_ok", name: "finish_task", arguments: { ok: true } },
+          partial: okMsg,
+        });
+        s.push({ type: "done", reason: "stop", message: okMsg });
+        s.end();
+      })();
+      return s;
+    },
+    {
+      policy: { initialDelayMs: 1, jitter: false },
+      onFirstDelta: () => {
+        firstDeltaAt++;
+      },
+      onAttemptDelta: ({ event }) => {
+        if (event.type === "text_delta") {
+          attemptDeltas.push(event.delta);
+          if (event.delta === "clean-final") {
+            firstDeltaArrived();
+          }
+        }
+      },
+      onAttemptReset: () => {
+        resets++;
+        attemptDeltas = [];
+      },
+      sleepFn: async () => {},
+    },
+  );
+
+  await waitFirstDelta;
+  // Assert WHILE PAUSED before `done` is emitted:
+  assert.equal(resets, 1);
+  assert.equal(firstDeltaAt, 2);
+  assert.deepEqual(attemptDeltas, ["clean-final"]);
+
+  releaseDone();
+  const events: AssistantMessageEvent[] = [];
+  for await (const ev of stream) {
+    events.push(ev);
+  }
+  const finalMsg = await stream.result();
+  assert.equal(finalMsg.stopReason, "stop");
+  const committedText = events
+    .filter((e): e is Extract<AssistantMessageEvent, { type: "text_delta" }> => e.type === "text_delta")
+    .map((e) => e.delta)
+    .join("");
+  assert.equal(committedText, "clean-final");
+  const committedToolEnds = events.filter((e) => e.type === "toolcall_end");
+  assert.equal(committedToolEnds.length, 1);
+});

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Database } from "bun:sqlite";
 import { runStaticsCli } from "../src/cli/statics.js";
+import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
+import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import {
   buildFailedTraceSteps,
   computeTurnMetrics,
@@ -294,4 +296,90 @@ test("formatLlmTelemetryLog, extractTraceSteps, buildFailedTraceSteps, and extra
     "422 Input tag 'developer' invalid",
   );
   assert.equal(extractTraceErrorMessage("[]"), null);
+});
+
+test("runStaticsCli resolves HATO_HOME/hato.toml, honors --db override, and fails loudly on malformed hato.toml", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-statics-home-"));
+  const prevHome = process.env.HATO_HOME;
+  const dbHomePath = join(tempDir, "home.db");
+  const dbOverridePath = join(tempDir, "override.db");
+  const hatoHomeDir = join(tempDir, "hato-home");
+
+  try {
+    const h1 = openDatabase(dbHomePath);
+    new HatoRepository(h1.db).insertTurnTrace({
+      canonicalUserId: "owner",
+      slot: "persona",
+      provider: "prov-home",
+      modelId: "model-home",
+      api: "openai-completions",
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      ttftMs: 100,
+      tps: 10,
+      userPreview: "from-home-db",
+      recalledIds: [],
+      latencyMs: 200,
+    });
+    h1.close();
+
+    const h2 = openDatabase(dbOverridePath);
+    new HatoRepository(h2.db).insertTurnTrace({
+      canonicalUserId: "owner",
+      slot: "persona",
+      provider: "prov-override",
+      modelId: "model-override",
+      api: "openai-completions",
+      inputTokens: 20,
+      outputTokens: 10,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      ttftMs: 150,
+      tps: 20,
+      userPreview: "from-override-db",
+      recalledIds: [],
+      latencyMs: 300,
+    });
+    h2.close();
+
+    // 1) Custom HATO_HOME with custom paths.sqlite
+    const cfg = createDefaultHatoConfig(hatoHomeDir);
+    cfg.paths.sqlite = dbHomePath;
+    writeHatoConfig(join(hatoHomeDir, "hato.toml"), cfg, { backup: false });
+    process.env.HATO_HOME = hatoHomeDir;
+
+    const homeOut = JSON.parse(runStaticsCli(["--json"])) as {
+      traces: Array<{ modelId: string; userPreview: string }>;
+    };
+    assert.equal(homeOut.traces.length, 1);
+    assert.equal(homeOut.traces[0]?.modelId, "model-home");
+
+    // 2) Explicit --db overrides HATO_HOME
+    const overrideOut = JSON.parse(runStaticsCli(["--db", dbOverridePath, "--json"])) as {
+      traces: Array<{ modelId: string; userPreview: string }>;
+    };
+    assert.equal(overrideOut.traces.length, 1);
+    assert.equal(overrideOut.traces[0]?.modelId, "model-override");
+
+    // 3) Malformed hato.toml in HATO_HOME must throw a clear config error instead of falling back
+    writeFileSync(join(hatoHomeDir, "hato.toml"), "invalid = [toml", "utf8");
+    assert.throws(() => runStaticsCli(["--json"]));
+
+    // 4) Missing hato.toml in HATO_HOME falls back to default path (and fails cleanly if ./data/hato.db doesn't exist)
+    const emptyHomeDir = join(tempDir, "empty-home");
+    process.env.HATO_HOME = emptyHomeDir;
+    const defaultWithOverride = JSON.parse(runStaticsCli(["--db", dbHomePath, "--json"])) as {
+      traces: Array<{ modelId: string }>;
+    };
+    assert.equal(defaultWithOverride.traces[0]?.modelId, "model-home");
+  } finally {
+    if (prevHome === undefined) {
+      delete process.env.HATO_HOME;
+    } else {
+      process.env.HATO_HOME = prevHome;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
