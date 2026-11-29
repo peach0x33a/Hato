@@ -67,6 +67,7 @@ export interface TicketSummary {
   originChannel: string;
   progressNote: string | null;
   workspaceDir?: string;
+  confirmToken?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -1361,11 +1362,15 @@ export const api = {
     }),
   getTickets: () =>
     requestJson<{ ok: boolean; tickets: TicketSummary[] }>("/api/tickets"),
-  confirmTicket: (ticketId: string, approved: boolean) =>
+  confirmTicket: (ticketId: string, approved: boolean, confirmToken?: string) =>
     requestJson<{ ok: boolean; message: string }>("/api/tickets/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ticketId, approved }),
+      body: JSON.stringify({
+        ticketId,
+        approved,
+        ...(confirmToken !== undefined ? { confirmToken } : {}),
+      }),
     }),
   abortTicket: (ticketId: string) =>
     requestJson<{ ok: boolean; message: string }>("/api/tickets/abort", {

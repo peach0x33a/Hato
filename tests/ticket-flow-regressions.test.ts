@@ -11,7 +11,11 @@ import { partitionTicketArtifacts } from "../src/dispatch/artifact-delivery.js";
 import { TicketCoordinator } from "../src/dispatch/coordinator.js";
 import type { NeutralRouter } from "../src/dispatch/router.js";
 import { parseWorkerMandate, type RouterDecision, type WorkerResult } from "../src/dispatch/schema.js";
-import { ConfirmationService } from "../src/gateway/confirmation.js";
+import {
+  ConfirmationService,
+  parseConfirmTokenFromResultJson,
+} from "../src/gateway/confirmation.js";
+import { buildConfirmCallbackData, parseConfirmCallbackData } from "../src/gateway/tg.js";
 import type { InboundBatch } from "../src/gateway/types.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 
@@ -604,6 +608,275 @@ test("Issue 3B: concurrent confirmations from two entry points execute handler/r
     assert.equal(r2.handled, true);
     assert.match(r2.reply ?? "", /无需确认/);
     assert.equal(repo.getTicket(req.ticketId)?.status, "done");
+  } finally {
+    dbHandle.close();
+  }
+});
+
+test("Issue P1: two-round worker confirmation rejects stale round-1 token and Telegram callback_data stays under 64 bytes", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-confirm-p1-"));
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.workspaces_dir = tempDir;
+
+    let resumeCount = 0;
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async (ticket) => ({
+        ticket_id: ticket.ticketId,
+        status: "awaiting_confirm",
+        narration_hint: "round 1 confirm",
+        confirm_action: "rm -rf /tmp/step1",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+      }),
+      resume: async (ticket) => {
+        resumeCount += 1;
+        if (resumeCount === 1) {
+          return {
+            ticket_id: ticket.ticketId,
+            status: "awaiting_confirm",
+            narration_hint: "round 2 confirm",
+            confirm_action: "rm -rf /tmp/step2",
+            verbatim_blocks: [],
+            artifacts: [],
+            required_secrets: [],
+            caveats: [],
+          };
+        }
+        return {
+          ticket_id: ticket.ticketId,
+          status: "done",
+          narration_hint: "all done",
+          verbatim_blocks: [],
+          artifacts: [],
+          required_secrets: [],
+          caveats: [],
+        };
+      },
+      abort: async () => {},
+      abortAll: async () => {},
+    };
+
+    const router = {
+      routeDelegation: async (): Promise<RouterDecision> => ({
+        decision: "dispatch",
+        backend: "builtin-pi",
+        brief_title: "两轮确认",
+        workspace_mode: "isolated",
+        network: "egress",
+        skills: [],
+        deliver_files: false,
+        context_summary: "ctx",
+        context_range: { from_msg_id: "m1", to_msg_id: "m1" },
+      }),
+    } as unknown as NeutralRouter;
+
+    let confirmationService!: ConfirmationService;
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+      onAbortGenericConfirm: (ticketId) => confirmationService.abortTicket(ticketId),
+    });
+    confirmationService = new ConfirmationService({
+      repo,
+      bus,
+      onFallbackConfirm: (ticketId, approved, confirmToken) =>
+        coordinator.handleConfirmAction(ticketId, approved, confirmToken),
+    });
+
+    const { ticketId } = coordinator.enqueueDelegation({
+      canonicalUserId: "owner",
+      originChannel: "tg",
+      hint: "run two dangerous steps",
+    });
+    await coordinator.waitForIdle();
+
+    const round1Row = repo.getTicket(ticketId)!;
+    assert.equal(round1Row.status, "awaiting_confirm");
+    const token1 = parseConfirmTokenFromResultJson(round1Row.resultJson);
+    assert.ok(token1 && token1.length >= 8);
+
+    // Telegram callback_data encoding & parsing (< 64 bytes) + legacy 3-part parsing
+    const cbData1 = buildConfirmCallbackData(true, ticketId, token1);
+    assert.ok(Buffer.byteLength(cbData1, "utf8") < 64);
+    assert.deepEqual(parseConfirmCallbackData(cbData1), {
+      approved: true,
+      ticketId,
+      confirmToken: token1,
+    });
+    assert.deepEqual(parseConfirmCallbackData(`hato_confirm:no:${ticketId}`), {
+      approved: false,
+      ticketId,
+    });
+
+    // Approve round 1 with token1
+    const approve1Reply = await confirmationService.handleConfirmAction(ticketId, true, token1);
+    assert.match(approve1Reply, /已确认执行工单/);
+    await coordinator.waitForIdle();
+    assert.equal(resumeCount, 1);
+
+    const round2Row = repo.getTicket(ticketId)!;
+    assert.equal(round2Row.status, "awaiting_confirm");
+    const token2 = parseConfirmTokenFromResultJson(round2Row.resultJson);
+    assert.ok(token2 && token2 !== token1);
+
+    // Click stale round-1 button (token1) -> must reject without resuming Worker
+    const staleApproveReply = await confirmationService.handleConfirmAction(ticketId, true, token1);
+    assert.match(staleApproveReply, /已过期/);
+    const staleCancelReply = await confirmationService.handleConfirmAction(ticketId, false, token1);
+    assert.match(staleCancelReply, /已过期/);
+    assert.equal(resumeCount, 1);
+    assert.equal(repo.getTicket(ticketId)?.status, "awaiting_confirm");
+
+    // Click round-2 button (token2) -> succeeds
+    const approve2Reply = await confirmationService.handleConfirmAction(ticketId, true, token2);
+    assert.match(approve2Reply, /已确认执行工单/);
+    await coordinator.waitForIdle();
+    assert.equal(resumeCount, 2);
+    assert.equal(repo.getTicket(ticketId)?.status, "done");
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue P2: abortTicket respects non-cancellable and cancellable generic confirmation handlers", async () => {
+  const { dbHandle, repo } = setupRepo();
+  try {
+    const bus = new EventBus();
+    const cfg = createDefaultHatoConfig();
+    const dispatcher: WorkerExecutionDispatcher = {
+      execute: async () => {
+        throw new Error("not used");
+      },
+      resume: async () => {
+        throw new Error("not used");
+      },
+      abort: async () => {},
+      abortAll: async () => {},
+    };
+    const router = {} as unknown as NeutralRouter;
+
+    let confirmationService!: ConfirmationService;
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => cfg,
+      repo,
+      router,
+      dispatcher,
+      bus,
+      onAbortGenericConfirm: (ticketId) => confirmationService.abortTicket(ticketId),
+    });
+    confirmationService = new ConfirmationService({
+      repo,
+      bus,
+      onFallbackConfirm: (ticketId, approved, confirmToken) =>
+        coordinator.handleConfirmAction(ticketId, approved, confirmToken),
+    });
+
+    // 1) Non-cancellable handler in flight
+    const atomicStarted = createDeferred<void>();
+    const atomicGate = createDeferred<{ ok: boolean; message: string }>();
+    confirmationService.registerHandler<{ op: string }>("atomic_op", async () => {
+      atomicStarted.resolve();
+      return atomicGate.promise;
+    });
+
+    const atomicReq = await confirmationService.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "web",
+      kind: "atomic_op",
+      briefTitle: "不可取消操作",
+      progressNote: "waiting",
+      promptText: "confirm atomic?",
+      payload: { op: "apply" },
+    });
+
+    const atomicConfirmPromise = confirmationService.handleConfirmAction(
+      atomicReq.ticketId,
+      true,
+      atomicReq.confirmToken,
+    );
+    await atomicStarted.promise;
+
+    const atomicAbortReply = await coordinator.abortTicket(atomicReq.ticketId);
+    assert.match(atomicAbortReply, /不可取消/);
+    assert.doesNotMatch(atomicAbortReply, /已中止/);
+    assert.equal(repo.getTicket(atomicReq.ticketId)?.status, "running");
+
+    atomicGate.resolve({ ok: true, message: "applied" });
+    const atomicConfirmReply = await atomicConfirmPromise;
+    assert.match(atomicConfirmReply, /已确认并执行：applied/);
+    assert.equal(repo.getTicket(atomicReq.ticketId)?.status, "done");
+
+    // 2) Cancellable handler honoring AbortSignal
+    const cancellableStarted = createDeferred<void>();
+    let observedAbort = false;
+    let sideEffectCommitted = false;
+    confirmationService.registerHandler<{ op: string }>(
+      "cancellable_op",
+      async (_uid, _payload, context) => {
+        cancellableStarted.resolve();
+        await new Promise<void>((resolve, reject) => {
+          const sig = context?.signal;
+          if (!sig) {
+            resolve();
+            return;
+          }
+          if (sig.aborted) {
+            observedAbort = true;
+            reject(new Error("aborted"));
+            return;
+          }
+          sig.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+        sideEffectCommitted = true;
+        return { ok: true, message: "committed" };
+      },
+      { cancellable: true },
+    );
+
+    const cancelReq = await confirmationService.requestConfirm({
+      canonicalUserId: "owner",
+      channel: "web",
+      kind: "cancellable_op",
+      briefTitle: "可取消操作",
+      progressNote: "waiting",
+      promptText: "confirm cancellable?",
+      payload: { op: "wait" },
+    });
+
+    const cancelConfirmPromise = confirmationService.handleConfirmAction(
+      cancelReq.ticketId,
+      true,
+      cancelReq.confirmToken,
+    );
+    await cancellableStarted.promise;
+
+    const [cancelAbortReply, cancelConfirmReply] = await Promise.all([
+      coordinator.abortTicket(cancelReq.ticketId),
+      cancelConfirmPromise,
+    ]);
+
+    assert.equal(observedAbort, true);
+    assert.equal(sideEffectCommitted, false);
+    assert.match(cancelAbortReply, /已中止工单/);
+    assert.match(cancelConfirmReply, /已取消工单/);
+    assert.doesNotMatch(cancelConfirmReply, /已确认并执行/);
+    assert.equal(repo.getTicket(cancelReq.ticketId)?.status, "cancelled");
   } finally {
     dbHandle.close();
   }

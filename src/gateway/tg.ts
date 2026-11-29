@@ -41,8 +41,44 @@ export interface TelegramAdapterDeps {
   botToken: string;
   proxyRouter: ScopedProxyRouter;
   onInboundMessage: (msg: InboundMessage) => void | Promise<void>;
-  onConfirmAction?: (ticketId: string, approved: boolean, platformUserId: string) => Promise<string>;
+  onConfirmAction?: (
+    ticketId: string,
+    approved: boolean,
+    platformUserId: string,
+    confirmToken?: string,
+  ) => Promise<string>;
   onClaimHome?: (params: ClaimHomeParams) => Promise<{ ok: boolean; reply: string }>;
+}
+
+/**
+ * Build Telegram `callback_data` for confirmation buttons, staying within Telegram's 64-byte limit.
+ */
+export function buildConfirmCallbackData(
+  approved: boolean,
+  ticketId: string,
+  confirmToken?: string,
+): string {
+  const action = approved ? "yes" : "no";
+  const base = `hato_confirm:${action}:${ticketId}`;
+  if (!confirmToken) return base;
+  const candidate = `${base}:${confirmToken}`;
+  return Buffer.byteLength(candidate, "utf8") <= 64 ? candidate : base;
+}
+
+/**
+ * Parse both legacy 3-part (`hato_confirm:yes:<ticketId>`) and 4-part (`hato_confirm:yes:<ticketId>:<token>`)
+ * Telegram confirmation callback payloads.
+ */
+export function parseConfirmCallbackData(
+  data: string,
+): { approved: boolean; ticketId: string; confirmToken?: string } | null {
+  const match = /^hato_confirm:(yes|no):([a-zA-Z0-9_-]+)(?::([a-zA-Z0-9_-]+))?$/.exec(data);
+  if (!match) return null;
+  return {
+    approved: match[1] === "yes",
+    ticketId: match[2]!,
+    ...(match[3] ? { confirmToken: match[3] } : {}),
+  };
 }
 
 /**
@@ -535,8 +571,14 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async sendConfirm(platformUserId: string, confirm: OutboundConfirmAction): Promise<void> {
     const keyboard = new InlineKeyboard()
-      .text(confirm.confirmLabel ?? "✅ 确认执行", `hato_confirm:yes:${confirm.ticketId}`)
-      .text(confirm.cancelLabel ?? "❌ 取消", `hato_confirm:no:${confirm.ticketId}`);
+      .text(
+        confirm.confirmLabel ?? "✅ 确认执行",
+        buildConfirmCallbackData(true, confirm.ticketId, confirm.confirmToken),
+      )
+      .text(
+        confirm.cancelLabel ?? "❌ 取消",
+        buildConfirmCallbackData(false, confirm.ticketId, confirm.confirmToken),
+      );
     await this.runWithTelegramRetry(() =>
       this.bot.api.sendMessage(Number(platformUserId), confirm.promptText, {
         reply_markup: keyboard,
@@ -586,14 +628,14 @@ export class TelegramAdapter implements ChannelAdapter {
         await ctx.answerCallbackQuery({ text: "无权限", show_alert: true });
         return;
       }
-      const match = /^hato_confirm:(yes|no):([a-zA-Z0-9_-]+)$/.exec(ctx.callbackQuery.data);
-      if (!match || !this.deps.onConfirmAction) {
+      const parsed = parseConfirmCallbackData(ctx.callbackQuery.data);
+      if (!parsed || !this.deps.onConfirmAction) {
         await ctx.answerCallbackQuery();
         return;
       }
       await ctx.answerCallbackQuery({ text: "已收到，正在处理…" }).catch(() => undefined);
       const feedback = await this.inUpdateHandlerAls.run(true, () =>
-        this.deps.onConfirmAction!(match[2]!, match[1] === "yes", uid),
+        this.deps.onConfirmAction!(parsed.ticketId, parsed.approved, uid, parsed.confirmToken),
       );
       await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
       if (feedback) {

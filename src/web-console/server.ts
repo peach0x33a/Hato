@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { parseConfirmTokenFromResultJson } from "../gateway/confirmation.js";
 import { WebChatGateway } from "../gateway/web.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import type { ActorLock } from "../bus/actor-bus.js";
@@ -150,7 +151,7 @@ export interface WebConsoleServerDeps {
   getMemoryStore?: () => MemoryStore | null;
   getTicketCoordinator?: () => TicketCoordinator;
   stopTicket?: (canonicalUserId: string, ticketId: string) => Promise<{ message: string }>;
-  onConfirmAction?: (ticketId: string, approved: boolean) => Promise<string>;
+  onConfirmAction?: (ticketId: string, approved: boolean, confirmToken?: string) => Promise<string>;
   getLiveTraceTracker?: () => LiveTraceTracker;
   getActorLock: () => ActorLock;
   getSlashDeps: (canonicalUserId: string) => SlashCommandDeps;
@@ -2191,6 +2192,8 @@ export class WebConsoleServer {
     const uid = this.deps.getConfig().owner.canonical_user_id;
     const tickets = repo.listTickets(uid, 20).map((t) => {
       const mandate = parseWorkerMandate(t.mandateJson);
+      const confirmToken =
+        t.status === "awaiting_confirm" ? parseConfirmTokenFromResultJson(t.resultJson) : undefined;
       return {
         id: t.id,
         status: t.status,
@@ -2199,6 +2202,7 @@ export class WebConsoleServer {
         originChannel: t.originChannel,
         progressNote: t.progressNote,
         ...(mandate?.workspace_dir ? { workspaceDir: mandate.workspace_dir } : {}),
+        ...(confirmToken ? { confirmToken } : {}),
         createdAt: t.createdAt,
         updatedAt: t.updatedAt,
       };
@@ -2292,7 +2296,11 @@ export class WebConsoleServer {
       sendJson(res, 503, { ok: false, error: "当前实例未启用后台工单协调器" });
       return;
     }
-    const body = (await readJsonBody(req)) as { ticketId?: unknown; approved?: unknown };
+    const body = (await readJsonBody(req)) as {
+      ticketId?: unknown;
+      approved?: unknown;
+      confirmToken?: unknown;
+    };
     const ticketId = typeof body.ticketId === "string" ? body.ticketId.trim() : "";
     if (!ticketId) {
       sendJson(res, 400, { ok: false, error: "ticketId 不能为空" });
@@ -2304,9 +2312,11 @@ export class WebConsoleServer {
       sendJson(res, 404, { ok: false, error: `未找到工单 ${ticketId}` });
       return;
     }
+    const confirmToken =
+      typeof body.confirmToken === "string" ? body.confirmToken : undefined;
     const message = this.deps.onConfirmAction
-      ? await this.deps.onConfirmAction(ticketId, Boolean(body.approved))
-      : await coordinator.handleConfirmAction(ticketId, Boolean(body.approved));
+      ? await this.deps.onConfirmAction(ticketId, Boolean(body.approved), confirmToken)
+      : await coordinator.handleConfirmAction(ticketId, Boolean(body.approved), confirmToken);
     sendJson(res, 200, { ok: true, message });
   }
 

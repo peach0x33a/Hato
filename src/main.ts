@@ -51,7 +51,10 @@ import { cleanupExpiredWorkspaces } from "./dispatch/workspace-gc.js";
 import { NeutralRouter } from "./dispatch/router.js";
 import { parseWorkerMandate } from "./dispatch/schema.js";
 import { MessageDebouncer, mergeInboundBatches } from "./gateway/debouncer.js";
-import { ConfirmationService } from "./gateway/confirmation.js";
+import {
+  ConfirmationService,
+  parseConfirmTokenFromResultJson,
+} from "./gateway/confirmation.js";
 import { QqAdapter } from "./gateway/qq.js";
 import { QqOpenApiClient } from "./gateway/qq-client.js";
 import { TelegramAdapter } from "./gateway/tg.js";
@@ -208,6 +211,7 @@ async function main(): Promise<void> {
     getFallbackConfig: () => hatoConfig,
     onReload: () => reloadAll(),
   });
+  let confirmationService: ConfirmationService;
   const ticketCoordinator = new TicketCoordinator({
     getHatoConfig: () => hatoConfig,
     repo,
@@ -219,6 +223,7 @@ async function main(): Promise<void> {
     proxyRouter,
     liveTraceTracker,
     runDetached: (fn) => actorLock.runDetached(fn),
+    onAbortGenericConfirm: (ticketId) => confirmationService.abortTicket(ticketId),
   });
   const imageGenRunner = new ImageGenJobRunner({
     getHatoConfig: () => hatoConfig,
@@ -230,11 +235,11 @@ async function main(): Promise<void> {
     activitySink: workerActivityHub,
     runDetached: (fn) => actorLock.runDetached(fn),
   });
-  const confirmationService = new ConfirmationService({
+  confirmationService = new ConfirmationService({
     repo,
     bus,
-    onFallbackConfirm: (ticketId, approved) =>
-      ticketCoordinator.handleConfirmAction(ticketId, approved),
+    onFallbackConfirm: (ticketId, approved, confirmToken) =>
+      ticketCoordinator.handleConfirmAction(ticketId, approved, confirmToken),
   });
   confirmationService.registerHandler<{
     kind: "self_config";
@@ -1546,9 +1551,11 @@ async function main(): Promise<void> {
   bus.on("ticket_confirm_required", async ({ canonicalUserId, originChannel, ticketId, briefTitle, promptText }) => {
     const outbound = originChannel === "web" ? null : resolveOutboundTarget(originChannel);
     if (outbound?.adapter.capabilities.supportsInlineConfirm && outbound.adapter.sendConfirm) {
+      const confirmToken = parseConfirmTokenFromResultJson(repo.getTicket(ticketId)?.resultJson);
       await outbound.adapter.sendConfirm(outbound.targetId, {
         ticketId,
         promptText: `工单 ${ticketId} (${briefTitle}) 请求确认高危操作：\n${promptText}`,
+        ...(confirmToken ? { confirmToken } : {}),
       });
       return;
     }
@@ -1608,8 +1615,8 @@ async function main(): Promise<void> {
       config: hatoConfig,
       botToken,
       proxyRouter,
-      onConfirmAction: (ticketId, approved) =>
-        confirmationService.handleConfirmAction(ticketId, approved),
+      onConfirmAction: (ticketId, approved, _platformUserId, confirmToken) =>
+        confirmationService.handleConfirmAction(ticketId, approved, confirmToken),
       onClaimHome: async ({ platformUserId, code, username }) => {
         const currentHome = resolvePlatformHomeBinding("tg", hatoConfig, repo);
         if (currentHome.bound) {
@@ -1852,8 +1859,8 @@ async function main(): Promise<void> {
     getMemoryStore: () => memoryStore,
     getTicketCoordinator: () => ticketCoordinator,
     stopTicket: (uid, ticketId) => stopTickets(uid, ticketId),
-    onConfirmAction: (ticketId, approved) =>
-      confirmationService.handleConfirmAction(ticketId, approved),
+    onConfirmAction: (ticketId, approved, confirmToken) =>
+      confirmationService.handleConfirmAction(ticketId, approved, confirmToken),
     configMutation,
     getLiveTraceTracker: () => liveTraceTracker,
     getActorLock: () => actorLock,

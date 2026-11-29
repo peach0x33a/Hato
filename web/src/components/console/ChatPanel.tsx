@@ -361,10 +361,14 @@ export function ChatPanel({
     return () => window.clearInterval(timer);
   }, [selectedSessionId, activeTickets.length]);
 
-  const handleConfirmTicket = async (ticketId: string, approved: boolean) => {
+  const handleConfirmTicket = async (
+    ticketId: string,
+    approved: boolean,
+    confirmToken?: string,
+  ) => {
     setTicketActionBusy(ticketId);
     try {
-      const res = await api.confirmTicket(ticketId, approved);
+      const res = await api.confirmTicket(ticketId, approved, confirmToken);
       onToast({
         title: approved ? "已确认执行" : "已取消工单",
         description: res.message,
@@ -1123,7 +1127,7 @@ export function ChatPanel({
                           size="sm"
                           className="h-6 px-2 text-[11px]"
                           disabled={ticketActionBusy === tk.id}
-                          onClick={() => void handleConfirmTicket(tk.id, true)}
+                          onClick={() => void handleConfirmTicket(tk.id, true, tk.confirmToken)}
                         >
                           允许执行
                         </Button>
@@ -1133,7 +1137,7 @@ export function ChatPanel({
                           size="sm"
                           className="h-6 px-2 text-[11px]"
                           disabled={ticketActionBusy === tk.id}
-                          onClick={() => void handleConfirmTicket(tk.id, false)}
+                          onClick={() => void handleConfirmTicket(tk.id, false, tk.confirmToken)}
                         >
                           取消
                         </Button>

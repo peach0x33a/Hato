@@ -12,6 +12,10 @@ import type { ModelRegistry } from "../config/models.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import type { ChannelName, InboundBatch } from "../gateway/types.js";
+import {
+  parseConfirmTokenFromResultJson,
+  type GenericConfirmAbortResult,
+} from "../gateway/confirmation.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
 import { computeTurnMetrics } from "../stats/metrics.js";
 import { logError, logInfo, summarizeError } from "../utils/logger.js";
@@ -38,6 +42,7 @@ export interface TicketCoordinatorDeps {
   liveTraceTracker?: LiveTraceTracker;
   maxConcurrentTickets?: number;
   runDetached?: <T>(fn: () => T) => T;
+  onAbortGenericConfirm?: (ticketId: string) => Promise<GenericConfirmAbortResult>;
 }
 
 const DEFAULT_MAX_CONCURRENT_TICKETS = 5;
@@ -90,6 +95,13 @@ export class TicketCoordinator {
   }
 
   async abortTicket(ticketId: string): Promise<string> {
+    if (this.deps.onAbortGenericConfirm) {
+      const genericResult = await this.deps.onAbortGenericConfirm(ticketId);
+      if (genericResult.handled) {
+        this.emitTicketLiveMeta(ticketId);
+        return genericResult.message;
+      }
+    }
     const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
       fromStatuses: ACTIVE_TICKET_STATUSES,
       toStatus: "cancelled",
@@ -322,7 +334,21 @@ export class TicketCoordinator {
   async handleConfirmAction(
     ticketId: string,
     approved: boolean,
+    confirmToken?: string,
   ): Promise<string> {
+    if (confirmToken !== undefined) {
+      const current = this.deps.repo.getTicket(ticketId);
+      if (!current) {
+        return `未找到工单 ${ticketId}`;
+      }
+      if (current.status !== "awaiting_confirm") {
+        return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+      }
+      if (parseConfirmTokenFromResultJson(current.resultJson) !== confirmToken) {
+        return "该确认按钮已过期，请使用最新确认消息中的按钮。";
+      }
+    }
+
     if (!approved) {
       const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["awaiting_confirm"],
@@ -841,12 +867,17 @@ export class TicketCoordinator {
     result: WorkerResult,
   ): Promise<void> {
     const { trace: _trace, ...persistedResult } = result;
+    const confirmToken =
+      result.status === "awaiting_confirm" ? randomBytes(4).toString("hex") : undefined;
+    const resultPayload = confirmToken
+      ? { ...persistedResult, confirm_token: confirmToken }
+      : persistedResult;
     const updated = this.deps.repo.transitionTicketStatus(ticketId, {
       fromStatuses: ["running"],
       toStatus: result.status,
       patch: {
         progressNote: result.narration_hint.slice(0, 120),
-        resultJson: JSON.stringify(persistedResult),
+        resultJson: JSON.stringify(resultPayload),
       },
     });
     if (!updated) {
