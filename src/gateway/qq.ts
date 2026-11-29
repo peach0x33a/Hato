@@ -578,6 +578,7 @@ export class QqAdapter implements ChannelAdapter {
 
       let ready = false;
       let settled = false;
+      let serverRequestedReconnect = false;
       let hbTimer: ReturnType<typeof setInterval> | null = null;
       let hbAcked = true;
 
@@ -674,7 +675,8 @@ export class QqAdapter implements ChannelAdapter {
         }
 
         if (payload.op === QQ_OP_RECONNECT) {
-          logWarn("QQ", "server requested reconnect (op=7)");
+          serverRequestedReconnect = true;
+          logInfo("QQ", "server requested reconnect (op=7); reconnecting");
           ws.close(4000, "server reconnect");
           return;
         }
@@ -717,7 +719,7 @@ export class QqAdapter implements ChannelAdapter {
           this.sessionId = "";
           this.seq = 0;
         }
-        if (this.stopped) {
+        if (this.stopped || serverRequestedReconnect) {
           finish();
         } else {
           finish(new Error(`WebSocket closed (code=${code} reason=${event.reason || "none"})`));
@@ -725,7 +727,11 @@ export class QqAdapter implements ChannelAdapter {
       });
 
       ws.addEventListener("error", () => {
-        finish(new Error("WebSocket error"));
+        if (this.stopped || serverRequestedReconnect) {
+          finish();
+        } else {
+          finish(new Error("WebSocket error"));
+        }
       });
     });
   }

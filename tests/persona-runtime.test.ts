@@ -1418,3 +1418,91 @@ hindsight_llm = "faux-provider/faux-persona-1"
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("PersonaRuntime.abortActiveTurn stops mid-turn cleanly without throwing Request aborted", async () => {
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+    tokensPerSecond: 10000,
+  });
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-stop-abort-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+
+  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  writeFileSync(
+    modelsTomlPath,
+    `
+[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const hatoConfig = loadHatoConfig(hatoTomlPath);
+    const repo = new HatoRepository(dbHandle.db);
+    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+      extraProviders: [faux.provider],
+    });
+    const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
+    const runtime = new PersonaRuntime(hatoConfig, modelRegistry, proxyRouter, repo);
+
+    faux.setResponses([
+      () =>
+        fauxAssistantMessage(
+          [
+            { type: "text", text: "第一句已经发出" },
+            fauxToolCall("search_past_sessions", { query: "test" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+      () => fauxAssistantMessage([{ type: "text", text: "不应到达的第二轮" }]),
+    ]);
+
+    const earlySent: string[] = [];
+    const output = await runtime.handleUserBatch(
+      {
+        canonicalUserId: "owner",
+        originChannel: "tg",
+        originPlatformUserId: "owner",
+        platformMsgIds: ["m_stop_1"],
+        latestPlatformMsgId: "m_stop_1",
+        combinedText: "开始处理",
+        attachments: [],
+        firstTimestampMs: Date.now(),
+        lastTimestampMs: Date.now(),
+      },
+      [],
+      {
+        sendBubblesToUser: async (bubbles) => {
+          earlySent.push(...bubbles);
+          // Simulate user sending /stop right after the first bubble is sent
+          assert.equal(runtime.abortActiveTurn("owner"), true);
+        },
+      },
+    );
+
+    assert.equal(output.abortedByStop, true);
+    assert.equal(output.superseded, false);
+    assert.deepEqual(output.bubbles, []);
+    assert.ok(earlySent.length >= 1);
+
+    const recent = repo.listRecentMessages("owner", 10);
+    const assistantMsgs = recent.filter((m) => m.role === "assistant");
+    assert.equal(assistantMsgs.length, 1);
+    assert.ok(!assistantMsgs[0]!.content.includes("Request aborted"));
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

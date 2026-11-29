@@ -301,3 +301,78 @@ test("cleanQqFaceTags decodes base64 ext text and strips raw faceType tags", () 
     "你好[表情:微笑]",
   );
 });
+
+test("QqAdapter handles server op=7 reconnect cleanly without WARN or losing session", async () => {
+  const origWarn = console.warn;
+  const warnLogs: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args.map((a) => String(a)).join(" "));
+  };
+
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      const url = new URL(req.url);
+      if (url.pathname === "/app/getAppAccessToken") {
+        return Response.json({ access_token: "tok_ws_1", expires_in: 7200 });
+      }
+      if (url.pathname === "/gateway") {
+        return Response.json({ url: `ws://127.0.0.1:${srv.port}/ws` });
+      }
+      if (url.pathname === "/ws" && srv.upgrade(req)) {
+        return;
+      }
+      return new Response("not found", { status: 404 });
+    },
+    websocket: {
+      open(ws) {
+        ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30000 } }));
+      },
+      message(ws, raw) {
+        const msg = JSON.parse(String(raw)) as { op: number };
+        if (msg.op === 2) {
+          ws.send(JSON.stringify({ op: 0, s: 42, t: "READY", d: { session_id: "sess_op7_1" } }));
+          setTimeout(() => {
+            ws.send(JSON.stringify({ op: 7 }));
+          }, 20);
+        }
+      },
+    },
+  });
+
+  try {
+    const cfg = createDefaultHatoConfig();
+    cfg.gateway.qq.base_url = `http://127.0.0.1:${server.port}`;
+    cfg.owner.channels.qq.open_ids = ["owner_qq_1"];
+
+    const adapter = new QqAdapter({
+      config: cfg,
+      appId: "102000001",
+      clientSecret: "sec_xyz",
+      proxyRouter: new ScopedProxyRouter([]),
+      tokenUrl: `http://127.0.0.1:${server.port}/app/getAppAccessToken`,
+      onInboundMessage: () => {},
+    });
+
+    const internal = adapter as unknown as {
+      stopped: boolean;
+      connectOnce: () => Promise<boolean>;
+      sessionId: string;
+      seq: number;
+    };
+    internal.stopped = false;
+    const becameReady = await internal.connectOnce();
+
+    assert.equal(becameReady, true);
+    assert.equal(internal.sessionId, "sess_op7_1");
+    assert.equal(internal.seq, 42);
+    assert.equal(
+      warnLogs.some((line) => line.includes("op=7") || line.includes("gateway disconnected")),
+      false,
+    );
+  } finally {
+    console.warn = origWarn;
+    server.stop(true);
+  }
+});

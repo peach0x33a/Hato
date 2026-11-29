@@ -94,7 +94,7 @@ export class NeutralRouter {
           limit: 5,
         });
         if (recalled.items.length > 0) {
-          techFactsText = recalled.items.map((r) => `- ${r.content}`).join("\n");
+          techFactsText = formatRouterTechFacts(recalled.items);
         }
       } catch {
         techFactsText = "(tech 记忆暂不可用)";
@@ -448,6 +448,41 @@ function buildFallbackTicketDecision(
 }
 
 const MAX_ROUTER_MSG_CHARS = 800;
+const MAX_ROUTER_TECH_FACT_CHARS = 300;
+const MAX_ROUTER_TECH_CONTEXT_CHARS = 1500;
+
+export function formatRouterTechFacts(items: ReadonlyArray<{ content: string }>): string {
+  if (items.length === 0) return "(无)";
+  const lines: string[] = [];
+  let totalChars = 0;
+
+  for (let i = 0; i < items.length; i++) {
+    const normalized = items[i]!.content.replace(/\s+/g, " ").trim();
+    if (!normalized) continue;
+    const clipped =
+      normalized.length > MAX_ROUTER_TECH_FACT_CHARS
+        ? `${normalized.slice(0, MAX_ROUTER_TECH_FACT_CHARS - 3)}...`
+        : normalized;
+    const line = `- ${clipped}`;
+    const sepCost = lines.length > 0 ? 1 : 0;
+    if (totalChars + sepCost + line.length > MAX_ROUTER_TECH_CONTEXT_CHARS) {
+      const remaining = items.length - i;
+      if (lines.length === 0) {
+        lines.push(line.slice(0, MAX_ROUTER_TECH_CONTEXT_CHARS));
+      } else {
+        const omitNote = `...(其余 ${remaining} 条已省略)`;
+        if (totalChars + 1 + omitNote.length <= MAX_ROUTER_TECH_CONTEXT_CHARS) {
+          lines.push(omitNote);
+        }
+      }
+      break;
+    }
+    lines.push(line);
+    totalChars += sepCost + line.length;
+  }
+
+  return lines.length > 0 ? lines.join("\n") : "(无)";
+}
 
 function clipRouterMessageContent(content: string): string {
   if (content.length <= MAX_ROUTER_MSG_CHARS) return content;

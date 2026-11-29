@@ -1150,6 +1150,7 @@ async function main(): Promise<void> {
 
       let bubblesToSend: string[];
       let superseded = false;
+      let abortedByStop = false;
       const earlySentIds: string[] = [];
       try {
         const output = await personaRuntime.handleUserBatch(mergedBatch, mergedBatch.images ?? [], {
@@ -1178,6 +1179,7 @@ async function main(): Promise<void> {
         });
         bubblesToSend = output.bubbles;
         superseded = output.superseded;
+        abortedByStop = Boolean(output.abortedByStop);
       } catch (err) {
         logError("PERSONA", "turn failed", err);
         await adapter
@@ -1188,6 +1190,14 @@ async function main(): Promise<void> {
 
       if (superseded) {
         logInfo("PERSONA", `superseded stale reply for ${uid}; re-thinking with newer message`);
+        return;
+      }
+
+      if (abortedByStop) {
+        if (earlySentIds.length > 0) {
+          repo.updateLatestAssistantPlatformMsgId(uid, mergedBatch.originChannel, earlySentIds);
+        }
+        logInfo("PERSONA", `aborted active turn by /stop for ${uid}`);
         return;
       }
 

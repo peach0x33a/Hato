@@ -90,6 +90,7 @@ interface ActivePersonaTurnState {
   canonicalUserId: string;
   hasToolActivity: boolean;
   abortedForSupersede: boolean;
+  abortedByStop: boolean;
   sentAnyBubble: boolean;
   sentSteerAck: boolean;
   promptSettled: boolean;
@@ -103,6 +104,7 @@ export interface PersonaTurnOutput {
   earlyBubbles: string[];
   silent: boolean;
   superseded: boolean;
+  abortedByStop?: boolean;
   usage: Usage;
   toolCalls: string[];
   latencyMs: number;
@@ -1291,7 +1293,7 @@ export class PersonaRuntime {
   abortActiveTurn(canonicalUserId?: string): boolean {
     if (!this.activeTurn) return false;
     if (canonicalUserId && this.activeTurn.canonicalUserId !== canonicalUserId) return false;
-    this.activeTurn.abortedForSupersede = true;
+    this.activeTurn.abortedByStop = true;
     this.agent.abort();
     return true;
   }
@@ -1365,6 +1367,7 @@ export class PersonaRuntime {
       canonicalUserId,
       hasToolActivity: false,
       abortedForSupersede: false,
+      abortedByStop: false,
       sentAnyBubble: false,
       sentSteerAck: false,
       promptSettled: false,
@@ -1579,12 +1582,12 @@ export class PersonaRuntime {
 
     let promptErr: unknown = null;
     try {
-      if (!turnState.abortedForSupersede && !options?.shouldSuppressSend?.()) {
+      if (!turnState.abortedForSupersede && !turnState.abortedByStop && !options?.shouldSuppressSend?.()) {
         await this.agent.prompt(userAgentMsg);
-        while (!turnState.abortedForSupersede && this.agent.hasQueuedMessages()) {
+        while (!turnState.abortedForSupersede && !turnState.abortedByStop && this.agent.hasQueuedMessages()) {
           await this.agent.continue();
         }
-      } else {
+      } else if (!turnState.abortedByStop) {
         turnState.abortedForSupersede = true;
       }
     } catch (err) {
@@ -1602,7 +1605,7 @@ export class PersonaRuntime {
       this.activeTurnRecalledMemories = [];
       this.turnDispatchedTicketIds.clear();
       this.resetTurnCounters();
-      if (!promptErr && !turnState.abortedForSupersede && this.activeTurnEphemeralTail) {
+      if (!promptErr && !turnState.abortedForSupersede && !turnState.abortedByStop && this.activeTurnEphemeralTail) {
         this.lastCompletedEphemeralTail = this.activeTurnEphemeralTail;
       }
       this.activeTurnEphemeralTail = null;
@@ -1616,6 +1619,49 @@ export class PersonaRuntime {
     const latencyMs = Math.max(1, Math.round(performance.now() - turnStartPerf));
     const ttftMs =
       turnFirstDeltaPerf !== null ? Math.max(0, Math.round(turnFirstDeltaPerf - turnStartPerf)) : latencyMs;
+
+    if (turnState.abortedByStop) {
+      this.pendingSupersededImages.delete(canonicalUserId);
+      const sentParts = [...preReplyState.sentBubbles, ...sentMediaNotes]
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (sentParts.length > 0) {
+        const delimiter = this.hatoConfig.gateway.bubbles.enabled
+          ? this.hatoConfig.gateway.bubbles.delimiter
+          : "\n";
+        this.repo.appendRawMessage({
+          canonicalUserId,
+          channel: batch.originChannel,
+          role: "assistant",
+          content: sentParts.join(delimiter),
+          createdAt: Math.max(Date.now(), savedUserMsg.createdAt + 1),
+        });
+      }
+      this.activeTurnRecalledIds.clear();
+      this.turnPendingExecutedEvents = [];
+      this.refreshTranscriptFromDb();
+      return {
+        rawText: "",
+        bubbles: [],
+        earlyBubbles: preReplyState.sentBubbles,
+        silent: true,
+        superseded: false,
+        abortedByStop: true,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        toolCalls: [],
+        latencyMs,
+        ttftMs,
+        cacheHitRate: 0,
+        tps: null,
+      };
+    }
 
     const superseded =
       !turnState.hasToolActivity &&

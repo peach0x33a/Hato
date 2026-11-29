@@ -16,7 +16,7 @@ import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { TicketCoordinator } from "../src/dispatch/coordinator.js";
-import { NeutralRouter } from "../src/dispatch/router.js";
+import { NeutralRouter, formatRouterTechFacts } from "../src/dispatch/router.js";
 import type { WorkerResult } from "../src/dispatch/schema.js";
 import { PersonaRuntime } from "../src/persona/agent.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
@@ -688,4 +688,16 @@ hindsight_llm = "faux-router/r1"
     dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("formatRouterTechFacts caps per-item and total tech_bank_context length", () => {
+  const hugeFacts = Array.from({ length: 8 }, (_, idx) => ({
+    content: `fact-${idx + 1}: ` + "A".repeat(2500),
+  }));
+  const formatted = formatRouterTechFacts(hugeFacts);
+  assert.ok(formatted.length <= 1500, `expected <= 1500 chars, got ${formatted.length}`);
+  assert.ok(formatted.includes("fact-1:"));
+  assert.ok(formatted.includes("..."));
+  assert.ok(formatted.includes("已省略"));
+  assert.equal(formatRouterTechFacts([]), "(无)");
 });
