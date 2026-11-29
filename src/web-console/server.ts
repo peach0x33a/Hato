@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
@@ -182,6 +184,14 @@ export interface WebConsoleServerDeps {
   ) => Promise<{ handled: boolean; reply?: string }>;
 }
 
+interface WebTurnEntry {
+  canonicalUserId: string;
+  turnId: string;
+  abortController: AbortController;
+  cancelled: boolean;
+  status: "queued" | "running" | "completed" | "cancelled";
+}
+
 /**
  * Embedded HTTP/SSE console server exposing config, diagnostics, telemetry, and live chat APIs
  * alongside the built Vite + beUI SPA bundle.
@@ -195,6 +205,9 @@ export class WebConsoleServer {
   private readonly modelsDevRegistry: ModelsDevRegistry;
   private readonly configMutation: ConfigMutationService<WebConsoleReloadResult>;
   private readonly webChatGateway: WebChatGateway;
+  private readonly activeWebTurns = new Map<string, WebTurnEntry>();
+  private readonly webTurnContext = new AsyncLocalStorage<WebTurnEntry>();
+  private readonly parsedBodyCache = new WeakMap<IncomingMessage, unknown>();
   private readonly chatEventClients = new Set<ServerResponse>();
   private readonly tgProfileCache = new Map<
     string,
@@ -244,6 +257,13 @@ export class WebConsoleServer {
         }),
       handleChatTurn: async ({ batch, images, emit }) => {
         const uid = batch.canonicalUserId;
+        const turnEntry = this.webTurnContext.getStore();
+        if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
+          if (turnEntry) turnEntry.status = "cancelled";
+          emit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
+          return;
+        }
+
         const compactionManager = deps.getCompactionManager();
         const personaRuntime = deps.getPersonaRuntime();
         const actorLock = deps.getActorLock();
@@ -252,6 +272,15 @@ export class WebConsoleServer {
         compactionManager.markTurnStarted(uid);
         await actorLock.run(uid, async () => {
           try {
+          if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
+            if (turnEntry) turnEntry.status = "cancelled";
+            emit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
+            return;
+          }
+          if (turnEntry) {
+            turnEntry.status = "running";
+          }
+
           if (deps.tryHandleConfirmText) {
             const confirmRes = await deps
               .tryHandleConfirmText(uid, batch.combinedText)
@@ -278,6 +307,7 @@ export class WebConsoleServer {
           }
 
           const output = await personaRuntime.handleUserBatch(batch, images, {
+            signal: turnEntry?.abortController.signal,
             sendPhotoToUser: async (photo, caption) => {
               const dataUrl = `data:image/png;base64,${photo.toString("base64")}`;
               emit({ type: "photo", dataUrl, caption });
@@ -301,6 +331,15 @@ export class WebConsoleServer {
               emit({ type: "early_bubbles", bubbles: [noticeText] });
             },
           });
+
+          if (output.abortedByStop || turnEntry?.cancelled) {
+            if (turnEntry) turnEntry.status = "cancelled";
+            emit({ type: "aborted", turnId: turnEntry?.turnId });
+            return;
+          }
+          if (turnEntry) {
+            turnEntry.status = "completed";
+          }
 
           for (const bubble of output.bubbles) {
             console.log(
@@ -335,8 +374,84 @@ export class WebConsoleServer {
           }
         });
       },
-      readJsonBody,
+      readJsonBody: (req) => this.readCachedJsonBody(req),
       sendJson,
+    });
+  }
+
+  private webTurnKey(canonicalUserId: string, turnId: string): string {
+    return `${canonicalUserId}\0${turnId}`;
+  }
+
+  private async readCachedJsonBody(req: IncomingMessage): Promise<unknown> {
+    if (this.parsedBodyCache.has(req)) {
+      return this.parsedBodyCache.get(req);
+    }
+    const parsed = await readJsonBody(req);
+    this.parsedBodyCache.set(req, parsed);
+    return parsed;
+  }
+
+  private async handleChatSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = (await this.readCachedJsonBody(req)) as { turnId?: unknown };
+    const turnId =
+      typeof body?.turnId === "string" && body.turnId.trim().length > 0
+        ? body.turnId.trim()
+        : randomUUID();
+    const uid = this.deps.getConfig().owner.canonical_user_id;
+    const key = this.webTurnKey(uid, turnId);
+    const entry: WebTurnEntry = {
+      canonicalUserId: uid,
+      turnId,
+      abortController: new AbortController(),
+      cancelled: false,
+      status: "queued",
+    };
+    this.activeWebTurns.set(key, entry);
+    try {
+      await this.webTurnContext.run(entry, () => this.webChatGateway.handleSend(req, res));
+    } finally {
+      if (this.activeWebTurns.get(key) === entry) {
+        this.activeWebTurns.delete(key);
+      }
+    }
+  }
+
+  private async handleChatStop(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = (await readJsonBody(req)) as { turnId?: unknown };
+    const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
+    if (!turnId) {
+      sendJson(res, 400, { ok: false, error: "turnId is required" });
+      return;
+    }
+    const uid = this.deps.getConfig().owner.canonical_user_id;
+    const entry = this.activeWebTurns.get(this.webTurnKey(uid, turnId));
+    if (!entry) {
+      sendJson(res, 200, {
+        ok: true,
+        turnId,
+        stopped: false,
+        status: "already_completed",
+      });
+      return;
+    }
+    if (entry.status === "completed" || entry.cancelled) {
+      sendJson(res, 200, {
+        ok: true,
+        turnId,
+        stopped: false,
+        status: entry.status,
+      });
+      return;
+    }
+    entry.cancelled = true;
+    entry.status = "cancelled";
+    entry.abortController.abort();
+    sendJson(res, 200, {
+      ok: true,
+      turnId,
+      stopped: true,
+      status: "cancelled",
     });
   }
 
@@ -523,7 +638,11 @@ export class WebConsoleServer {
           return;
         }
         if (pathname === "/api/chat/send" && method === "POST") {
-          await this.webChatGateway.handleSend(req, res);
+          await this.handleChatSend(req, res);
+          return;
+        }
+        if (pathname === "/api/chat/stop" && method === "POST") {
+          await this.handleChatStop(req, res);
           return;
         }
         if (pathname === "/api/chat/events" && method === "GET") {

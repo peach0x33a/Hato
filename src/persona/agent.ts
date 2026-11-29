@@ -1311,6 +1311,7 @@ export class PersonaRuntime {
       sendBubblesToUser?: (bubbles: string[]) => Promise<void>;
       onRetryNotice?: (message: string, notice: LlmRetryNotice) => Promise<void>;
       shouldSuppressSend?: () => boolean;
+      signal?: AbortSignal;
     },
   ): Promise<PersonaTurnOutput> {
     const canonicalUserId = batch.canonicalUserId;
@@ -1375,6 +1376,19 @@ export class PersonaRuntime {
       lastUserCreatedAt: savedUserMsg.createdAt,
     };
     this.activeTurn = turnState;
+    const onTurnAbort = () => {
+      if (this.activeTurn === turnState) {
+        turnState.abortedByStop = true;
+        this.agent.abort();
+      }
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        turnState.abortedByStop = true;
+      } else {
+        options.signal.addEventListener("abort", onTurnAbort, { once: true });
+      }
+    }
     this.agent.clearAllQueues();
 
     const startIndex = this.agent.state.messages.length;
@@ -1610,6 +1624,7 @@ export class PersonaRuntime {
       }
       this.activeTurnEphemeralTail = null;
       this.liveTraceTracker?.finish(liveTraceId);
+      options?.signal?.removeEventListener("abort", onTurnAbort);
       if (this.activeTurn === turnState) {
         this.activeTurn = null;
       }

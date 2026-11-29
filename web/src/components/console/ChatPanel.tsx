@@ -205,6 +205,8 @@ export function ChatPanel({
   const streamingRef = useRef(false);
   streamingRef.current = streaming;
   const abortRef = useRef<AbortController | null>(null);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const stopFallbackTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const traceRef = useRef<HTMLDivElement | null>(null);
   const memoryRef = useRef<HTMLDivElement | null>(null);
@@ -606,11 +608,16 @@ export function ChatPanel({
     ]);
 
     const controller = new AbortController();
+    const turnId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `web_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     abortRef.current = controller;
+    activeTurnIdRef.current = turnId;
 
     try {
       await api.sendChatStream(
-        { text, images: imagesToSend },
+        { text, images: imagesToSend, turnId },
         (evt: ChatSseEvent) => {
           if (evt.type === "early_bubbles") {
             setEarlyStatus("正在执行操作…");
@@ -645,6 +652,16 @@ export function ChatPanel({
                   : m,
               ),
             );
+          } else if (evt.type === "aborted") {
+            setEarlyStatus("");
+            setItems((prev) =>
+              prev.filter(
+                (m) =>
+                  m.id !== assistantMsgId ||
+                  m.bubbles.length > 0 ||
+                  (m.images && m.images.length > 0),
+              ),
+            );
           } else if (evt.type === "done") {
             onPendingTakeoverChange(evt.pendingTakeover);
             setSessionEpoch((n) => n + 1);
@@ -676,9 +693,31 @@ export function ChatPanel({
         onToast({ title: "发送失败", description: msg, status: "error" });
       }
     } finally {
+      if (stopFallbackTimerRef.current !== null) {
+        window.clearTimeout(stopFallbackTimerRef.current);
+        stopFallbackTimerRef.current = null;
+      }
+      activeTurnIdRef.current = null;
       abortRef.current = null;
       setStreaming(false);
     }
+  };
+
+  const handleStopGeneration = () => {
+    const turnId = activeTurnIdRef.current;
+    if (!turnId) {
+      abortRef.current?.abort();
+      return;
+    }
+    if (stopFallbackTimerRef.current !== null) {
+      window.clearTimeout(stopFallbackTimerRef.current);
+    }
+    stopFallbackTimerRef.current = window.setTimeout(() => {
+      abortRef.current?.abort();
+    }, 3000);
+    void api.stopChatTurn(turnId).catch(() => {
+      abortRef.current?.abort();
+    });
   };
 
   return (
@@ -1321,7 +1360,7 @@ export function ChatPanel({
                 onValueChange={setDraft}
                 onPaste={handlePaste}
                 loading={streaming}
-                onStop={() => abortRef.current?.abort()}
+                onStop={handleStopGeneration}
                 onSubmit={(val) => void sendMessage(val)}
                 placeholder="输入消息，粘贴图片，或输入 /help 查看系统指令"
                 labels={{

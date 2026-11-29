@@ -29,6 +29,26 @@ function parseSseFrames(raw: string): Array<Record<string, unknown>> {
     .map((chunk) => JSON.parse(chunk.slice(5).trim()) as Record<string, unknown>);
 }
 
+function assertCleanChatSse(events: Array<Record<string, unknown>>): void {
+  const errorEvents = events.filter((e) => e.type === "error");
+  assert.equal(
+    errorEvents.length,
+    0,
+    `expected no error SSE frames, got: ${JSON.stringify(errorEvents)}`,
+  );
+  const doneEvents = events.filter((e) => e.type === "done");
+  assert.equal(
+    doneEvents.length,
+    1,
+    `expected exactly 1 done SSE frame, got ${doneEvents.length}: ${JSON.stringify(events)}`,
+  );
+  assert.equal(
+    events[events.length - 1]?.type,
+    "done",
+    `expected final SSE frame to be done, got: ${JSON.stringify(events[events.length - 1])}`,
+  );
+}
+
 test("WebConsoleServer enforces auth, masks secrets, streams chat SSE, controls Xvfb browser, and serves static SPA", async () => {
   const faux = fauxProvider({
     api: "hato-faux-api",
@@ -96,7 +116,18 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const liveTraceTracker = new LiveTraceTracker();
   const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
   runtime.setLiveTraceTracker(liveTraceTracker);
-  const compaction = new CompactionManager(repo, modelRegistry);
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
 
   const recordedMouse: unknown[] = [];
   const recordedKeyboard: unknown[] = [];
@@ -377,6 +408,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     });
     assert.equal(chatRes.status, 200);
     const chatEvents = parseSseFrames(await chatRes.text());
+    assertCleanChatSse(chatEvents);
     const assistantEvt = chatEvents.find((e) => e.type === "assistant_bubbles");
     assert.ok(assistantEvt);
     assert.deepEqual(assistantEvt.bubbles, ["算出来了", "答案是 42"]);
@@ -386,7 +418,9 @@ hindsight_llm = "faux-provider/faux-persona-1"
       headers: { ...authHeaders, "Content-Type": "application/json" },
       body: JSON.stringify({ text: "/trace" }),
     });
+    assert.equal(slashRes.status, 200);
     const slashEvents = parseSseFrames(await slashRes.text());
+    assertCleanChatSse(slashEvents);
     assert.equal(slashEvents.some((e) => e.type === "slash_reply"), true);
 
     const historyRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
@@ -814,7 +848,18 @@ reasoning = true
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
   const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
-  const compaction = new CompactionManager(repo, modelRegistry);
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
   const fakeBrowserRuntime = {
     isPendingTakeover: () => false,
     isBusy: () => false,
@@ -983,6 +1028,422 @@ reasoning = true
       req.end();
     });
     assert.equal(spoofedHealthStatus, 403);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("assertCleanChatSse rejects streams where assistant_bubbles succeeded but server finalization emitted error without done", async () => {
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+    tokensPerSecond: 10000,
+  });
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-console-neg-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_NEG";
+  const secretToken = "console-secret-neg-123";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const repo = new HatoRepository(dbHandle.db);
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
+  const brokenCompaction = {
+    markTurnStarted: () => {},
+    checkHighWatermark: async () => false,
+    recordInteraction: () => {
+      throw new Error("simulated finalization failure");
+    },
+  } as unknown as CompactionManager;
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => runtime,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getCompactionManager: () => brokenCompaction,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getActorLock: () => actorLock,
+    getSlashDeps: () => ({
+      repo,
+      listModelSlots: () => [],
+      listAvailableModels: () => [],
+      setModelSlot: () => ({ slot: "persona", target: "faux-provider/faux-persona-1", api: "hato-faux-api", baseUrl: "" }),
+      reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
+      forceCompact: async () => ({ compacted: false, message: "" }),
+      resetContext: async () => ({ deletedCount: 0 }),
+    }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
+  });
+
+  const addr = await server.start();
+  assert.ok(addr);
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+  try {
+    faux.setResponses([() => fauxAssistantMessage("气泡已经发出")]);
+    const res = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    });
+    assert.equal(res.status, 200);
+    const events = parseSseFrames(await res.text());
+    assert.equal(events.some((e) => e.type === "assistant_bubbles"), true);
+    assert.equal(events.some((e) => e.type === "error"), true);
+    assert.equal(events.some((e) => e.type === "done"), false);
+    assert.throws(() => assertCleanChatSse(events));
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer per-turn stop cancels queued/running turns without affecting other tabs, Telegram turns, or completed turns", async () => {
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+    tokensPerSecond: 20,
+  });
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-console-stop-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_STOP";
+  const secretToken = "console-secret-stop-456";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const uid = currentConfig.owner.canonical_user_id;
+  const repo = new HatoRepository(dbHandle.db);
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  let stopTicketCalls = 0;
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => runtime,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getCompactionManager: () => compaction,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getActorLock: () => actorLock,
+    stopTicket: async () => {
+      stopTicketCalls += 1;
+      return { message: "stopped" };
+    },
+    getSlashDeps: () => ({
+      repo,
+      listModelSlots: () => [],
+      listAvailableModels: () => [],
+      setModelSlot: () => ({ slot: "persona", target: "faux-provider/faux-persona-1", api: "hato-faux-api", baseUrl: "" }),
+      reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
+      forceCompact: async () => ({ compacted: false, message: "" }),
+      resetContext: async () => ({ deletedCount: 0 }),
+    }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
+  });
+
+  const addr = await server.start();
+  assert.ok(addr);
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+  try {
+    // 0. Auth and validation checks on /api/chat/stop
+    const unauthStop = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "t1" }),
+    });
+    assert.equal(unauthStop.status, 401);
+
+    const badStop = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badStop.status, 400);
+
+    // 1. Stopping while queued behind another turn on actorLock => skipped before Persona runs
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired!: () => void;
+    const lockReady = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const blockerPromise = actorLock.run(uid, async () => {
+      lockAcquired();
+      await lockHeld;
+    });
+    await lockReady;
+
+    // Set a response that would fail the test if Persona were ever called for the queued-cancelled turn
+    let personaCalledForQueued = false;
+    faux.setResponses([
+      () => {
+        personaCalledForQueued = true;
+        return fauxAssistantMessage("不应该执行");
+      },
+    ]);
+
+    const queuedReq = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "queued turn", turnId: "turn-queued-1" }),
+    });
+    // Give the server a tick to register turn-queued-1 before actorLock
+    await new Promise((r) => setTimeout(r, 30));
+
+    const stopQueuedRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-queued-1" }),
+    });
+    assert.equal(stopQueuedRes.status, 200);
+    const stopQueuedJson = (await stopQueuedRes.json()) as { ok: boolean; stopped: boolean; status: string };
+    assert.equal(stopQueuedJson.ok, true);
+    assert.equal(stopQueuedJson.stopped, true);
+    assert.equal(stopQueuedJson.status, "cancelled");
+
+    releaseLock();
+    await blockerPromise;
+    const queuedRes = await queuedReq;
+    assert.equal(queuedRes.status, 200);
+    const queuedEvents = parseSseFrames(await queuedRes.text());
+    assertCleanChatSse(queuedEvents);
+    assert.equal(queuedEvents.some((e) => e.type === "aborted" && e.turnId === "turn-queued-1"), true);
+    assert.equal(queuedEvents.some((e) => e.type === "assistant_bubbles"), false);
+    assert.equal(personaCalledForQueued, false);
+
+    // 2. Stopping while generating => aborts the running Persona turn cleanly
+    const longText = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
+    faux.setResponses([() => fauxAssistantMessage(longText)]);
+
+    const runningReq = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "long running turn", turnId: "turn-running-1" }),
+    });
+    // Wait until Persona is actively streaming (~100ms at 20 tok/s for 40 words = 2s total)
+    await new Promise((r) => setTimeout(r, 120));
+
+    const stopRunningRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-running-1" }),
+    });
+    assert.equal(stopRunningRes.status, 200);
+    const stopRunningJson = (await stopRunningRes.json()) as { ok: boolean; stopped: boolean; status: string };
+    assert.equal(stopRunningJson.ok, true);
+    assert.equal(stopRunningJson.stopped, true);
+
+    const runningRes = await runningReq;
+    assert.equal(runningRes.status, 200);
+    const runningEvents = parseSseFrames(await runningRes.text());
+    assertCleanChatSse(runningEvents);
+    assert.equal(runningEvents.some((e) => e.type === "aborted" && e.turnId === "turn-running-1"), true);
+    assert.equal(runningEvents.some((e) => e.type === "assistant_bubbles"), false);
+
+    // 3. Two tabs + completed turn + Telegram isolation:
+    // Complete Tab A's turn first
+    faux.setResponses([() => fauxAssistantMessage("Tab A 完成")]);
+    const tabARes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "tab a", turnId: "turn-tab-a" }),
+    });
+    assertCleanChatSse(parseSseFrames(await tabARes.text()));
+
+    // Start Tab B's slower turn
+    const tabBText = Array.from({ length: 15 }, (_, i) => `tabB${i}`).join(" ");
+    faux.setResponses([() => fauxAssistantMessage(tabBText)]);
+    const tabBReq = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "tab b", turnId: "turn-tab-b" }),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Tab A sends a late stop for its already-completed turn while Tab B is running
+    const lateStopRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-tab-a" }),
+    });
+    assert.equal(lateStopRes.status, 200);
+    const lateStopJson = (await lateStopRes.json()) as { ok: boolean; stopped: boolean; status: string };
+    assert.equal(lateStopJson.ok, true);
+    assert.equal(lateStopJson.stopped, false);
+    assert.equal(lateStopJson.status, "already_completed");
+
+    // Tab B MUST complete normally!
+    const tabBRes = await tabBReq;
+    const tabBEvents = parseSseFrames(await tabBRes.text());
+    assertCleanChatSse(tabBEvents);
+    assert.equal(tabBEvents.some((e) => e.type === "aborted"), false);
+    const tabBBubbles = tabBEvents.find((e) => e.type === "assistant_bubbles");
+    assert.ok(tabBBubbles);
+    assert.deepEqual(tabBBubbles.bubbles, [tabBText]);
+
+    // Telegram turn running on actorLock is also NOT affected by a stale Web stop
+    const tgText = Array.from({ length: 12 }, (_, i) => `tg${i}`).join(" ");
+    faux.setResponses([() => fauxAssistantMessage(tgText)]);
+    const tgTurnPromise = actorLock.run(uid, () =>
+      runtime.handleUserBatch({
+        canonicalUserId: uid,
+        originChannel: "tg",
+        originPlatformUserId: "tg_123",
+        platformMsgIds: ["tg_m1"],
+        latestPlatformMsgId: "tg_m1",
+        combinedText: "hello from tg",
+        attachments: [],
+        firstTimestampMs: Date.now(),
+        lastTimestampMs: Date.now(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    const staleStopDuringTg = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-tab-b" }),
+    });
+    assert.equal(staleStopDuringTg.status, 200);
+    const tgOut = await tgTurnPromise;
+    assert.equal(tgOut.abortedByStop ?? false, false);
+    assert.deepEqual(tgOut.bubbles, [tgText]);
+
+    // Background tickets were never touched
+    assert.equal(stopTicketCalls, 0);
+
+    // Subsequent normal Web turn succeeds cleanly
+    faux.setResponses([() => fauxAssistantMessage("一切正常")]);
+    const nextRes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "after stop", turnId: "turn-next-1" }),
+    });
+    const nextEvents = parseSseFrames(await nextRes.text());
+    assertCleanChatSse(nextEvents);
+    const nextBubbles = nextEvents.find((e) => e.type === "assistant_bubbles");
+    assert.deepEqual(nextBubbles?.bubbles, ["一切正常"]);
   } finally {
     delete process.env[tokenEnvName];
     await server.stop();

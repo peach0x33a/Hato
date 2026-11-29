@@ -139,6 +139,7 @@ export type ChatSseEvent =
   | { type: "early_bubbles"; bubbles: string[] }
   | { type: "photo"; dataUrl: string; caption?: string }
   | { type: "assistant_bubbles"; bubbles: string[]; telemetry: TurnTelemetry }
+  | { type: "aborted"; turnId?: string; queued?: boolean }
   | { type: "done"; pendingTakeover: boolean }
   | { type: "error"; message: string };
 
@@ -1421,7 +1422,7 @@ export const api = {
     };
   },
   async sendChatStream(
-    payload: { text: string; images?: Array<{ data: string; mimeType: string }> },
+    payload: { text: string; images?: Array<{ data: string; mimeType: string }>; turnId?: string },
     onEvent: (event: ChatSseEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
@@ -1435,6 +1436,15 @@ export const api = {
       },
       onEvent,
     );
+  },
+  async stopChatTurn(
+    turnId: string,
+  ): Promise<{ ok: boolean; turnId: string; stopped: boolean; status: string }> {
+    return requestJson("/api/chat/stop", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ turnId }),
+    });
   },
   subscribeBrowserStream(
     onEvent: (event: BrowserStreamEvent) => void,
