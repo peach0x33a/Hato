@@ -334,6 +334,7 @@ const SESSION_POOL_TTL_MS = 15 * 60 * 1000;
 export class ExternalCliRunner implements ExecutionRunner {
   private readonly activeExecutions = new Map<string, ActiveAcpExecution>();
   private readonly pooledSessions = new Map<string, PooledAcpSession>();
+  private readonly abortingTickets = new Map<string, number>();
   private readonly pendingConfirmKeyByTicket = new Map<string, string>();
   private readonly approvedConfirmKeysByTicket = new Map<string, Set<string>>();
 
@@ -389,19 +390,38 @@ export class ExternalCliRunner implements ExecutionRunner {
     });
   }
 
+  private isTicketAborted(ticketId: string, signal: AbortSignal): boolean {
+    return signal.aborted || this.abortingTickets.has(ticketId);
+  }
+
   async abort(ticketId: string): Promise<void> {
-    const pooled = this.pooledSessions.get(ticketId);
-    if (pooled) {
-      clearTimeout(pooled.timer);
-      this.pooledSessions.delete(ticketId);
-      await pooled.conn.close().catch(() => undefined);
-    }
-    const execution = this.activeExecutions.get(ticketId);
-    if (execution) {
-      execution.controller.abort();
-      if (execution.conn) {
+    const prevCount = this.abortingTickets.get(ticketId) ?? 0;
+    this.abortingTickets.set(ticketId, prevCount + 1);
+    try {
+      // Abort active execution and detach pooled session synchronously before any await
+      // so a concurrent resume() cannot slip in and start prompting.
+      const execution = this.activeExecutions.get(ticketId);
+      if (execution) {
+        execution.controller.abort();
+      }
+      const pooled = this.pooledSessions.get(ticketId);
+      if (pooled) {
+        clearTimeout(pooled.timer);
+        this.pooledSessions.delete(ticketId);
+      }
+      if (pooled) {
+        await pooled.conn.close().catch(() => undefined);
+      }
+      if (execution?.conn) {
         await execution.conn.cancel().catch(() => undefined);
         await execution.conn.close().catch(() => undefined);
+      }
+    } finally {
+      const cur = this.abortingTickets.get(ticketId) ?? 1;
+      if (cur <= 1) {
+        this.abortingTickets.delete(ticketId);
+      } else {
+        this.abortingTickets.set(ticketId, cur - 1);
       }
     }
   }
@@ -510,11 +530,15 @@ export class ExternalCliRunner implements ExecutionRunner {
     let logStream: ReturnType<typeof createWriteStream> | null = null;
 
     try {
+      if (this.isTicketAborted(ticket.ticketId, signal)) {
+        execution.controller.abort();
+        return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
+      }
       const capRace = await raceWithAbort(
         this.checkBackendCapabilitiesGate(backend, hatoConfig),
         signal,
       );
-      if (capRace.aborted || signal.aborted) {
+      if (capRace.aborted || this.isTicketAborted(ticket.ticketId, signal)) {
         return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
       }
       const capCheck = capRace.value;
@@ -687,12 +711,19 @@ export class ExternalCliRunner implements ExecutionRunner {
       },
     };
 
-    if (signal.aborted) {
+    if (this.isTicketAborted(ticket.ticketId, signal)) {
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
 
     const pooled =
       params.mode === "resume" ? this.takePooledSession(ticket.ticketId, backend) : null;
+
+    if (this.isTicketAborted(ticket.ticketId, signal)) {
+      if (pooled) {
+        await pooled.conn.close().catch(() => undefined);
+      }
+      return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
+    }
 
     let promptText: string;
 
@@ -714,7 +745,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     }
 
     execution.conn = conn;
-    if (signal.aborted) {
+    if (this.isTicketAborted(ticket.ticketId, signal)) {
       await conn.close().catch(() => undefined);
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
@@ -734,7 +765,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     try {
       if (!pooled) {
         await conn.initialize();
-        if (!signal.aborted) {
+        if (!this.isTicketAborted(ticket.ticketId, signal)) {
           if (
             params.mode === "resume" &&
             ticket.externalSessionId &&
@@ -770,7 +801,7 @@ export class ExternalCliRunner implements ExecutionRunner {
         }
       }
 
-      if (!signal.aborted) {
+      if (!this.isTicketAborted(ticket.ticketId, signal)) {
         promptResult = await conn.prompt(promptText, mandate.timeout_ms);
       }
     } catch (err) {
@@ -778,7 +809,7 @@ export class ExternalCliRunner implements ExecutionRunner {
       promptResult.structuredError = exitInfo.spawnError || summarizeError(err);
     }
 
-    if (signal.aborted && !promptResult.timedOut) {
+    if (this.isTicketAborted(ticket.ticketId, signal) && !promptResult.timedOut) {
       await conn.close().catch(() => undefined);
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
@@ -815,6 +846,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     });
 
     if (
+      !this.isTicketAborted(ticket.ticketId, signal) &&
       (normalized.status === "needs_input" || normalized.status === "awaiting_confirm") &&
       conn.isAlive &&
       conn.sessionId

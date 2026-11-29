@@ -17,7 +17,7 @@ import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { writeHatoConfig } from "../src/config/store.js";
 import { BuiltinPiRunner } from "../src/worker/builtin-pi.js";
 import { ExternalCliRunner } from "../src/worker/external-cli.js";
-import { normalizeExternalCliResult } from "../src/worker/result-normalizer.js";
+import { normalizeExternalCliResult, snapshotWorkspaceFiles } from "../src/worker/result-normalizer.js";
 
 const FAKE_AGENT_PATH = resolve(process.cwd(), "tests/fixtures/fake-acp-agent.ts");
 
@@ -247,6 +247,195 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("abort(T) concurrent with resume(T) on pooled session and mid-loadSession never sends prompt or parks connection", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-acp-resume-race-"));
+    try {
+      const cfg = createDefaultHatoConfig();
+      cfg.paths.workspaces_dir = join(tempDir, "workspaces");
+
+      // Part A: Pooled session from needs_input turn, then abort() with deferred close() concurrent with resume()
+      const counterFileA = join(tempDir, "acp-calls-a.log");
+      const agentScriptA = join(tempDir, "pooled-race-agent.ts");
+      writeFileSync(
+        agentScriptA,
+        `
+import { appendFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+import { AGENT_METHODS, CLIENT_METHODS, PROTOCOL_VERSION, agent, ndJsonStream } from "${resolve(process.cwd(), "node_modules/@agentclientprotocol/sdk")}";
+
+const counterFile = ${JSON.stringify(counterFileA)};
+const writable = Writable.toWeb(process.stdout) as WritableStream<Uint8Array>;
+const readable = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
+const stream = ndJsonStream(writable, readable);
+
+const app = agent({ name: "pooled-race-agent" })
+  .onRequest(AGENT_METHODS.initialize, async () => {
+    appendFileSync(counterFile, "initialize\\n", "utf8");
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      agentCapabilities: { loadSession: false, mcpCapabilities: { http: false, sse: false } },
+      agentInfo: { name: "pooled-race-agent", version: "1.0.0" },
+    };
+  })
+  .onRequest(AGENT_METHODS.session_new, async () => {
+    appendFileSync(counterFile, "session_new\\n", "utf8");
+    return { sessionId: "sess-pooled-1", modes: { currentModeId: "auto", availableModes: [{ id: "auto", name: "Auto" }] }, configOptions: [] };
+  })
+  .onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
+    appendFileSync(counterFile, "session_prompt\\n", "utf8");
+    await ctx.client.notify(CLIENT_METHODS.session_update, {
+      sessionId: ctx.params.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "Need your confirmation before continuing?" },
+      },
+    });
+    return { stopReason: "end_turn" };
+  });
+
+const conn = app.connect(stream);
+await conn.closed;
+`,
+        "utf8",
+      );
+
+      const runnerA = new ExternalCliRunner({
+        getHatoConfig: () => cfg,
+        getMcpConfig: () => ({ mcpServers: {} }),
+        proxyRouter: new ScopedProxyRouter([]),
+        verifyBackendCapabilities: async () => ({ ok: true }),
+        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) =>
+          spawn("bun", [agentScriptA], opts)) as unknown as typeof spawn,
+      });
+
+      const ticketA = {
+        ticketId: "t_resume_pooled_race",
+        contextId: "ctx_race_a",
+        briefTitle: "Pooled resume race",
+        backend: "codex-cli" as const,
+      };
+      const mandateA = makeBaseMandate("t_resume_pooled_race", join(tempDir, "ws_a"));
+      const firstRes = await runnerA.execute(ticketA, mandateA);
+      expect(firstRes.status).toBe("needs_input");
+
+      const pooledMap = (
+        runnerA as unknown as {
+          pooledSessions: Map<string, { conn: { close: () => Promise<void>; isAlive: boolean } }>;
+        }
+      ).pooledSessions;
+      const pooledEntry = pooledMap.get("t_resume_pooled_race");
+      expect(pooledEntry).toBeDefined();
+      const originalClose = pooledEntry!.conn.close.bind(pooledEntry!.conn);
+      let releaseClose!: () => void;
+      const closeGate = new Promise<void>((r) => {
+        releaseClose = r;
+      });
+      let closeCalled = false;
+      pooledEntry!.conn.close = async () => {
+        closeCalled = true;
+        await closeGate;
+        await originalClose();
+      };
+
+      const abortPromiseA = runnerA.abort("t_resume_pooled_race");
+      const resumePromiseA = runnerA.resume(ticketA, mandateA, "yes continue");
+      await new Promise((r) => setTimeout(r, 20));
+      releaseClose();
+      const [, resumedResA] = await Promise.all([abortPromiseA, resumePromiseA]);
+
+      expect(closeCalled).toBe(true);
+      expect(resumedResA.status).toBe("failed");
+      expect(resumedResA.narration_hint).toContain("手动中止");
+      expect(pooledMap.has("t_resume_pooled_race")).toBe(false);
+      const callsA = readFileSync(counterFileA, "utf8").trim().split(/\r?\n/);
+      expect(callsA.filter((c) => c === "session_prompt").length).toBe(1);
+
+      // Part B: Cancelling mid-loadSession when resuming an external session ID
+      const counterFileB = join(tempDir, "acp-calls-b.log");
+      const agentScriptB = join(tempDir, "load-race-agent.ts");
+      writeFileSync(
+        agentScriptB,
+        `
+import { appendFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+import { AGENT_METHODS, PROTOCOL_VERSION, agent, ndJsonStream } from "${resolve(process.cwd(), "node_modules/@agentclientprotocol/sdk")}";
+
+const counterFile = ${JSON.stringify(counterFileB)};
+const writable = Writable.toWeb(process.stdout) as WritableStream<Uint8Array>;
+const readable = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
+const stream = ndJsonStream(writable, readable);
+
+const app = agent({ name: "load-race-agent" })
+  .onRequest(AGENT_METHODS.initialize, async () => {
+    appendFileSync(counterFile, "initialize\\n", "utf8");
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: false, sse: false } },
+      agentInfo: { name: "load-race-agent", version: "1.0.0" },
+    };
+  })
+  .onRequest(AGENT_METHODS.session_load, async () => {
+    appendFileSync(counterFile, "session_load\\n", "utf8");
+    await new Promise((r) => setTimeout(r, 500));
+    return { modes: { currentModeId: "auto", availableModes: [{ id: "auto", name: "Auto" }] }, configOptions: [] };
+  })
+  .onRequest(AGENT_METHODS.session_prompt, async () => {
+    appendFileSync(counterFile, "session_prompt\\n", "utf8");
+    return { stopReason: "end_turn" };
+  });
+
+app.connect(stream);
+`,
+        "utf8",
+      );
+
+      let spawnedB: ChildProcess | null = null;
+      const runnerB = new ExternalCliRunner({
+        getHatoConfig: () => cfg,
+        getMcpConfig: () => ({ mcpServers: {} }),
+        proxyRouter: new ScopedProxyRouter([]),
+        verifyBackendCapabilities: async () => ({ ok: true }),
+        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) => {
+          const child = spawn("bun", [agentScriptB], opts);
+          spawnedB = child;
+          return child;
+        }) as unknown as typeof spawn,
+      });
+
+      const resumePromiseB = runnerB.resume(
+        {
+          ticketId: "t_load_race",
+          contextId: "ctx_race_b",
+          briefTitle: "LoadSession race",
+          backend: "codex-cli",
+          externalSessionId: "sess-ext-1",
+        },
+        makeBaseMandate("t_load_race", join(tempDir, "ws_b")),
+        "continue",
+      );
+
+      const loadDeadline = Date.now() + 5_000;
+      while (Date.now() < loadDeadline) {
+        if (existsSync(counterFileB) && readFileSync(counterFileB, "utf8").includes("session_load")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await runnerB.abort("t_load_race");
+      const resumedResB = await resumePromiseB;
+
+      expect(resumedResB.status).toBe("failed");
+      expect(resumedResB.narration_hint).toContain("手动中止");
+      const callsB = existsSync(counterFileB) ? readFileSync(counterFileB, "utf8") : "";
+      expect(callsB).toContain("session_load");
+      expect(callsB).not.toContain("session_prompt");
+      expect(spawnedB?.exitCode !== null || spawnedB?.signalCode !== null || spawnedB?.killed).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("BuiltinPiRunner Process Termination", () => {
@@ -466,6 +655,118 @@ hindsight_llm = "faux-provider/faux-worker-1"
       expect(isPidAlive(Number(readFileSync(pidFile2, "utf8").trim()))).toBe(false);
       expect(isPidAlive(Number(readFileSync(subPidFile2, "utf8").trim()))).toBe(false);
     } finally {
+      dbHandle.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("shell exiting immediately on SIGTERM still sends SIGKILL to surviving grandchild in process group (both /stop and timeout)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-builtin-grandchild-"));
+    const { faux, dbHandle, repo, runner } = setupBuiltinPi(tempDir);
+    const trackedGrandchildren: number[] = [];
+    const waitForPidFile = async (pidPath: string) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (existsSync(pidPath)) {
+          const raw = readFileSync(pidPath, "utf8").trim();
+          const pid = Number(raw);
+          if (Number.isFinite(pid) && pid > 0) return pid;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for pid file ${pidPath}`);
+    };
+    const isPidAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException | undefined)?.code !== "ESRCH";
+      }
+    };
+    const waitForPidDead = async (pid: number, maxWaitMs: number) => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        if (!isPidAlive(pid)) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return !isPidAlive(pid);
+    };
+
+    try {
+      // 1) /stop abort: parent sh exits immediately on SIGTERM, grandchild ignores SIGTERM
+      const ws1 = join(tempDir, "workspaces", "t_gc_stop");
+      mkdirSync(ws1, { recursive: true });
+      const gcPidFile1 = join(ws1, "gc1.pid");
+      repo.createTicket({
+        id: "t_gc_stop",
+        canonicalUserId: "owner",
+        status: "running",
+        backend: "builtin-pi",
+        briefTitle: "Grandchild stop",
+        originChannel: "qq",
+      });
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("run_command", {
+            command: `trap 'exit 0' TERM; bun -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)' & echo $! > "${gcPidFile1}"; wait`,
+          }),
+        ]),
+        fauxAssistantMessage("aborted"),
+      ]);
+      const exec1 = runner.execute(
+        { ticketId: "t_gc_stop", contextId: "ctx_gc1", briefTitle: "Grandchild stop", backend: "builtin-pi" },
+        makeBaseMandate("t_gc_stop", ws1, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
+      );
+      const gcPid1 = await waitForPidFile(gcPidFile1);
+      trackedGrandchildren.push(gcPid1);
+      await runner.abort("t_gc_stop");
+      const res1 = await exec1;
+      expect(res1.status).toBe("failed");
+      expect(await waitForPidDead(gcPid1, 3_000)).toBe(true);
+
+      // 2) Command timeout: parent sh exits immediately on SIGTERM, grandchild ignores SIGTERM
+      const ws2 = join(tempDir, "workspaces", "t_gc_timeout");
+      mkdirSync(ws2, { recursive: true });
+      const gcPidFile2 = join(ws2, "gc2.pid");
+      repo.createTicket({
+        id: "t_gc_timeout",
+        canonicalUserId: "owner",
+        status: "running",
+        backend: "builtin-pi",
+        briefTitle: "Grandchild timeout",
+        originChannel: "qq",
+      });
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("run_command", {
+            command: `trap 'exit 0' TERM; bun -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)' & echo $! > "${gcPidFile2}"; wait`,
+          }),
+        ]),
+        fauxAssistantMessage([
+          fauxToolCall("finish_task", {
+            ticket_id: "t_gc_timeout",
+            status: "failed",
+            narration_hint: "timed out",
+          }),
+        ]),
+      ]);
+      const exec2 = runner.execute(
+        { ticketId: "t_gc_timeout", contextId: "ctx_gc2", briefTitle: "Grandchild timeout", backend: "builtin-pi" },
+        makeBaseMandate("t_gc_timeout", ws2, { execution_mode: "vm_unrestricted", timeout_ms: 400 }),
+      );
+      const gcPid2 = await waitForPidFile(gcPidFile2);
+      trackedGrandchildren.push(gcPid2);
+      await exec2;
+      expect(await waitForPidDead(gcPid2, 3_500)).toBe(true);
+    } finally {
+      for (const pid of trackedGrandchildren) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
       dbHandle.close();
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -691,5 +992,66 @@ describe("Sensitive Artifact Handling", () => {
     expect(block).toContain("${sensitive.filename}");
     expect(block).toContain("${outbound.channel.toUpperCase()}");
     expect(block).not.toContain(".env 文件");
+  });
+
+  test("output limit (max_tokens / max_turn_requests) preserves sensitive:true on normal-named artifacts for both complete and truncated JSON", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-sens-limit-"));
+    try {
+      const beforeSnapshot = snapshotWorkspaceFiles(tempDir);
+      writeFileSync(join(tempDir, "report.pdf"), "pdf-secret", "utf8");
+      writeFileSync(join(tempDir, "chart.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const completeJson = JSON.stringify({
+        ticket_id: "t_sens_limit",
+        status: "done",
+        narration_hint: "generated files",
+        artifacts: [
+          { path: "report.pdf", sensitive: true },
+          { path: "chart.png", sensitive: true },
+        ],
+      });
+
+      for (const stopReason of ["max_tokens", "max_turn_requests"] as const) {
+        const res = normalizeExternalCliResult({
+          ticketId: "t_sens_limit",
+          workspaceDir: tempDir,
+          isHostRepo: false,
+          isSharedWorkspace: false,
+          beforeFilesSnapshot: beforeSnapshot,
+          exitCode: 0,
+          signal: null,
+          finalText: completeJson,
+          stderrText: "",
+          stopReason,
+        });
+        expect(res.status).toBe("failed");
+        const report = res.artifacts.find((a) => a.filename === "report.pdf");
+        const chart = res.artifacts.find((a) => a.filename === "chart.png");
+        expect(report?.sensitive).toBe(true);
+        expect(chart?.sensitive).toBe(true);
+      }
+
+      const truncatedJson =
+        '{"ticket_id":"t_sens_limit","status":"done","narration_hint":"partial","artifacts":[{"path":"report.pdf","sensitive":true},{"sensitive":true,"path":"chart.png"';
+      const truncatedRes = normalizeExternalCliResult({
+        ticketId: "t_sens_limit",
+        workspaceDir: tempDir,
+        isHostRepo: false,
+        isSharedWorkspace: false,
+        beforeFilesSnapshot: beforeSnapshot,
+        exitCode: 0,
+        signal: null,
+        finalText: truncatedJson,
+        stderrText: "",
+        stopReason: "max_tokens",
+      });
+      expect(truncatedRes.status).toBe("failed");
+      const reportTrunc = truncatedRes.artifacts.find((a) => a.filename === "report.pdf");
+      const chartTrunc = truncatedRes.artifacts.find((a) => a.filename === "chart.png");
+      expect(reportTrunc?.sensitive).toBe(true);
+      expect(chartTrunc?.sensitive).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -886,33 +886,70 @@ export class BuiltinPiRunner implements ExecutionRunner {
     }
   }
 
+  private isProcessGroupAlive(pgid: number): boolean {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      return code !== "ESRCH";
+    }
+  }
+
   private terminateChildProcess(
     child: ChildProcess,
     options?: { graceMs?: number; onForceKill?: () => void },
   ): () => void {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    const isPosixGroup =
+      process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0;
+    const pgid = isPosixGroup ? child.pid! : 0;
+    let exited = child.exitCode !== null || child.signalCode !== null;
+
+    if (exited && (!isPosixGroup || !this.isProcessGroupAlive(pgid))) {
       return () => undefined;
     }
-    let exited = false;
+
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const onExit = () => {
-      exited = true;
-      if (graceTimer) {
+    const clearGraceTimerIfGroupGone = () => {
+      if (graceTimer && (!isPosixGroup || !this.isProcessGroupAlive(pgid))) {
         clearTimeout(graceTimer);
         graceTimer = null;
       }
     };
-    child.once("exit", onExit);
-
-    if (child.exitCode !== null || child.signalCode !== null) {
-      child.removeListener("exit", onExit);
-      return () => undefined;
+    const onExit = () => {
+      exited = true;
+      clearGraceTimerIfGroupGone();
+    };
+    if (!exited) {
+      child.once("exit", onExit);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        exited = true;
+        child.removeListener("exit", onExit);
+        if (!isPosixGroup || !this.isProcessGroupAlive(pgid)) {
+          return () => undefined;
+        }
+      }
     }
 
     this.signalChildProcessTree(child, "SIGTERM");
     graceTimer = setTimeout(() => {
       graceTimer = null;
-      if (!exited && child.exitCode === null && child.signalCode === null) {
+      if (isPosixGroup) {
+        if (this.isProcessGroupAlive(pgid)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ignore if process group already exited
+          }
+        }
+        if (!exited && child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!exited && child.exitCode === null && child.signalCode === null) {
         this.signalChildProcessTree(child, "SIGKILL");
       }
       options?.onForceKill?.();
@@ -921,10 +958,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
 
     return () => {
       child.removeListener("exit", onExit);
-      if (graceTimer) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
-      }
+      clearGraceTimerIfGroupGone();
     };
   }
 

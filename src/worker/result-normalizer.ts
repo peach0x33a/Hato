@@ -67,24 +67,7 @@ export function normalizeExternalCliResult(
 ): WorkerResult {
   const isSharedWorkspace = params.isSharedWorkspace ?? params.isHostRepo;
 
-  if (params.timedOut) {
-    const diffStat =
-      !isSharedWorkspace && params.isHostRepo ? tryReadGitDiffStat(params.workspaceDir) : "";
-    const newFiles = isSharedWorkspace
-      ? []
-      : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
-    return {
-      ticket_id: params.ticketId,
-      status: "failed",
-      narration_hint: "后台执行超时中止，请检查任务范围或分步执行。",
-      verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
-      required_secrets: [],
-      caveats: ["执行超时被中止"],
-    };
-  }
-
-  if (params.confirmRequired) {
+  if (params.confirmRequired && !params.timedOut) {
     return {
       ticket_id: params.ticketId,
       status: "awaiting_confirm",
@@ -117,8 +100,8 @@ export function normalizeExternalCliResult(
     hasHardFailure,
     Boolean(params.timedOut),
   );
-  if (explicit) {
-    return explicit;
+  if (explicit?.accepted) {
+    return explicit.result;
   }
 
   const parsedJsonText = tryParseJsonWorkerResult(
@@ -128,8 +111,8 @@ export function normalizeExternalCliResult(
     hasHardFailure,
     Boolean(params.timedOut),
   );
-  if (parsedJsonText) {
-    return parsedJsonText;
+  if (parsedJsonText?.accepted) {
+    return parsedJsonText.result;
   }
 
   const diffStat =
@@ -137,6 +120,30 @@ export function normalizeExternalCliResult(
   const newFiles = isSharedWorkspace
     ? []
     : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
+
+  const partialSensitiveArtifacts =
+    !parsedJsonText && hasHardFailure
+      ? extractPartialSensitiveArtifacts(params.finalText, params.workspaceDir)
+      : [];
+  const mergedFailureArtifacts = mergeArtifacts(
+    params.workspaceDir,
+    newFiles,
+    explicit?.result.artifacts ?? [],
+    parsedJsonText?.result.artifacts ?? [],
+    partialSensitiveArtifacts,
+  );
+
+  if (params.timedOut) {
+    return {
+      ticket_id: params.ticketId,
+      status: "failed",
+      narration_hint: "后台执行超时中止，请检查任务范围或分步执行。",
+      verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
+      artifacts: mergedFailureArtifacts,
+      required_secrets: [],
+      caveats: ["执行超时被中止"],
+    };
+  }
 
   if (params.permissionDeniedReason) {
     return {
@@ -161,7 +168,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: `后台执行失败：${reason.slice(0, 200)}`,
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
+      artifacts: mergedFailureArtifacts,
       required_secrets: [],
       caveats: [reason.slice(0, 240)],
     };
@@ -173,7 +180,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: "后台执行被代理拒绝。",
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
+      artifacts: mergedFailureArtifacts,
       required_secrets: [],
       caveats: ["ACP stopReason=refusal"],
     };
@@ -185,7 +192,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: "后台任务已被取消。",
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
+      artifacts: mergedFailureArtifacts,
       required_secrets: [],
       caveats: ["ACP stopReason=cancelled"],
     };
@@ -204,7 +211,7 @@ export function normalizeExternalCliResult(
         ? `后台任务未完成（${limitLabel}）：${partialSummary}`
         : `后台任务未完成：${limitLabel}。`,
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: newFiles,
+      artifacts: mergedFailureArtifacts,
       required_secrets: [],
       caveats: [`ACP stopReason=${params.stopReason}`],
     };
@@ -305,6 +312,11 @@ function canAcceptStructuredResult(params: {
   return true;
 }
 
+interface ParsedStructuredWorkerResult {
+  result: WorkerResult;
+  accepted: boolean;
+}
+
 function tryReadExplicitResultFile(
   ticketId: string,
   workspaceDir: string,
@@ -313,7 +325,7 @@ function tryReadExplicitResultFile(
   isSharedWorkspace = false,
   hasHardFailure = false,
   timedOut = false,
-): WorkerResult | null {
+): ParsedStructuredWorkerResult | null {
   const safeTicketId = ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
   const candidates: Array<{ path: string; isShared: boolean }> = [];
   if (runEpoch !== undefined) {
@@ -369,17 +381,13 @@ function tryReadExplicitResultFile(
         continue;
       }
       const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
-      if (
-        !canAcceptStructuredResult({
-          result: coerced,
-          hasExplicitStatus,
-          hasHardFailure,
-          timedOut,
-        })
-      ) {
-        continue;
-      }
-      return coerced;
+      const accepted = canAcceptStructuredResult({
+        result: coerced,
+        hasExplicitStatus,
+        hasHardFailure,
+        timedOut,
+      });
+      return { result: coerced, accepted };
     } catch {
       // try next candidate
     }
@@ -426,7 +434,7 @@ function tryParseJsonWorkerResult(
   workspaceDir?: string,
   hasHardFailure = false,
   timedOut = false,
-): WorkerResult | null {
+): ParsedStructuredWorkerResult | null {
   const trimmed = finalText.trim();
   const fencedMatch = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
   const candidateText = fencedMatch ? fencedMatch[1]!.trim() : trimmed;
@@ -437,20 +445,115 @@ function tryParseJsonWorkerResult(
     const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
     if (!coerced) return null;
     const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
-    if (
-      !canAcceptStructuredResult({
-        result: coerced,
-        hasExplicitStatus,
-        hasHardFailure,
-        timedOut,
-      })
-    ) {
-      return null;
-    }
-    return coerced;
+    const accepted = canAcceptStructuredResult({
+      result: coerced,
+      hasExplicitStatus,
+      hasHardFailure,
+      timedOut,
+    });
+    return { result: coerced, accepted };
   } catch {
     return null;
   }
+}
+
+function unescapeJsonStringLiteral(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw;
+  }
+}
+
+export function extractPartialSensitiveArtifacts(
+  finalText: string,
+  workspaceDir: string,
+): WorkerResult["artifacts"] {
+  if (!finalText || !workspaceDir) return [];
+  const artifacts: WorkerResult["artifacts"] = [];
+  const seen = new Set<string>();
+  const objectPattern = /\{[^{}]*(?:\}|$)/g;
+  for (const match of finalText.matchAll(objectPattern)) {
+    const segment = match[0];
+    if (!/"sensitive"\s*:\s*true\b/.test(segment)) continue;
+    const pathMatch = segment.match(/"path"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (!pathMatch?.[1]) continue;
+    const rawPath = unescapeJsonStringLiteral(pathMatch[1]);
+    const resolvedPath = resolveAuthorizedWorkspacePath(rawPath, workspaceDir);
+    if (!resolvedPath || seen.has(resolvedPath) || !existsSync(resolvedPath)) continue;
+    seen.add(resolvedPath);
+    const filenameMatch = segment.match(/"filename"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const filename =
+      (filenameMatch?.[1] ? unescapeJsonStringLiteral(filenameMatch[1]) : "") ||
+      basename(rawPath) ||
+      resolvedPath.split("/").pop() ||
+      rawPath;
+    const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+    const sendAsMatch = segment.match(/"send_as"\s*:\s*"(photo|file)"/);
+    const sendAs: "photo" | "file" =
+      sendAsMatch?.[1] === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
+    artifacts.push({
+      path: resolvedPath,
+      filename,
+      send_as: sendAs,
+      sensitive: true,
+    });
+  }
+  return artifacts;
+}
+
+export function mergeArtifacts(
+  workspaceDir?: string,
+  ...lists: Array<readonly WorkerResult["artifacts"][number][]>
+): WorkerResult["artifacts"] {
+  const deduped = new Map<string, WorkerResult["artifacts"][number]>();
+  for (const list of lists) {
+    for (const item of list) {
+      const rawPath = typeof item.path === "string" ? item.path.trim() : "";
+      if (!rawPath) continue;
+      const resolvedPath = workspaceDir
+        ? resolveAuthorizedWorkspacePath(rawPath, workspaceDir)
+        : rawPath;
+      if (!resolvedPath) continue;
+      const filename =
+        (typeof item.filename === "string" && item.filename ? item.filename : "") ||
+        basename(rawPath) ||
+        resolvedPath.split("/").pop() ||
+        rawPath;
+      const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+      const sendAs: "photo" | "file" =
+        item.send_as === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
+      const isSensitive =
+        item.sensitive === true ||
+        isSensitiveEnvFilePath(rawPath) ||
+        isSensitiveEnvFilePath(filename) ||
+        isSensitiveEnvFilePath(resolvedPath);
+      const existing = deduped.get(resolvedPath);
+      if (existing) {
+        if (isSensitive && existing.sensitive !== true) {
+          existing.sensitive = true;
+        }
+        if (sendAs === "photo" && existing.send_as !== "photo") {
+          existing.send_as = "photo";
+        }
+        if (
+          isSensitive &&
+          !isSensitiveEnvFilePath(existing.filename) &&
+          isSensitiveEnvFilePath(filename)
+        ) {
+          existing.filename = filename;
+        }
+      } else {
+        deduped.set(resolvedPath, {
+          path: resolvedPath,
+          filename,
+          send_as: sendAs,
+          ...(isSensitive ? { sensitive: true } : {}),
+        });
+      }
+    }
+  }
+  return [...deduped.values()];
 }
 
 function coerceWorkerResult(
