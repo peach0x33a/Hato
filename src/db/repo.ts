@@ -1979,23 +1979,69 @@ export class HatoRepository {
     return rows.map(toMemorySyncRecordView);
   }
 
+  private memoryRecordEndpointKey(recordId: string): string {
+    return `memory_record_endpoint:${recordId}`;
+  }
+
+  setMemoryRecordEndpoint(recordId: string, endpointKey: string | null | undefined): void {
+    const cleanId = recordId.trim();
+    const cleanEndpoint = endpointKey?.trim();
+    if (!cleanId || !cleanEndpoint) return;
+    this.setRuntimeSetting(this.memoryRecordEndpointKey(cleanId), {
+      endpointKey: cleanEndpoint,
+    });
+  }
+
+  getMemoryRecordEndpoint(recordId: string): string | null {
+    const cleanId = recordId.trim();
+    if (!cleanId) return null;
+    const raw = this.getRuntimeSetting<{ endpointKey?: unknown }>(
+      this.memoryRecordEndpointKey(cleanId),
+    );
+    return typeof raw?.endpointKey === "string" && raw.endpointKey.trim()
+      ? raw.endpointKey.trim()
+      : null;
+  }
+
+  deleteMemoryRecordEndpoints(recordIds: string[]): void {
+    const keys = [...new Set(recordIds.map((id) => id.trim()).filter(Boolean))].map((id) =>
+      this.memoryRecordEndpointKey(id),
+    );
+    if (keys.length === 0) return;
+    this.db.delete(runtimeSettings).where(inArray(runtimeSettings.key, keys)).run();
+  }
+
   listRetryableMemorySyncRecords(
     canonicalUserId: string,
-    opts?: { includeDenied?: boolean; limit?: number },
+    opts?: {
+      includeDenied?: boolean;
+      limit?: number;
+      cursor?: { createdAt: number; id: string };
+    },
   ): MemorySyncRecordView[] {
     const statuses: MemorySyncStatus[] = opts?.includeDenied
       ? ["degraded", "error", "denied"]
       : ["degraded", "error"];
+    const conditions: SQL[] = [
+      eq(memorySyncRecords.canonicalUserId, canonicalUserId),
+      inArray(memorySyncRecords.status, statuses),
+    ];
+    if (opts?.cursor) {
+      conditions.push(
+        or(
+          gt(memorySyncRecords.createdAt, opts.cursor.createdAt),
+          and(
+            eq(memorySyncRecords.createdAt, opts.cursor.createdAt),
+            gt(memorySyncRecords.id, opts.cursor.id),
+          ),
+        )!,
+      );
+    }
     const rows = this.db
       .select()
       .from(memorySyncRecords)
-      .where(
-        and(
-          eq(memorySyncRecords.canonicalUserId, canonicalUserId),
-          inArray(memorySyncRecords.status, statuses),
-        ),
-      )
-      .orderBy(asc(memorySyncRecords.createdAt))
+      .where(and(...conditions))
+      .orderBy(asc(memorySyncRecords.createdAt), asc(memorySyncRecords.id))
       .limit(Math.max(1, Math.min(100, opts?.limit ?? 40)))
       .all();
 
@@ -2093,6 +2139,7 @@ export class HatoRepository {
       })
       .where(inArray(memorySyncRecords.id, ids))
       .run();
+    this.deleteMemoryRecordEndpoints(ids);
   }
 
   getMemorySyncStats(canonicalUserId: string): MemorySyncStats {

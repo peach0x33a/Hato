@@ -178,6 +178,24 @@ describe("script-scheduler", () => {
     // Stepped wildcard in DOM with plain * in DOW: only DOM governs (1, 3, 5, ..., 23)
     expect(matchesCronExpression("0 9 */2 * *", mondayNot1st, tz)).toBe(true); // 23rd
     expect(matchesCronExpression("0 9 */2 * *", neither, tz)).toBe(false); // 24th
+
+    // Stepped wildcard in DOM + restricted DOW: Vixie DOM_STAR -> AND semantics
+    // 0 9 */1 * 1 => ONLY Mondays (every day AND Monday)
+    expect(matchesCronExpression("0 9 */1 * 1", mondayNot1st, tz)).toBe(true); // Monday Nov 23
+    expect(matchesCronExpression("0 9 */1 * 1", neither, tz)).toBe(false); // Tuesday Nov 24
+    expect(matchesCronExpression("0 9 */1 * 1", firstNotMonday, tz)).toBe(false); // Tuesday Dec 1
+
+    // 0 9 */2 * 1 => odd-day Mondays only
+    const evenDayMonday = parseLocalDateTimeToEpochMs("2026-11-16 09:00", tz)!; // Monday Nov 16
+    expect(matchesCronExpression("0 9 */2 * 1", mondayNot1st, tz)).toBe(true); // odd-day Monday (Nov 23)
+    expect(matchesCronExpression("0 9 */2 * 1", evenDayMonday, tz)).toBe(false); // even-day Monday (Nov 16)
+    expect(matchesCronExpression("0 9 */2 * 1", firstNotMonday, tz)).toBe(false); // odd-day Tuesday (Dec 1)
+
+    // Restricted DOM + stepped wildcard in DOW: Vixie DOW_STAR -> AND semantics
+    // 0 9 1 * */2 => 1st of month when DOW is Sun(0)/Tue(2)/Thu(4)/Sat(6)
+    expect(matchesCronExpression("0 9 1 * */2", firstNotMonday, tz)).toBe(true); // 1st on Tuesday Dec 1
+    expect(matchesCronExpression("0 9 1 * */2", bothFirstAndMonday, tz)).toBe(false); // 1st on Monday Jun 1
+    expect(matchesCronExpression("0 9 1 * */2", neither, tz)).toBe(false); // 24th on Tuesday Nov 24
   });
 
   test("ScriptScheduler executes all 51+ every-minute scripts without 50-item cap", async () => {

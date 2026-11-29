@@ -23,7 +23,7 @@ import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.
 import { logInfo, logWarn, summarizeError } from "../utils/logger.js";
 import { HindsightStore } from "./hindsight.js";
 import { MemoryEchoStore } from "./memoryecho.js";
-import type { MemoryStore } from "./store.js";
+import { normalizeMemoryEndpointKey, type MemoryStore } from "./store.js";
 
 const DEFAULT_CURATOR_PROMPT = `You are Hato's neutral, asynchronous Memory Curator. Objectively extract facts worth retaining long-term from timestamped conversation logs and route them strictly into two isolated banks: persona (personal life, preferences, events) and tech (tech stack, environment, engineering habits), plus optional upcoming proactive care follow-ups (open_loops).
 Rules:
@@ -93,17 +93,25 @@ export class MemoryCurator {
   ) {
     if (providerStores) {
       for (const store of providerStores) {
-        this.providerStores.set(store.providerName, store);
+        this.registerProviderStore(store);
       }
     }
     if (memoryStore) {
-      this.providerStores.set(memoryStore.providerName, memoryStore);
+      this.registerProviderStore(memoryStore);
     }
     this.reloadPrompt();
   }
 
+  private storeRegistrationKey(provider: string, endpointKey?: string | null): string {
+    const normalizedEndpoint = normalizeMemoryEndpointKey(endpointKey) ?? "";
+    return `${provider.trim()}\0${normalizedEndpoint}`;
+  }
+
   registerProviderStore(store: MemoryStore): void {
-    this.providerStores.set(store.providerName, store);
+    this.providerStores.set(
+      this.storeRegistrationKey(store.providerName, store.endpointKey),
+      store,
+    );
   }
 
   updateConfig(nextConfig: HatoConfig, nextStore?: MemoryStore | null): void {
@@ -111,26 +119,83 @@ export class MemoryCurator {
     if (nextStore !== undefined) {
       this.memoryStore = nextStore;
       if (nextStore !== null) {
-        this.providerStores.set(nextStore.providerName, nextStore);
+        this.registerProviderStore(nextStore);
       }
     }
     this.reloadPrompt();
   }
 
-  private resolveStoreForProvider(provider: string): MemoryStore | null {
+  private isStoreUsable(store: MemoryStore, provider: string): boolean {
+    if (store.providerName !== provider) return false;
+    if (store instanceof MemoryEchoStore && this.hatoConfig.memory.memoryecho?.enabled === false) {
+      return false;
+    }
+    return store.isConfigured();
+  }
+
+  private resolveStoreForTarget(
+    provider: string,
+    expectedEndpointKey?: string | null,
+  ): MemoryStore | null {
     const normalized = provider.trim();
     if (!normalized || normalized === "none") return null;
 
-    if (this.memoryStore && this.memoryStore.providerName === normalized) {
+    const expectedKey = normalizeMemoryEndpointKey(expectedEndpointKey);
+
+    if (expectedKey) {
+      if (
+        this.memoryStore &&
+        normalizeMemoryEndpointKey(this.memoryStore.endpointKey) === expectedKey &&
+        this.isStoreUsable(this.memoryStore, normalized)
+      ) {
+        return this.memoryStore;
+      }
+
+      const exact = this.providerStores.get(this.storeRegistrationKey(normalized, expectedKey));
+      if (
+        exact &&
+        normalizeMemoryEndpointKey(exact.endpointKey) === expectedKey &&
+        this.isStoreUsable(exact, normalized)
+      ) {
+        return exact;
+      }
+
+      for (const store of this.providerStores.values()) {
+        if (
+          normalizeMemoryEndpointKey(store.endpointKey) === expectedKey &&
+          this.isStoreUsable(store, normalized)
+        ) {
+          return store;
+        }
+      }
+
+      if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
+        const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
+        if (normalizeMemoryEndpointKey(meCfg.baseUrl) === expectedKey) {
+          const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
+          return fallback.isConfigured() ? fallback : null;
+        }
+      }
+
+      if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
+        const hsCfg = resolveHindsightConfig(this.hatoConfig);
+        if (normalizeMemoryEndpointKey(hsCfg.baseUrl) === expectedKey) {
+          const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
+          return fallback.isConfigured() ? fallback : null;
+        }
+      }
+
+      return null;
+    }
+
+    if (this.memoryStore && this.isStoreUsable(this.memoryStore, normalized)) {
       return this.memoryStore;
     }
 
-    const registered = this.providerStores.get(normalized);
-    if (registered) {
-      if (registered instanceof MemoryEchoStore && this.hatoConfig.memory.memoryecho?.enabled === false) {
-        return null;
+    for (const store of this.providerStores.values()) {
+      if (this.isStoreUsable(store, normalized)) {
+        return store;
       }
-      return registered;
     }
 
     if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
@@ -312,7 +377,13 @@ export class MemoryCurator {
     const syncedMissingExternalId: MemorySyncRecordView[] = [];
     const groups = new Map<
       string,
-      { provider: string; bank: "persona" | "tech"; vaultId: string | null; records: MemorySyncRecordView[] }
+      {
+        provider: string;
+        endpointKey: string | null;
+        bank: "persona" | "tech";
+        vaultId: string | null;
+        records: MemorySyncRecordView[];
+      }
     >();
 
     for (const rec of matches) {
@@ -321,17 +392,20 @@ export class MemoryCurator {
         if (rec.status === "synced") {
           syncedMissingExternalId.push(rec);
           summary.unmappedCount++;
+          summary.failedCount++;
+          continue;
         }
         localIdsToErase.push(rec.id);
         continue;
       }
 
       const provider = rec.provider?.trim() || "memoryecho";
+      const endpointKey = normalizeMemoryEndpointKey(this.repo.getMemoryRecordEndpoint(rec.id)) ?? null;
       const vaultId = rec.vaultId?.trim() || null;
-      const key = `${provider}\0${rec.bank}\0${vaultId ?? ""}`;
+      const key = `${provider}\0${endpointKey ?? ""}\0${rec.bank}\0${vaultId ?? ""}`;
       let group = groups.get(key);
       if (!group) {
-        group = { provider, bank: rec.bank, vaultId, records: [] };
+        group = { provider, endpointKey, bank: rec.bank, vaultId, records: [] };
         groups.set(key, group);
       }
       group.records.push(rec);
@@ -339,17 +413,18 @@ export class MemoryCurator {
 
     if (syncedMissingExternalId.length > 0) {
       summary.errors.push(
-        `有 ${syncedMissingExternalId.length} 条已同步记录缺少 externalMemoryId，无法定位远程记忆进行删除（已清理本地台账）`,
+        `有 ${syncedMissingExternalId.length} 条已同步记录缺少 externalMemoryId，无法定位远程记忆进行删除（已保留本地台账以便后续排查或重试）`,
       );
     }
 
     for (const group of groups.values()) {
-      const store = this.resolveStoreForProvider(group.provider);
+      const store = this.resolveStoreForTarget(group.provider, group.endpointKey);
       if (!store || !store.isConfigured()) {
         summary.failedCount += group.records.length;
+        const endpointLabel = group.endpointKey ? ` @ ${group.endpointKey}` : "";
         const vaultLabel = group.vaultId ? ` (vault=${group.vaultId})` : "";
         summary.errors.push(
-          `原记忆提供商 ${group.provider}${vaultLabel} 当前未启用或未配置，无法从远程 ${group.bank} 库删除 ${group.records.length} 条记录，请恢复原配置后重试`,
+          `原记忆提供商 ${group.provider}${endpointLabel}${vaultLabel} 当前不可用或与当前配置地址不一致，无法从远程 ${group.bank} 库删除 ${group.records.length} 条记录，请恢复原配置后重试`,
         );
         continue;
       }
@@ -367,6 +442,22 @@ export class MemoryCurator {
       const unmappedSet = new Set(eraseRes.unmapped);
 
       let groupHadError = false;
+      if (eraseRes.derivedCleanupFailed) {
+        groupHadError = true;
+        for (const rec of group.records) {
+          const extId = rec.externalMemoryId!;
+          if (unmappedSet.has(extId)) {
+            summary.unmappedCount++;
+          }
+          summary.failedCount++;
+        }
+        summary.errors.push(
+          eraseRes.errorMessage ??
+            `远程 ${group.provider}/${group.bank} 衍生记忆清理未完成 (derivedCleanupFailed)，已保留本地台账以便重试`,
+        );
+        continue;
+      }
+
       for (const rec of group.records) {
         const extId = rec.externalMemoryId!;
         if (erasedSet.has(extId)) {
@@ -502,7 +593,7 @@ export class MemoryCurator {
             content: formatted,
           });
 
-          this.repo.insertMemorySyncRecord({
+          const inserted = this.repo.insertMemorySyncRecord({
             canonicalUserId,
             provider: storeForItem.providerName,
             bank,
@@ -514,6 +605,9 @@ export class MemoryCurator {
             errorCode: res.errorCode ?? null,
             errorMessage: res.errorMessage ?? null,
           });
+          if (storeForItem.endpointKey) {
+            this.repo.setMemoryRecordEndpoint(inserted.id, storeForItem.endpointKey);
+          }
 
           if (res.status === "synced") summary.syncedCount++;
           else if (res.status === "degraded") summary.degradedCount++;
@@ -583,39 +677,58 @@ export class MemoryCurator {
       lastErrorMessage: undefined as string | undefined,
     };
 
-    const retryables = this.repo.listRetryableMemorySyncRecords(canonicalUserId, {
-      includeDenied,
-      limit: 40,
-    });
-    for (const rec of retryables) {
-      const targetStore = this.resolveStoreForProvider(rec.provider);
-      if (!targetStore || !targetStore.isConfigured()) {
-        continue;
+    const maxRetries = 40;
+    const pageSize = 40;
+    let cursor: { createdAt: number; id: string } | undefined;
+
+    while (out.retriedCount < maxRetries) {
+      const retryables = this.repo.listRetryableMemorySyncRecords(canonicalUserId, {
+        includeDenied,
+        limit: pageSize,
+        cursor,
+      });
+      if (retryables.length === 0) break;
+
+      for (const rec of retryables) {
+        if (out.retriedCount >= maxRetries) break;
+
+        const expectedEndpoint = this.repo.getMemoryRecordEndpoint(rec.id);
+        const targetStore = this.resolveStoreForTarget(rec.provider, expectedEndpoint);
+        if (!targetStore || !targetStore.isConfigured()) {
+          continue;
+        }
+
+        out.retriedCount++;
+        const res = await targetStore.retain(canonicalUserId, {
+          bank: rec.bank,
+          role: "user",
+          content: rec.content,
+          vaultId: rec.vaultId ?? undefined,
+        });
+
+        this.repo.updateMemorySyncRecord(rec.id, {
+          vaultId: res.vaultId ?? rec.vaultId,
+          externalMemoryId: res.externalMemoryId ?? rec.externalMemoryId,
+          status: res.status,
+          errorCode: res.errorCode ?? null,
+          errorMessage: res.errorMessage ?? null,
+        });
+        if (targetStore.endpointKey) {
+          this.repo.setMemoryRecordEndpoint(rec.id, targetStore.endpointKey);
+        }
+
+        if (res.status === "synced") out.syncedCount++;
+        else if (res.status === "degraded") out.degradedCount++;
+        else if (res.status === "denied") out.deniedCount++;
+        else out.errorCount++;
+
+        if (res.errorCode) out.lastErrorCode = res.errorCode;
+        if (res.errorMessage) out.lastErrorMessage = res.errorMessage;
       }
 
-      out.retriedCount++;
-      const res = await targetStore.retain(canonicalUserId, {
-        bank: rec.bank,
-        role: "user",
-        content: rec.content,
-        vaultId: rec.vaultId ?? undefined,
-      });
-
-      this.repo.updateMemorySyncRecord(rec.id, {
-        vaultId: res.vaultId ?? rec.vaultId,
-        externalMemoryId: res.externalMemoryId ?? rec.externalMemoryId,
-        status: res.status,
-        errorCode: res.errorCode ?? null,
-        errorMessage: res.errorMessage ?? null,
-      });
-
-      if (res.status === "synced") out.syncedCount++;
-      else if (res.status === "degraded") out.degradedCount++;
-      else if (res.status === "denied") out.deniedCount++;
-      else out.errorCount++;
-
-      if (res.errorCode) out.lastErrorCode = res.errorCode;
-      if (res.errorMessage) out.lastErrorMessage = res.errorMessage;
+      if (retryables.length < pageSize) break;
+      const last = retryables[retryables.length - 1]!;
+      cursor = { createdAt: last.createdAt, id: last.id };
     }
 
     return out;

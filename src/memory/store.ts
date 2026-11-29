@@ -74,6 +74,7 @@ export interface MemoryUsageSummary {
 
 export interface MemoryStore {
   readonly providerName: string;
+  readonly endpointKey?: string;
   isConfigured(): boolean;
   resolveVaultId(
     canonicalUserId: string,
@@ -91,6 +92,22 @@ export interface MemoryStore {
   ): Promise<MemoryEraseResult>;
   listVaults?(): Promise<MemoryVaultInfo[]>;
   getUsage?(): Promise<MemoryUsageSummary | null>;
+}
+
+/**
+ * Normalize a memory service base URL into a canonical endpoint key
+ * (lowercased origin/host, trimmed, trailing slash stripped).
+ */
+export function normalizeMemoryEndpointKey(rawUrl: string | undefined | null): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${pathname}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
 }
 
 const PHATIC_ONLY_RE =

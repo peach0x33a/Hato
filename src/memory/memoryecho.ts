@@ -4,15 +4,16 @@ import type { ScopedProxyRouter } from "../config/proxy.js";
 import { getOptionalSecret } from "../config/secrets.js";
 import type { HatoRepository, MemorySyncBank } from "../db/repo.js";
 import { logInfo, logWarn } from "../utils/logger.js";
-import type {
-  MemoryEraseResult,
-  MemoryRecallItem,
-  MemoryRecallResult,
-  MemoryRetainInput,
-  MemoryRetainResult,
-  MemoryStore,
-  MemoryUsageSummary,
-  MemoryVaultInfo,
+import {
+  normalizeMemoryEndpointKey,
+  type MemoryEraseResult,
+  type MemoryRecallItem,
+  type MemoryRecallResult,
+  type MemoryRetainInput,
+  type MemoryRetainResult,
+  type MemoryStore,
+  type MemoryUsageSummary,
+  type MemoryVaultInfo,
 } from "./store.js";
 
 const MEMORYECHO_PROXY_SCOPE = "memory.memoryecho";
@@ -45,6 +46,10 @@ interface RawVaultPayload {
 export class MemoryEchoStore implements MemoryStore {
   readonly providerName = "memoryecho";
   private readonly vaultResolveLocks = new Map<string, Promise<string | null>>();
+
+  get endpointKey(): string | undefined {
+    return normalizeMemoryEndpointKey(this.config.baseUrl);
+  }
 
   constructor(
     private config: ResolvedMemoryEchoConfig,
@@ -339,6 +344,7 @@ export class MemoryEchoStore implements MemoryStore {
         missing?: unknown;
         unmapped?: unknown;
         derived_cleanup_failed?: unknown;
+        derivedCleanupFailed?: unknown;
       }>(`/api/v1/memory/vaults/${encodeURIComponent(vaultId)}/messages/erase`, {
         method: "POST",
         body: { memory_ids: chunk },
@@ -357,7 +363,7 @@ export class MemoryEchoStore implements MemoryStore {
       agg.alreadyErased.push(...readStringArray(res.data?.already_erased));
       agg.missing.push(...readStringArray(res.data?.missing));
       agg.unmapped.push(...readStringArray(res.data?.unmapped));
-      if (res.data?.derived_cleanup_failed === true) {
+      if (res.data?.derived_cleanup_failed === true || res.data?.derivedCleanupFailed === true) {
         agg.derivedCleanupFailed = true;
       }
     }

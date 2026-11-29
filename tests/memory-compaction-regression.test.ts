@@ -16,6 +16,8 @@ import { WebChatGateway } from "../src/gateway/web.js";
 import { ActorLock } from "../src/bus/actor-bus.js";
 import { CompactionManager } from "../src/memory/compaction.js";
 import { MemoryCurator } from "../src/memory/curator.js";
+import { HindsightStore } from "../src/memory/hindsight.js";
+import { MemoryEchoStore } from "../src/memory/memoryecho.js";
 import type {
   MemoryEraseResult,
   MemoryRecallResult,
@@ -91,6 +93,7 @@ class MockMemoryStore implements MemoryStore {
   constructor(
     readonly providerName: string,
     private readonly defaultVaultId: string,
+    readonly endpointKey?: string,
   ) {}
 
   isConfigured(): boolean {
@@ -701,5 +704,324 @@ test("Issue 3c: existing /new reset boundary with non-null compactedUntilMsgId s
     assert.equal(hot.length, 0);
   } finally {
     dbHandle.close();
+  }
+});
+
+test("Issue 4a: /forget rejects mismatched endpoint for same provider after restart and routes to original instance on hot-switch", async () => {
+  const env = setupCuratorTestEnv();
+  try {
+    env.hatoConfig.memory.provider = "hindsight";
+    env.hatoConfig.memory.hindsight = {
+      enabled: true,
+      base_url: "http://hindsight-a:8888",
+      api_key_env: "HINDSIGHT_API_KEY",
+      recall_budget: "mid",
+      banks: { persona: "persona", tech: "tech" },
+    };
+
+    const storeA = new MockMemoryStore("hindsight", "shared_bank", "http://hindsight-a:8888");
+    storeA.retainHandler = async () => ({
+      ok: true,
+      vaultId: "shared_bank",
+      externalMemoryId: "shared_ext_1",
+      status: "synced",
+    });
+
+    const curator1 = new MemoryCurator(
+      env.hatoConfig,
+      env.registry,
+      env.proxyRouter,
+      env.repo,
+      storeA,
+    );
+
+    env.repo.appendRawMessage({
+      id: "msg_ep_1",
+      canonicalUserId: "owner",
+      channel: "web",
+      role: "user",
+      content: "我在实例 A 存了一条记忆",
+      createdAt: 10_000,
+    });
+    env.faux.setResponses([
+      () =>
+        fauxAssistantMessage(
+          JSON.stringify({
+            persona: [{ fact: "用户在实例 A 存了一条记忆。", occurred_at: "2026-11-29 10:00" }],
+            tech: [],
+          }),
+        ),
+    ]);
+    const retainRes = await curator1.retainPending("owner");
+    assert.equal(retainRes.syncedCount, 1);
+
+    // 1) Simulate restart configured ONLY with instance B (different URL, same provider & vaultId & externalMemoryId)
+    const cfgB = structuredClone(env.hatoConfig);
+    cfgB.memory.hindsight!.base_url = "http://hindsight-b:8888";
+    const storeB = new MockMemoryStore("hindsight", "shared_bank", "http://hindsight-b:8888");
+    const curatorRestarted = new MemoryCurator(
+      cfgB,
+      env.registry,
+      env.proxyRouter,
+      env.repo,
+      storeB,
+    );
+
+    const forgetMismatch = await curatorRestarted.forgetByQuery("owner", "实例 A");
+    assert.equal(storeB.eraseCalls.length, 0);
+    assert.equal(forgetMismatch.erasedLocalCount, 0);
+    assert.equal(forgetMismatch.failedCount, 1);
+    assert.ok(forgetMismatch.errors[0]?.includes("http://hindsight-a:8888"));
+    assert.equal(env.repo.searchMemorySyncRecords("owner", "实例 A", 10).length, 1);
+
+    // 2) Hot-switch curator1 via updateConfig to instance B while A is still registered -> routes ONLY to A
+    curator1.updateConfig(cfgB, storeB);
+    storeA.eraseHandler = async () => ({
+      ok: false,
+      erased: [],
+      alreadyErased: [],
+      missing: [],
+      unmapped: [],
+      derivedCleanupFailed: false,
+      errorMessage: "instance A unreachable",
+    });
+    const forgetHotFailed = await curator1.forgetByQuery("owner", "实例 A");
+    assert.equal(storeB.eraseCalls.length, 0);
+    assert.equal(storeA.eraseCalls.length, 1);
+    assert.equal(forgetHotFailed.failedCount, 1);
+    assert.equal(forgetHotFailed.erasedLocalCount, 0);
+    assert.equal(env.repo.searchMemorySyncRecords("owner", "实例 A", 10).length, 1);
+
+    // Once A recovers, /forget succeeds and cleans up endpoint metadata
+    storeA.eraseHandler = undefined;
+    const forgetHotOk = await curator1.forgetByQuery("owner", "实例 A");
+    assert.equal(storeB.eraseCalls.length, 0);
+    assert.equal(storeA.eraseCalls.length, 2);
+    assert.equal(forgetHotOk.erasedLocalCount, 1);
+    assert.equal(forgetHotOk.failedCount, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("Issue 4b: /forget preserves retryability on derivedCleanupFailed and synced records missing externalMemoryId", async () => {
+  const env = setupCuratorTestEnv();
+  let derivedFail = true;
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname.includes("/messages/erase")) {
+        return Response.json({
+          erased: ["me_ext_derived_1"],
+          already_erased: [],
+          missing: [],
+          unmapped: [],
+          derived_cleanup_failed: derivedFail,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    env.hatoConfig.memory.memoryecho = {
+      enabled: true,
+      base_url: baseUrl,
+      api_key_env: "MEMORYECHO_API_KEY",
+      recall_budget: "mid",
+      vaults: { persona: "v_persona", tech: "v_tech" },
+    };
+
+    const meStore = new MemoryEchoStore(
+      {
+        enabled: true,
+        baseUrl,
+        apiKeyEnv: "MEMORYECHO_API_KEY",
+        vaults: { persona: "v_persona", tech: "v_tech" },
+        autoCreateVaults: true,
+        timeoutMs: 5000,
+      },
+      env.proxyRouter,
+      env.repo,
+      "test-api-key",
+    );
+
+    const curator = new MemoryCurator(
+      env.hatoConfig,
+      env.registry,
+      env.proxyRouter,
+      env.repo,
+      meStore,
+    );
+
+    const recDerived = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "memoryecho",
+      bank: "persona",
+      vaultId: "v_persona",
+      sourceMsgIds: ["m_d1"],
+      content: "衍生清理失败测试记忆",
+      externalMemoryId: "me_ext_derived_1",
+      status: "synced",
+    });
+    env.repo.setMemoryRecordEndpoint(recDerived.id, meStore.endpointKey);
+
+    const forget1 = await curator.forgetByQuery("owner", "衍生清理失败");
+    assert.ok(forget1.failedCount > 0);
+    assert.equal(forget1.erasedLocalCount, 0);
+    assert.equal(env.repo.searchMemorySyncRecords("owner", "衍生清理失败", 10).length, 1);
+
+    // Retry succeeds once derivedCleanupFailed clears
+    derivedFail = false;
+    const forget2 = await curator.forgetByQuery("owner", "衍生清理失败");
+    assert.equal(forget2.failedCount, 0);
+    assert.equal(forget2.erasedLocalCount, 1);
+    assert.equal(env.repo.searchMemorySyncRecords("owner", "衍生清理失败", 10).length, 0);
+
+    // Synced record without externalMemoryId must stay searchable and report failedCount === 1
+    env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "memoryecho",
+      bank: "persona",
+      vaultId: "v_persona",
+      sourceMsgIds: ["m_u1"],
+      content: "无外部ID仍需保留台账",
+      externalMemoryId: null,
+      status: "synced",
+    });
+    const forgetUnmapped = await curator.forgetByQuery("owner", "无外部ID仍需保留台账");
+    assert.equal(forgetUnmapped.failedCount, 1);
+    assert.equal(forgetUnmapped.unmappedCount, 1);
+    assert.equal(forgetUnmapped.erasedLocalCount, 0);
+    assert.equal(env.repo.searchMemorySyncRecords("owner", "无外部ID仍需保留台账", 10).length, 1);
+  } finally {
+    server.stop(true);
+    env.cleanup();
+  }
+});
+
+test("Issue 4c: retryPendingSyncs paginates past unavailable provider records and Hindsight ensures bank on explicit vaultId", async () => {
+  const env = setupCuratorTestEnv();
+  let bankExists = false;
+  let putBankCalls = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "PUT" && url.pathname.startsWith("/v1/default/banks/")) {
+        putBankCalls++;
+        if (!bankExists) {
+          return Response.json({ error: "bank create failed" }, { status: 500 });
+        }
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/memories")) {
+        if (!bankExists) {
+          return Response.json({ error: "bank not found" }, { status: 404 });
+        }
+        return Response.json({ results: [{ id: "hs_recovered_1" }] });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    env.hatoConfig.memory.provider = "hindsight";
+    env.hatoConfig.memory.memoryecho = {
+      enabled: false,
+      base_url: "http://memoryecho-disabled:8080",
+      api_key_env: "MEMORYECHO_API_KEY",
+      recall_budget: "mid",
+      vaults: { persona: "", tech: "" },
+    };
+    env.hatoConfig.memory.hindsight = {
+      enabled: true,
+      base_url: baseUrl,
+      api_key_env: "HINDSIGHT_API_KEY",
+      recall_budget: "mid",
+      banks: { persona: "persona", tech: "tech" },
+    };
+
+    const hsStore = new HindsightStore(
+      {
+        enabled: true,
+        baseUrl,
+        apiKeyEnv: "HINDSIGHT_API_KEY",
+        recallBudget: "mid",
+        timeoutMs: 5000,
+        banks: { persona: "persona", tech: "tech" },
+      },
+      env.proxyRouter,
+      env.repo,
+    );
+
+    // Initial retain fails bank creation & returns degraded with recorded vaultId
+    const initialFail = await hsStore.retain("owner", {
+      bank: "tech",
+      role: "user",
+      content: "初始建库失败的记忆",
+    });
+    assert.equal(initialFail.ok, false);
+    assert.equal(initialFail.status, "degraded");
+    assert.ok(initialFail.vaultId);
+
+    // Insert 40 old degraded records for disabled memoryecho
+    for (let i = 0; i < 40; i++) {
+      env.repo.insertMemorySyncRecord({
+        canonicalUserId: "owner",
+        provider: "memoryecho",
+        bank: "persona",
+        vaultId: "v_old",
+        sourceMsgIds: [`m_old_${i}`],
+        content: `旧不可用记录_${i}`,
+        externalMemoryId: null,
+        status: "degraded",
+      });
+    }
+
+    // Insert 2 newer degraded records for configured hindsight (one with explicit vaultId from failed bank creation)
+    const rec1 = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "tech",
+      vaultId: initialFail.vaultId!,
+      sourceMsgIds: ["m_hs_1"],
+      content: "新 Hindsight 重试记录 1",
+      externalMemoryId: null,
+      status: "degraded",
+    });
+    env.repo.setMemoryRecordEndpoint(rec1.id, hsStore.endpointKey);
+
+    const rec2 = env.repo.insertMemorySyncRecord({
+      canonicalUserId: "owner",
+      provider: "hindsight",
+      bank: "persona",
+      vaultId: "persona_owner",
+      sourceMsgIds: ["m_hs_2"],
+      content: "新 Hindsight 重试记录 2",
+      externalMemoryId: null,
+      status: "degraded",
+    });
+    env.repo.setMemoryRecordEndpoint(rec2.id, hsStore.endpointKey);
+
+    // Recover bank creation endpoint and run single retryPendingSyncs pass
+    bankExists = true;
+    const putBeforeRetry = putBankCalls;
+    const curator = new MemoryCurator(
+      env.hatoConfig,
+      env.registry,
+      env.proxyRouter,
+      env.repo,
+      hsStore,
+    );
+    const retryRes = await curator.retryPendingSyncs("owner");
+    assert.equal(retryRes.retriedCount, 2);
+    assert.equal(retryRes.syncedCount, 2);
+    assert.ok(putBankCalls > putBeforeRetry);
+    assert.equal(env.repo.listMemorySyncRecords("owner", { status: "synced", limit: 10 }).length, 2);
+  } finally {
+    server.stop(true);
+    env.cleanup();
   }
 });

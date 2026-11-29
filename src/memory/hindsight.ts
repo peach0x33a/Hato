@@ -3,14 +3,15 @@ import type { ScopedProxyRouter } from "../config/proxy.js";
 import { getOptionalSecret } from "../config/secrets.js";
 import type { HatoRepository, MemorySyncBank } from "../db/repo.js";
 import { logWarn } from "../utils/logger.js";
-import type {
-  MemoryEraseResult,
-  MemoryRecallItem,
-  MemoryRecallResult,
-  MemoryRetainInput,
-  MemoryRetainResult,
-  MemoryStore,
-  MemoryVaultInfo,
+import {
+  normalizeMemoryEndpointKey,
+  type MemoryEraseResult,
+  type MemoryRecallItem,
+  type MemoryRecallResult,
+  type MemoryRetainInput,
+  type MemoryRetainResult,
+  type MemoryStore,
+  type MemoryVaultInfo,
 } from "./store.js";
 
 const HINDSIGHT_PROXY_SCOPE = "memory.hindsight";
@@ -27,6 +28,10 @@ function sanitizeBankSegment(raw: string): string {
 export class HindsightStore implements MemoryStore {
   readonly providerName = "hindsight";
   private readonly ensuredBanks = new Set<string>();
+
+  get endpointKey(): string | undefined {
+    return normalizeMemoryEndpointKey(this.config.baseUrl);
+  }
 
   constructor(
     private config: ResolvedHindsightConfig,
@@ -81,6 +86,13 @@ export class HindsightStore implements MemoryStore {
         status: "error",
         errorMessage: "无法解析 Hindsight bank_id",
       };
+    }
+
+    if (!this.ensuredBanks.has(bankId)) {
+      const ok = await this.ensureBankExists(bankId, input.bank);
+      if (ok) {
+        this.ensuredBanks.add(bankId);
+      }
     }
 
     const res = await this.requestJson<Record<string, unknown>>(

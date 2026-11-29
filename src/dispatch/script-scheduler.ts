@@ -104,9 +104,9 @@ export function isValidCronExpression(expr: string): boolean {
  * Evaluates a standard 5-field cron expression (`min hour dom month dow`)
  * in the target IANA timezone.
  *
- * Per standard Vixie cron semantics:
- * - When both DOM and DOW are restricted (neither is plain `*`), the day matches if EITHER matches (OR).
- * - When one is plain `*` and the other is restricted (including stepped wildcards like `*\/2`), the restricted field governs.
+ * Per standard Vixie/Cronie semantics (`DOM_STAR` / `DOW_STAR`):
+ * - When neither DOM nor DOW starts with `*`, the day matches if EITHER matches (OR).
+ * - When either DOM or DOW starts with `*` (including stepped wildcards like `*\/1`, `*\/2`), BOTH must match (AND).
  */
 export function matchesCronExpression(expr: string, epochMs: number, timeZone: string): boolean {
   const fields = expr.trim().split(/\s+/);
@@ -124,21 +124,14 @@ export function matchesCronExpression(expr: string, epochMs: number, timeZone: s
     return false;
   }
 
-  const domWildcard = domF.trim() === "*";
-  const dowWildcard = dowF.trim() === "*";
+  const domStartsWithStar = domF.trim().startsWith("*");
+  const dowStartsWithStar = dowF.trim().startsWith("*");
   const domMatch = matchCronField(domF, local.day, 1, 31);
   const dowMatch = matchCronField(dowF, dow, 0, 7);
 
-  if (!domWildcard && !dowWildcard) {
-    return domMatch || dowMatch;
-  }
-  if (domWildcard && !dowWildcard) {
-    return dowMatch;
-  }
-  if (!domWildcard && dowWildcard) {
-    return domMatch;
-  }
-  return domMatch && dowMatch;
+  return domStartsWithStar || dowStartsWithStar
+    ? domMatch && dowMatch
+    : domMatch || dowMatch;
 }
 
 export interface ScriptExecutionResult {
