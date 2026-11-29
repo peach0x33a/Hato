@@ -91,7 +91,7 @@ export function normalizeExternalCliResult(
       params.stopReason === "max_tokens" ||
       params.stopReason === "max_turn_requests",
   );
-  const explicit = tryReadExplicitResultFile(
+  const explicitInspection = inspectExplicitResultFiles(
     params.ticketId,
     params.workspaceDir,
     params.runEpoch,
@@ -100,9 +100,8 @@ export function normalizeExternalCliResult(
     hasHardFailure,
     Boolean(params.timedOut),
   );
-  if (explicit?.accepted) {
-    return explicit.result;
-  }
+  const explicit = explicitInspection.parsed;
+  const hasCorruptedManifest = explicitInspection.corruptedManifestPaths.length > 0;
 
   const parsedJsonText = tryParseJsonWorkerResult(
     params.ticketId,
@@ -111,9 +110,6 @@ export function normalizeExternalCliResult(
     hasHardFailure,
     Boolean(params.timedOut),
   );
-  if (parsedJsonText?.accepted) {
-    return parsedJsonText.result;
-  }
 
   const diffStat =
     !isSharedWorkspace && params.isHostRepo ? tryReadGitDiffStat(params.workspaceDir) : "";
@@ -121,17 +117,70 @@ export function normalizeExternalCliResult(
     ? []
     : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
 
-  const partialSensitiveArtifacts =
-    !parsedJsonText && hasHardFailure
+  const partialSensitiveArtifacts = [
+    ...explicitInspection.partialSensitiveArtifacts,
+    ...(!parsedJsonText
       ? extractPartialSensitiveArtifacts(params.finalText, params.workspaceDir)
-      : [];
-  const mergedFailureArtifacts = mergeArtifacts(
-    params.workspaceDir,
+      : []),
+  ];
+
+  const baseResult = resolveBaseWorkerResult({
+    params,
+    explicit,
+    parsedJsonText,
+    diffStat,
     newFiles,
+  });
+
+  const conservativeNewFiles = hasCorruptedManifest
+    ? newFiles.map((artifact) => ({ ...artifact, sensitive: true as const }))
+    : newFiles;
+
+  // Always aggregate artifact sensitivity across every round source (explicit manifest,
+  // finalText JSON, partial/corrupted raw text, and new workspace files when relevant)
+  // so an accepted result from one source cannot drop `sensitive: true` from another.
+  const mergedArtifactsRaw = mergeArtifacts(
+    params.workspaceDir,
+    baseResult.artifacts,
     explicit?.result.artifacts ?? [],
     parsedJsonText?.result.artifacts ?? [],
     partialSensitiveArtifacts,
+    hasCorruptedManifest ? conservativeNewFiles : [],
   );
+  const finalArtifacts = hasCorruptedManifest
+    ? mergedArtifactsRaw.map((artifact) => ({ ...artifact, sensitive: true as const }))
+    : mergedArtifactsRaw;
+
+  const caveats = [...baseResult.caveats];
+  if (hasCorruptedManifest) {
+    const corruptedCaveat =
+      "结果清单文件损坏或截断，未确认的新增文件已按敏感文件拦截，未自动外发或载入图片上下文。";
+    if (!caveats.includes(corruptedCaveat)) {
+      caveats.push(corruptedCaveat);
+    }
+  }
+
+  return {
+    ...baseResult,
+    artifacts: finalArtifacts,
+    caveats,
+  };
+}
+
+function resolveBaseWorkerResult(ctx: {
+  params: NormalizeExternalCliResultParams;
+  explicit: ParsedStructuredWorkerResult | null;
+  parsedJsonText: ParsedStructuredWorkerResult | null;
+  diffStat: string;
+  newFiles: WorkerResult["artifacts"];
+}): WorkerResult {
+  const { params, explicit, parsedJsonText, diffStat, newFiles } = ctx;
+  if (explicit?.accepted) {
+    return explicit.result;
+  }
+  if (parsedJsonText?.accepted) {
+    return parsedJsonText.result;
+  }
 
   if (params.timedOut) {
     return {
@@ -139,7 +188,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: "后台执行超时中止，请检查任务范围或分步执行。",
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: mergedFailureArtifacts,
+      artifacts: newFiles,
       required_secrets: [],
       caveats: ["执行超时被中止"],
     };
@@ -168,7 +217,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: `后台执行失败：${reason.slice(0, 200)}`,
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: mergedFailureArtifacts,
+      artifacts: newFiles,
       required_secrets: [],
       caveats: [reason.slice(0, 240)],
     };
@@ -180,7 +229,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: "后台执行被代理拒绝。",
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: mergedFailureArtifacts,
+      artifacts: newFiles,
       required_secrets: [],
       caveats: ["ACP stopReason=refusal"],
     };
@@ -192,7 +241,7 @@ export function normalizeExternalCliResult(
       status: "failed",
       narration_hint: "后台任务已被取消。",
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: mergedFailureArtifacts,
+      artifacts: newFiles,
       required_secrets: [],
       caveats: ["ACP stopReason=cancelled"],
     };
@@ -211,7 +260,7 @@ export function normalizeExternalCliResult(
         ? `后台任务未完成（${limitLabel}）：${partialSummary}`
         : `后台任务未完成：${limitLabel}。`,
       verbatim_blocks: buildDiagnosticBlocks(params.finalText, params.stderrText, diffStat),
-      artifacts: mergedFailureArtifacts,
+      artifacts: newFiles,
       required_secrets: [],
       caveats: [`ACP stopReason=${params.stopReason}`],
     };
@@ -317,7 +366,13 @@ interface ParsedStructuredWorkerResult {
   accepted: boolean;
 }
 
-function tryReadExplicitResultFile(
+interface ExplicitResultInspection {
+  parsed: ParsedStructuredWorkerResult | null;
+  corruptedManifestPaths: string[];
+  partialSensitiveArtifacts: WorkerResult["artifacts"];
+}
+
+function inspectExplicitResultFiles(
   ticketId: string,
   workspaceDir: string,
   runEpoch?: number,
@@ -325,7 +380,7 @@ function tryReadExplicitResultFile(
   isSharedWorkspace = false,
   hasHardFailure = false,
   timedOut = false,
-): ParsedStructuredWorkerResult | null {
+): ExplicitResultInspection {
   const safeTicketId = ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
   const candidates: Array<{ path: string; isShared: boolean }> = [];
   if (runEpoch !== undefined) {
@@ -343,8 +398,13 @@ function tryReadExplicitResultFile(
     isShared: true,
   });
 
+  let parsedResult: ParsedStructuredWorkerResult | null = null;
+  const corruptedManifestPaths: string[] = [];
+  const partialSensitiveArtifacts: WorkerResult["artifacts"] = [];
+
   for (const { path, isShared } of candidates) {
     if (!existsSync(path)) continue;
+    let rawText = "";
     try {
       if (runEpoch !== undefined) {
         const st = statSync(path);
@@ -352,47 +412,93 @@ function tryReadExplicitResultFile(
           continue;
         }
       }
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-      if (
-        runEpoch !== undefined &&
-        typeof parsed.run_epoch === "number" &&
-        parsed.run_epoch !== runEpoch
-      ) {
-        continue;
-      }
-      if (
-        isShared &&
-        runEpoch !== undefined &&
-        isSharedWorkspace &&
-        (typeof parsed.ticket_id !== "string" || parsed.ticket_id.trim() !== ticketId)
-      ) {
-        continue;
-      }
-      const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
-      if (!coerced) continue;
-      if (
-        isShared &&
-        exitCode !== null &&
-        exitCode !== undefined &&
-        exitCode !== 0 &&
-        coerced.status === "done" &&
-        parsed.ticket_id !== ticketId
-      ) {
-        continue;
-      }
-      const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
-      const accepted = canAcceptStructuredResult({
-        result: coerced,
-        hasExplicitStatus,
-        hasHardFailure,
-        timedOut,
-      });
-      return { result: coerced, accepted };
+      rawText = readFileSync(path, "utf8");
     } catch {
-      // try next candidate
+      continue;
     }
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const raw = JSON.parse(rawText) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (!parsed) {
+      if (runEpoch !== undefined) {
+        const epochMatch = rawText.match(/"run_epoch"\s*:\s*(\d+)/);
+        if (epochMatch?.[1] && Number(epochMatch[1]) !== runEpoch) {
+          continue;
+        }
+      }
+      if (isShared && isSharedWorkspace) {
+        const ticketIdMatch = rawText.match(/"ticket_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        if (ticketIdMatch?.[1] && unescapeJsonStringLiteral(ticketIdMatch[1]).trim() !== ticketId) {
+          continue;
+        }
+      }
+      corruptedManifestPaths.push(path);
+      partialSensitiveArtifacts.push(...extractPartialSensitiveArtifacts(rawText, workspaceDir));
+      continue;
+    }
+
+    if (
+      runEpoch !== undefined &&
+      typeof parsed.run_epoch === "number" &&
+      parsed.run_epoch !== runEpoch
+    ) {
+      continue;
+    }
+    if (
+      isShared &&
+      runEpoch !== undefined &&
+      isSharedWorkspace &&
+      (typeof parsed.ticket_id !== "string" || parsed.ticket_id.trim() !== ticketId)
+    ) {
+      continue;
+    }
+    const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
+    if (!coerced) {
+      if (
+        typeof parsed.ticket_id === "string" &&
+        parsed.ticket_id.trim() &&
+        parsed.ticket_id.trim() !== ticketId
+      ) {
+        continue;
+      }
+      corruptedManifestPaths.push(path);
+      partialSensitiveArtifacts.push(...extractPartialSensitiveArtifacts(rawText, workspaceDir));
+      continue;
+    }
+    if (
+      isShared &&
+      exitCode !== null &&
+      exitCode !== undefined &&
+      exitCode !== 0 &&
+      coerced.status === "done" &&
+      parsed.ticket_id !== ticketId
+    ) {
+      continue;
+    }
+    const hasExplicitStatus = typeof parsed.status === "string" && parsed.status.trim().length > 0;
+    const accepted = canAcceptStructuredResult({
+      result: coerced,
+      hasExplicitStatus,
+      hasHardFailure,
+      timedOut,
+    });
+    parsedResult = { result: coerced, accepted };
+    break;
   }
-  return null;
+
+  return {
+    parsed: parsedResult,
+    corruptedManifestPaths,
+    partialSensitiveArtifacts,
+  };
 }
 
 const WORKER_RESULT_ALLOWED_KEYS = new Set([

@@ -355,6 +355,14 @@ export class BuiltinPiRunner implements ExecutionRunner {
   private readonly sessions = new Map<string, BuiltinSessionState>();
   private readonly activeAborts = new Set<string>();
   private readonly activeChildren = new Map<string, Set<ChildProcess>>();
+  private readonly activeGroupCleanups = new Map<
+    number,
+    { done: Promise<void>; cleanup: () => void; child: ChildProcess }
+  >();
+  private readonly activeChildCleanups = new Map<
+    ChildProcess,
+    { done: Promise<void>; cleanup: () => void }
+  >();
 
   constructor(
     private readonly deps: {
@@ -896,86 +904,202 @@ export class BuiltinPiRunner implements ExecutionRunner {
     }
   }
 
+  /**
+   * Terminates a child process and its POSIX process group (`-pgid`) with SIGTERM
+   * followed by SIGKILL after `graceMs`. Idempotent per `pgid`/`child` so repeated
+   * calls (e.g. `/stop` followed by `abortAll()`) share and await the same `done` promise.
+   */
   private terminateChildProcess(
     child: ChildProcess,
-    options?: { graceMs?: number; onForceKill?: () => void },
-  ): () => void {
+    options?: { graceMs?: number; postKillWaitMs?: number; onForceKill?: () => void },
+  ): { cleanup: () => void; done: Promise<void> } {
     const isPosixGroup =
       process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0;
     const pgid = isPosixGroup ? child.pid! : 0;
+
+    if (isPosixGroup) {
+      const existing = this.activeGroupCleanups.get(pgid);
+      if (existing) {
+        return { cleanup: existing.cleanup, done: existing.done };
+      }
+    } else {
+      const existing = this.activeChildCleanups.get(child);
+      if (existing) {
+        return existing;
+      }
+    }
+
     let exited = child.exitCode !== null || child.signalCode !== null;
-
-    if (exited && (!isPosixGroup || !this.isProcessGroupAlive(pgid))) {
-      return () => undefined;
-    }
-
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearGraceTimerIfGroupGone = () => {
-      if (graceTimer && (!isPosixGroup || !this.isProcessGroupAlive(pgid))) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
-      }
-    };
-    const onExit = () => {
-      exited = true;
-      clearGraceTimerIfGroupGone();
-    };
-    if (!exited) {
-      child.once("exit", onExit);
-      if (child.exitCode !== null || child.signalCode !== null) {
+    const isTreeGone = (): boolean => {
+      if (!exited && (child.exitCode !== null || child.signalCode !== null)) {
         exited = true;
-        child.removeListener("exit", onExit);
-        if (!isPosixGroup || !this.isProcessGroupAlive(pgid)) {
-          return () => undefined;
+      }
+      if (isPosixGroup) {
+        return exited && !this.isProcessGroupAlive(pgid);
+      }
+      return exited;
+    };
+
+    if (isTreeGone()) {
+      return { cleanup: () => undefined, done: Promise.resolve() };
+    }
+
+    let settled = false;
+    let checkAndFinish: () => void = () => undefined;
+
+    const done = new Promise<void>((resolve) => {
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let postKillTimer: ReturnType<typeof setTimeout> | null = null;
+      let postKillPoll: ReturnType<typeof setInterval> | null = null;
+
+      const clearAllTimers = () => {
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
         }
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (postKillTimer) {
+          clearTimeout(postKillTimer);
+          postKillTimer = null;
+        }
+        if (postKillPoll) {
+          clearInterval(postKillPoll);
+          postKillPoll = null;
+        }
+      };
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        child.removeListener("exit", onExit);
+        clearAllTimers();
+        if (isPosixGroup) {
+          this.activeGroupCleanups.delete(pgid);
+        } else {
+          this.activeChildCleanups.delete(child);
+        }
+        resolve();
+      };
+
+      checkAndFinish = () => {
+        if (isTreeGone()) {
+          finish();
+        }
+      };
+
+      const onExit = () => {
+        exited = true;
+        checkAndFinish();
+      };
+
+      if (!exited) {
+        child.once("exit", onExit);
+        if (isTreeGone()) {
+          finish();
+          return;
+        }
+      }
+
+      this.signalChildProcessTree(child, "SIGTERM");
+      checkAndFinish();
+      if (settled) return;
+
+      pollTimer = setInterval(checkAndFinish, 25);
+      pollTimer.unref();
+
+      const graceMs = options?.graceMs ?? 1500;
+      const postKillWaitMs = options?.postKillWaitMs ?? 500;
+
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        checkAndFinish();
+        if (settled) return;
+
+        if (isPosixGroup) {
+          if (this.isProcessGroupAlive(pgid)) {
+            try {
+              process.kill(-pgid, "SIGKILL");
+            } catch {
+              // ignore if process group already exited
+            }
+          }
+          if (!exited && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        } else if (!exited && child.exitCode === null && child.signalCode === null) {
+          this.signalChildProcessTree(child, "SIGKILL");
+        }
+        options?.onForceKill?.();
+
+        checkAndFinish();
+        if (settled) return;
+
+        postKillPoll = setInterval(checkAndFinish, 25);
+        postKillPoll.unref();
+        postKillTimer = setTimeout(() => {
+          finish();
+        }, postKillWaitMs);
+        postKillTimer.unref();
+      }, graceMs);
+      graceTimer.unref();
+    });
+
+    const cleanup = () => {
+      checkAndFinish();
+    };
+
+    if (!settled) {
+      if (isPosixGroup) {
+        this.activeGroupCleanups.set(pgid, { done, cleanup, child });
+      } else {
+        this.activeChildCleanups.set(child, { done, cleanup });
       }
     }
 
-    this.signalChildProcessTree(child, "SIGTERM");
-    graceTimer = setTimeout(() => {
-      graceTimer = null;
-      if (isPosixGroup) {
-        if (this.isProcessGroupAlive(pgid)) {
-          try {
-            process.kill(-pgid, "SIGKILL");
-          } catch {
-            // ignore if process group already exited
-          }
-        }
-        if (!exited && child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      } else if (!exited && child.exitCode === null && child.signalCode === null) {
-        this.signalChildProcessTree(child, "SIGKILL");
-      }
-      options?.onForceKill?.();
-    }, options?.graceMs ?? 1500);
-    graceTimer.unref();
-
-    return () => {
-      child.removeListener("exit", onExit);
-      clearGraceTimerIfGroupGone();
-    };
+    return { cleanup, done };
   }
 
   async abort(ticketId: string): Promise<void> {
     this.activeAborts.add(ticketId);
     const session = this.sessions.get(ticketId);
     session?.agent.abort();
+    const terminationPromises: Promise<void>[] = [];
     const children = this.activeChildren.get(ticketId);
     if (children) {
       for (const child of children) {
-        this.terminateChildProcess(child, { graceMs: 1500 });
+        terminationPromises.push(this.terminateChildProcess(child, { graceMs: 1500 }).done);
       }
+    }
+    if (terminationPromises.length > 0) {
+      await Promise.allSettled(terminationPromises);
     }
   }
 
   async abortAll(): Promise<void> {
-    await Promise.all([...this.sessions.keys()].map((id) => this.abort(id)));
+    const ticketIds = new Set<string>([
+      ...this.sessions.keys(),
+      ...this.activeChildren.keys(),
+    ]);
+    await Promise.all([...ticketIds].map((id) => this.abort(id)));
+    const remainingCleanups = [
+      ...[...this.activeGroupCleanups.values()].map((entry) => entry.done),
+      ...[...this.activeChildCleanups.values()].map((entry) => entry.done),
+    ];
+    if (remainingCleanups.length > 0) {
+      await Promise.allSettled(remainingCleanups);
+    }
   }
 
   private finalizeOutcome(
@@ -1403,7 +1527,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
                   child.stdout?.destroy();
                   child.stderr?.destroy();
                 },
-              });
+              }).cleanup;
             }, cmdTimeoutMs);
             timeoutHandle.unref();
 

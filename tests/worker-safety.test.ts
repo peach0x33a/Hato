@@ -771,6 +771,214 @@ hindsight_llm = "faux-provider/faux-worker-1"
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test("independent parent-process shutdown awaits process-group SIGKILL before process.exit(0) (direct and /stop-then-shutdown)", async () => {
+    const assertProcessDeadEsrch = (pid: number) => {
+      let errCode: string | undefined;
+      let alive = false;
+      try {
+        process.kill(pid, 0);
+        alive = true;
+      } catch (err) {
+        errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+      }
+      expect(alive).toBe(false);
+      expect(errCode).toBe("ESRCH");
+    };
+
+    for (const mode of ["direct", "stop_then_shutdown"] as const) {
+      const tempDir = mkdtempSync(join(tmpdir(), `hato-parent-shutdown-${mode}-`));
+      const wsDir = join(tempDir, "ws");
+      mkdirSync(wsDir, { recursive: true });
+      const shPidFile = join(tempDir, "sh.pid");
+      const gcPidFile = join(tempDir, "gc.pid");
+      const parentScript = join(tempDir, "sim-hato-parent.ts");
+      const repoRoot = process.cwd();
+
+      writeFileSync(
+        parentScript,
+        `
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { ModelRegistry } from ${JSON.stringify(join(repoRoot, "src/config/models.ts"))};
+import { ScopedProxyRouter } from ${JSON.stringify(join(repoRoot, "src/config/proxy.ts"))};
+import { writeHatoConfig } from ${JSON.stringify(join(repoRoot, "src/config/store.ts"))};
+import { openDatabase } from ${JSON.stringify(join(repoRoot, "src/db/client.ts"))};
+import { HatoRepository } from ${JSON.stringify(join(repoRoot, "src/db/repo.ts"))};
+import { createDefaultHatoConfig } from ${JSON.stringify(join(repoRoot, "src/setup/presets.ts"))};
+import { BuiltinPiRunner } from ${JSON.stringify(join(repoRoot, "src/worker/builtin-pi.ts"))};
+
+const tempDir = ${JSON.stringify(tempDir)};
+const wsDir = ${JSON.stringify(wsDir)};
+const shPidFile = ${JSON.stringify(shPidFile)};
+const gcPidFile = ${JSON.stringify(gcPidFile)};
+const mode = ${JSON.stringify(mode)};
+
+const faux = fauxProvider({
+  api: "hato-faux-api",
+  provider: "faux-provider",
+  models: [{ id: "faux-worker-1", name: "Faux Worker" }],
+  tokensPerSecond: 10000,
+});
+const hatoTomlPath = join(tempDir, "hato.toml");
+const modelsTomlPath = join(tempDir, "models.toml");
+const cfg = createDefaultHatoConfig();
+cfg.paths.workspaces_dir = join(tempDir, "workspaces");
+writeHatoConfig(hatoTomlPath, cfg, { backup: false });
+writeFileSync(
+  modelsTomlPath,
+  \`
+[slots]
+persona = "faux-provider/faux-worker-1"
+router = "faux-provider/faux-worker-1"
+curator = "faux-provider/faux-worker-1"
+worker = "faux-provider/faux-worker-1"
+hindsight_llm = "faux-provider/faux-worker-1"
+
+[providers]
+\`,
+  "utf8",
+);
+mkdirSync(cfg.paths.workspaces_dir, { recursive: true });
+
+const dbHandle = openDatabase(":memory:");
+const repo = new HatoRepository(dbHandle.db);
+const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+  extraProviders: [faux.provider],
+});
+const runner = new BuiltinPiRunner({
+  getHatoConfig: () => cfg,
+  getMcpConfig: () => ({ mcpServers: {} }),
+  modelRegistry,
+  proxyRouter: new ScopedProxyRouter([]),
+  repo,
+});
+
+const ticketId = "t_parent_shutdown";
+repo.createTicket({
+  id: ticketId,
+  canonicalUserId: "owner",
+  status: "running",
+  backend: "builtin-pi",
+  briefTitle: "Parent shutdown test",
+  originChannel: "qq",
+});
+faux.setResponses([
+  fauxAssistantMessage([
+    fauxToolCall("run_command", {
+      command: \`trap 'exit 0' TERM; bun -e 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 15000)' & echo $! > "\${gcPidFile}"; echo $$ > "\${shPidFile}"; wait\`,
+    }),
+  ]),
+  fauxAssistantMessage("done"),
+]);
+
+void runner.execute(
+  { ticketId, contextId: "ctx_parent", briefTitle: "Parent shutdown test", backend: "builtin-pi" },
+  {
+    ticket_id: ticketId,
+    execution_mode: "vm_unrestricted",
+    workspace_mode: "isolated",
+    workspace_dir: wsDir,
+    is_host_repo: false,
+    deliver_files: true,
+    network: "none",
+    allowed_mcp_servers: [],
+    skills: [],
+    confirm_before: [],
+    timeout_ms: 15_000,
+  },
+);
+
+const deadline = Date.now() + 8_000;
+while (Date.now() < deadline) {
+  if (existsSync(gcPidFile) && existsSync(shPidFile)) {
+    const g = Number(readFileSync(gcPidFile, "utf8").trim());
+    const s = Number(readFileSync(shPidFile, "utf8").trim());
+    if (Number.isFinite(g) && g > 0 && Number.isFinite(s) && s > 0) break;
+  }
+  await new Promise((r) => setTimeout(r, 20));
+}
+
+if (mode === "stop_then_shutdown") {
+  const stopPromise = runner.abort(ticketId);
+  await new Promise((r) => setTimeout(r, 50));
+  await runner.abortAll();
+  await stopPromise;
+} else {
+  await runner.abortAll();
+}
+
+dbHandle.close();
+process.exit(0);
+`,
+        "utf8",
+      );
+
+      let parentProc: ReturnType<typeof spawn> | null = null;
+      let gcPid = 0;
+      let shPid = 0;
+      try {
+        parentProc = spawn("bun", [parentScript], {
+          cwd: repoRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        parentProc.stderr?.on("data", (chunk) => {
+          stderr += String(chunk);
+        });
+
+        const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+          const timer = setTimeout(() => {
+            rejectExit(new Error(`Simulated parent (${mode}) timed out. stderr=${stderr}`));
+          }, 12_000);
+          parentProc!.once("exit", (code) => {
+            clearTimeout(timer);
+            resolveExit(code);
+          });
+          parentProc!.once("error", (err) => {
+            clearTimeout(timer);
+            rejectExit(err);
+          });
+        });
+
+        expect(exitCode, `stderr=${stderr}`).toBe(0);
+        expect(existsSync(gcPidFile)).toBe(true);
+        expect(existsSync(shPidFile)).toBe(true);
+        gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+        shPid = Number(readFileSync(shPidFile, "utf8").trim());
+        expect(gcPid).toBeGreaterThan(0);
+        expect(shPid).toBeGreaterThan(0);
+
+        // Immediately after parent exits, both grandchild PID and process group (-pgid) must already be dead (ESRCH)
+        assertProcessDeadEsrch(gcPid);
+        assertProcessDeadEsrch(-shPid);
+      } finally {
+        if (parentProc && parentProc.exitCode === null) {
+          try {
+            parentProc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (gcPid > 0) {
+          try {
+            process.kill(gcPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        if (shPid > 0) {
+          try {
+            process.kill(-shPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 describe("Incomplete ACP Normalization (max_tokens / max_turn_requests)", () => {
@@ -1050,6 +1258,150 @@ describe("Sensitive Artifact Handling", () => {
       const chartTrunc = truncatedRes.artifacts.find((a) => a.filename === "chart.png");
       expect(reportTrunc?.sensitive).toBe(true);
       expect(chartTrunc?.sensitive).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("corrupted/truncated current-round disk manifest marks unclassified newFiles sensitive:true and blocks auto-delivery and model image loading", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-sens-corrupt-manifest-"));
+    try {
+      const beforeSnapshot = snapshotWorkspaceFiles(tempDir);
+      const runEpoch = Date.now() - 1000;
+      writeFileSync(join(tempDir, "report.pdf"), "pdf-secret", "utf8");
+      writeFileSync(join(tempDir, "chart.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      // Truncated manifest: chart.png was cut off before `"sensitive": true`
+      writeFileSync(
+        join(tempDir, "_hato_result.t_sens_corrupt.json"),
+        '{"ticket_id":"t_sens_corrupt","status":"done","artifacts":[{"path":"report.pdf","sensitive":true},{"path":"chart.png"',
+        "utf8",
+      );
+
+      const res = normalizeExternalCliResult({
+        ticketId: "t_sens_corrupt",
+        runEpoch,
+        workspaceDir: tempDir,
+        isHostRepo: false,
+        isSharedWorkspace: false,
+        beforeFilesSnapshot: beforeSnapshot,
+        exitCode: 0,
+        signal: null,
+        finalText: "Generated report.pdf and chart.png.",
+        stderrText: "",
+        stopReason: "end_turn",
+      });
+
+      const report = res.artifacts.find((a) => a.filename === "report.pdf");
+      const chart = res.artifacts.find((a) => a.filename === "chart.png");
+      expect(report?.sensitive).toBe(true);
+      expect(chart?.sensitive).toBe(true);
+      expect(res.caveats.some((c) => c.includes("损坏"))).toBe(true);
+
+      const safe = res.artifacts.filter((a) => !a.sensitive);
+      const partition = partitionTicketArtifacts({
+        artifacts: safe,
+        canAutoSend: true,
+        deliverFiles: true,
+      });
+      const images = await loadArtifactImagesForModel(safe);
+      expect(partition.autoDelivered).toEqual([]);
+      expect(partition.onDemand).toEqual([]);
+      expect(images).toEqual([]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("conflicting disk manifest and finalText JSON preserves sensitive:true in both directions and blocks auto-delivery and model image loading", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-sens-conflict-"));
+    try {
+      const runEpoch = Date.now() - 1000;
+      writeFileSync(join(tempDir, "report.pdf"), "pdf-secret", "utf8");
+      writeFileSync(join(tempDir, "chart.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      // Direction A: disk manifest (rejected due to status:"done" on hard failure) marks sensitive:true,
+      // while accepted finalText JSON (status:"failed") marks sensitive:false.
+      writeFileSync(
+        join(tempDir, "_hato_result.t_conflict_a.json"),
+        JSON.stringify({
+          ticket_id: "t_conflict_a",
+          status: "done",
+          narration_hint: "manifest done",
+          artifacts: [
+            { path: "report.pdf", sensitive: true },
+            { path: "chart.png", sensitive: true },
+          ],
+        }),
+        "utf8",
+      );
+      const resA = normalizeExternalCliResult({
+        ticketId: "t_conflict_a",
+        runEpoch,
+        workspaceDir: tempDir,
+        isHostRepo: false,
+        isSharedWorkspace: true,
+        exitCode: 1,
+        signal: null,
+        finalText: JSON.stringify({
+          ticket_id: "t_conflict_a",
+          status: "failed",
+          narration_hint: "failed cleanly",
+          artifacts: [
+            { path: "report.pdf", sensitive: false },
+            { path: "chart.png", sensitive: false },
+          ],
+        }),
+        stderrText: "",
+        stopReason: "end_turn",
+      });
+      expect(resA.status).toBe("failed");
+      expect(resA.artifacts.find((a) => a.filename === "report.pdf")?.sensitive).toBe(true);
+      expect(resA.artifacts.find((a) => a.filename === "chart.png")?.sensitive).toBe(true);
+      const safeA = resA.artifacts.filter((a) => !a.sensitive);
+      expect(partitionTicketArtifacts({ artifacts: safeA, canAutoSend: true, deliverFiles: true }).autoDelivered).toEqual([]);
+      expect(await loadArtifactImagesForModel(safeA)).toEqual([]);
+
+      // Direction B: accepted disk manifest (status:"done") marks sensitive:false,
+      // while finalText JSON marks sensitive:true.
+      writeFileSync(
+        join(tempDir, "_hato_result.t_conflict_b.json"),
+        JSON.stringify({
+          ticket_id: "t_conflict_b",
+          status: "done",
+          narration_hint: "manifest done",
+          artifacts: [
+            { path: "report.pdf", sensitive: false },
+            { path: "chart.png", sensitive: false },
+          ],
+        }),
+        "utf8",
+      );
+      const resB = normalizeExternalCliResult({
+        ticketId: "t_conflict_b",
+        runEpoch,
+        workspaceDir: tempDir,
+        isHostRepo: false,
+        isSharedWorkspace: true,
+        exitCode: 0,
+        signal: null,
+        finalText: JSON.stringify({
+          ticket_id: "t_conflict_b",
+          status: "done",
+          narration_hint: "final text",
+          artifacts: [
+            { path: "report.pdf", sensitive: true },
+            { path: "chart.png", sensitive: true },
+          ],
+        }),
+        stderrText: "",
+        stopReason: "end_turn",
+      });
+      expect(resB.status).toBe("done");
+      expect(resB.artifacts.find((a) => a.filename === "report.pdf")?.sensitive).toBe(true);
+      expect(resB.artifacts.find((a) => a.filename === "chart.png")?.sensitive).toBe(true);
+      const safeB = resB.artifacts.filter((a) => !a.sensitive);
+      expect(partitionTicketArtifacts({ artifacts: safeB, canAutoSend: true, deliverFiles: true }).autoDelivered).toEqual([]);
+      expect(await loadArtifactImagesForModel(safeB)).toEqual([]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
