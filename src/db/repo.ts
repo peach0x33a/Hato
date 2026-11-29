@@ -247,6 +247,28 @@ export class HatoRepository {
       .run();
   }
 
+  /**
+   * Update a specific raw_messages row with its actual delivered channel and platform message IDs.
+   * Preserves existing mapping untouched when no valid platformMsgIds are provided.
+   */
+  updateMessageDeliveryMapping(
+    messageId: string,
+    channel: ChannelName,
+    platformMsgIds: readonly string[],
+  ): void {
+    const cleaned = platformMsgIds.map((id) => id.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+
+    this.db
+      .update(rawMessages)
+      .set({
+        channel,
+        platformMsgId: cleaned.join(","),
+      })
+      .where(eq(rawMessages.id, messageId))
+      .run();
+  }
+
   getWorkingMemory(canonicalUserId: string): WorkingMemoryState {
     const row = this.db
       .select()

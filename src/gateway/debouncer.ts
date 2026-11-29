@@ -16,6 +16,7 @@ export type BatchFlushHandler = (batch: InboundBatch) => void | Promise<void>;
  */
 export class MessageDebouncer {
   private readonly buckets = new Map<string, PendingBucket>();
+  private readonly inFlight = new Set<Promise<void>>();
   private debounceMs: number;
   private readonly onFlush: BatchFlushHandler;
 
@@ -55,7 +56,7 @@ export class MessageDebouncer {
     }
 
     if (this.debounceMs === 0) {
-      void this.onFlush(mergeMessages([message]));
+      void this.triggerFlush(mergeMessages([message]));
       return;
     }
 
@@ -70,12 +71,26 @@ export class MessageDebouncer {
    */
   async flushNow(canonicalUserId?: string): Promise<void> {
     const keys = canonicalUserId ? [canonicalUserId] : [...this.buckets.keys()];
+    const flushes: Promise<void>[] = [];
     for (const key of keys) {
       const bucket = this.buckets.get(key);
       if (!bucket) continue;
       clearTimeout(bucket.timer);
       this.buckets.delete(key);
-      await this.onFlush(mergeMessages(bucket.messages));
+      flushes.push(this.triggerFlush(mergeMessages(bucket.messages)));
+    }
+    if (flushes.length > 0) {
+      await Promise.allSettled(flushes);
+    }
+  }
+
+  /**
+   * Wait for all currently in-flight flushed batches (including timer-triggered ones)
+   * to finish processing.
+   */
+  async waitForIdle(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
     }
   }
 
@@ -91,8 +106,21 @@ export class MessageDebouncer {
       const bucket = this.buckets.get(canonicalUserId);
       if (!bucket) return;
       this.buckets.delete(canonicalUserId);
-      void this.onFlush(mergeMessages(bucket.messages));
+      void this.triggerFlush(mergeMessages(bucket.messages));
     }, this.debounceMs);
+  }
+
+  private triggerFlush(batch: InboundBatch): Promise<void> {
+    const p = Promise.resolve()
+      .then(() => this.onFlush(batch))
+      .catch((err) => {
+        console.error("[debouncer] batch flush failed:", err);
+      })
+      .finally(() => {
+        this.inFlight.delete(p);
+      });
+    this.inFlight.add(p);
+    return p;
   }
 }
 

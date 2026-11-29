@@ -901,7 +901,7 @@ async function main(): Promise<void> {
   let webConsoleServer: WebConsoleServer | null = null;
 
   const debouncer = new MessageDebouncer(hatoConfig.gateway.debounce_ms, (batch) => {
-    void bus.emit({ type: "user_batch", batch });
+    return bus.emit({ type: "user_batch", batch });
   });
 
   let ensureTelegramStartedRef: (() => Promise<void>) | null = null;
@@ -2025,6 +2025,7 @@ async function main(): Promise<void> {
       if (!outbound) {
         return "no_outbound";
       }
+      let persistedMessageId: string | undefined;
       const bubbles = await personaRuntime.narrateBackgroundEvent({
         canonicalUserId,
         channel: outbound.channel,
@@ -2032,6 +2033,9 @@ async function main(): Promise<void> {
         promptInstruction: `[系统事件：现在到了主动关怀/跟进时间：${content}。请结合你们的聊天记忆，用自然、温暖、不生硬的日常口吻主动发消息关心或提醒用户（不要提“工单”“open_loop”“系统提醒”等词汇）。如果觉得此刻不适合打扰，输出 [NO_REPLY]。]`,
         fallbackToSummary: false,
         persistEvent: false,
+        onAssistantMessagePersisted: (id) => {
+          persistedMessageId = id;
+        },
       });
       if (bubbles.length === 0) {
         return "failed";
@@ -2040,6 +2044,7 @@ async function main(): Promise<void> {
       if (nonEmpty.length === 0) {
         return "no_reply";
       }
+      let deliveredChannel: ChannelName = outbound.channel;
       let sentIds: string[] | void;
       try {
         sentIds = await outbound.adapter.sendBubbles(
@@ -2056,20 +2061,18 @@ async function main(): Promise<void> {
           tgTargetId
         ) {
           logWarn("QQ", `proactive send failed, falling back to TG: ${summarizeError(err)}`);
+          deliveredChannel = "tg";
           sentIds = await tgAdapter.sendBubbles(
             tgTargetId,
             nonEmpty,
             hatoConfig.gateway.bubbles.delay_ms_range,
           );
-          if (Array.isArray(sentIds) && sentIds.length > 0) {
-            repo.updateLatestAssistantPlatformMsgId(canonicalUserId, "tg", sentIds);
-          }
-          return "sent";
+        } else {
+          throw err;
         }
-        throw err;
       }
-      if (Array.isArray(sentIds) && sentIds.length > 0) {
-        repo.updateLatestAssistantPlatformMsgId(canonicalUserId, outbound.channel, sentIds);
+      if (persistedMessageId && Array.isArray(sentIds) && sentIds.length > 0) {
+        repo.updateMessageDeliveryMapping(persistedMessageId, deliveredChannel, sentIds);
       }
       return "sent";
     },
@@ -2139,16 +2142,18 @@ async function main(): Promise<void> {
     clearInterval(updatePeriodicTimer);
     proactiveCareScheduler.dispose();
     scriptScheduler.dispose();
-    debouncer.dispose();
     compactionManager.dispose();
     memoryCurator.dispose();
+    await webConsoleServer?.stop();
+    await tgAdapter?.stop();
+    await qqAdapter?.stop();
+    await debouncer.flushNow();
+    await debouncer.waitForIdle();
+    debouncer.dispose();
     await ticketCoordinator.abortAll().catch(() => undefined);
     await browserRuntime.dispose();
     await markdownRenderer.dispose();
     await mcpPool.closeAll();
-    await webConsoleServer?.stop();
-    await tgAdapter?.stop();
-    await qqAdapter?.stop();
     proxyRouter.uninstallGlobalFetchHook();
     dbHandle.close();
     process.exit(0);

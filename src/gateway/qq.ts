@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -55,7 +56,7 @@ export interface QqAdapterDeps {
   appId: string;
   clientSecret: string;
   proxyRouter: ScopedProxyRouter;
-  onInboundMessage: (msg: InboundMessage) => void;
+  onInboundMessage: (msg: InboundMessage) => void | Promise<void>;
   onClaimHome?: (params: QqClaimHomeParams) => Promise<{ ok: boolean; reply: string }>;
   tokenUrl?: string;
 }
@@ -246,6 +247,8 @@ export class QqAdapter implements ChannelAdapter {
   private readonly deps: QqAdapterDeps;
   private readonly passiveState = new Map<string, PassiveReplyState>();
   private readonly msgSeqByMsgId = new Map<string, number>();
+  private readonly pendingMessageTasks = new Set<Promise<void>>();
+  private readonly inMessageHandlerAls = new AsyncLocalStorage<boolean>();
 
   private stopped = true;
   private ws: WebSocket | null = null;
@@ -318,6 +321,9 @@ export class QqAdapter implements ChannelAdapter {
     if (this.loopPromise) {
       await this.loopPromise.catch(() => undefined);
       this.loopPromise = null;
+    }
+    if (this.inMessageHandlerAls.getStore() !== true && this.pendingMessageTasks.size > 0) {
+      await Promise.allSettled([...this.pendingMessageTasks]);
     }
     logInfo("QQ", "QQ Official Bot gateway stopped");
   }
@@ -706,9 +712,15 @@ export class QqAdapter implements ChannelAdapter {
             return;
           }
           if (payload.t === "C2C_MESSAGE_CREATE") {
-            void this.handleC2CMessage(payload.d as QqC2CMessageEvent).catch((err) => {
-              logError("QQ", "failed to handle C2C_MESSAGE_CREATE", err);
-            });
+            const task = this.inMessageHandlerAls
+              .run(true, () => this.handleC2CMessage(payload.d as QqC2CMessageEvent))
+              .catch((err) => {
+                logError("QQ", "failed to handle C2C_MESSAGE_CREATE", err);
+              })
+              .finally(() => {
+                this.pendingMessageTasks.delete(task);
+              });
+            this.pendingMessageTasks.add(task);
           }
         }
       });
@@ -890,7 +902,7 @@ export class QqAdapter implements ChannelAdapter {
     );
 
     const tsMs = evt.timestamp ? Date.parse(evt.timestamp) || Date.now() : Date.now();
-    this.deps.onInboundMessage({
+    await this.deps.onInboundMessage({
       channel: "qq",
       platformUserId: userOpenId,
       platformMsgId: evt.id,

@@ -1942,6 +1942,7 @@ export class PersonaRuntime {
     fallbackMessage?: string;
     persistEvent?: boolean;
     sendPhotoToUser?: SendPhotoToUserFn;
+    onAssistantMessagePersisted?: (messageId: string) => void;
   }): Promise<string[]> {
     this.activeTurnOriginChannel = params.channel;
     const resolved = this.modelRegistry.resolveSlot("persona");
@@ -2092,13 +2093,14 @@ export class PersonaRuntime {
       }
       const fallbackText = (params.fallbackMessage ?? params.eventSummary).trim();
       if (fallbackText) {
-        this.repo.appendRawMessage({
+        const saved = this.repo.appendRawMessage({
           canonicalUserId: params.canonicalUserId,
           channel: params.channel,
           role: "assistant",
           content: fallbackText,
           createdAt: Date.now(),
         });
+        params.onAssistantMessagePersisted?.(saved.id);
       }
       this.refreshTranscriptFromDb();
       return fallbackText ? [fallbackText] : [];
@@ -2136,13 +2138,14 @@ export class PersonaRuntime {
       delimiter: this.hatoConfig.gateway.bubbles.delimiter,
     });
     if (persisted) {
-      this.repo.appendRawMessage({
+      const saved = this.repo.appendRawMessage({
         canonicalUserId: params.canonicalUserId,
         channel: params.channel,
         role: "assistant",
         content: persisted,
         createdAt: Date.now(),
       });
+      params.onAssistantMessagePersisted?.(saved.id);
     }
 
     const metrics = computeTurnMetrics({
