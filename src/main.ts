@@ -72,7 +72,7 @@ import { CompactionManager } from "./memory/compaction.js";
 import { MemoryCurator } from "./memory/curator.js";
 import { HindsightStore } from "./memory/hindsight.js";
 import { MemoryEchoStore } from "./memory/memoryecho.js";
-import type { MemoryStore } from "./memory/store.js";
+import { normalizeMemoryEndpointKey, type MemoryStore } from "./memory/store.js";
 import { PersonaRuntime, isNoReplyOutput } from "./persona/agent.js";
 import { NotebookService } from "./notebook/service.js";
 import { NotebookStore } from "./notebook/store.js";
@@ -2222,7 +2222,11 @@ function buildMemoryStore(
   const provider = resolveMemoryProvider(config);
   if (provider === "memoryecho") {
     const meConfig = resolveMemoryEchoConfig(config);
-    if (existing instanceof MemoryEchoStore) {
+    if (
+      existing instanceof MemoryEchoStore &&
+      normalizeMemoryEndpointKey(existing.endpointKey) ===
+        normalizeMemoryEndpointKey(meConfig.baseUrl)
+    ) {
       existing.updateConfig(meConfig);
       return existing;
     }
@@ -2230,7 +2234,11 @@ function buildMemoryStore(
   }
   if (provider === "hindsight") {
     const hsConfig = resolveHindsightConfig(config);
-    if (existing instanceof HindsightStore) {
+    if (
+      existing instanceof HindsightStore &&
+      normalizeMemoryEndpointKey(existing.endpointKey) ===
+        normalizeMemoryEndpointKey(hsConfig.baseUrl)
+    ) {
       existing.updateConfig(hsConfig);
       return existing;
     }
