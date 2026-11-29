@@ -72,7 +72,9 @@ export class HindsightStore implements MemoryStore {
       };
     }
 
-    const bankId = await this.resolveVaultId(canonicalUserId, input.bank, { createIfMissing: true });
+    const bankId =
+      input.vaultId?.trim() ||
+      (await this.resolveVaultId(canonicalUserId, input.bank, { createIfMissing: true }));
     if (!bankId) {
       return {
         ok: false,
@@ -225,7 +227,7 @@ export class HindsightStore implements MemoryStore {
 
   async erase(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; memoryIds: string[] },
+    params: { bank: MemorySyncBank; memoryIds: string[]; vaultId?: string | null },
   ): Promise<MemoryEraseResult> {
     if (!this.isConfigured()) {
       return {
@@ -239,7 +241,9 @@ export class HindsightStore implements MemoryStore {
       };
     }
 
-    const bankId = await this.resolveVaultId(canonicalUserId, params.bank, { createIfMissing: false });
+    const bankId =
+      params.vaultId?.trim() ||
+      (await this.resolveVaultId(canonicalUserId, params.bank, { createIfMissing: false }));
     if (!bankId) {
       return {
         ok: false,
@@ -267,7 +271,6 @@ export class HindsightStore implements MemoryStore {
       } else if (res.status === 404) {
         alreadyErased.push(id);
       } else {
-        missing.push(id);
         unmapped.push(id);
       }
     }

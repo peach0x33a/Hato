@@ -185,7 +185,11 @@ export class CompactionManager {
    */
   async runPreCompactDraft(canonicalUserId: string): Promise<boolean> {
     const state = this.repo.getWorkingMemory(canonicalUserId);
-    const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+    const hot = this.repo.getHotMessages(
+      canonicalUserId,
+      state.compactedUntilTs,
+      state.compactedUntilMsgId,
+    );
     if (hot.length < this.config.minMessagesToCompact) return false;
 
     const keepCount = Math.min(this.config.hotMessagesKeepAfterCompact, Math.max(1, hot.length - 1));
@@ -206,10 +210,15 @@ export class CompactionManager {
 
     return this.actorLock.run(canonicalUserId, async () => {
       const latestState = this.repo.getWorkingMemory(canonicalUserId);
-      const latestHot = this.repo.getHotMessages(canonicalUserId, latestState.compactedUntilTs);
+      const latestHot = this.repo.getHotMessages(
+        canonicalUserId,
+        latestState.compactedUntilTs,
+        latestState.compactedUntilMsgId,
+      );
       const latestLastHotMsgId = latestHot[latestHot.length - 1]?.id;
       if (
         latestState.compactedUntilTs !== state.compactedUntilTs ||
+        latestState.compactedUntilMsgId !== state.compactedUntilMsgId ||
         latestLastHotMsgId !== snapshotLastHotMsgId
       ) {
         return false;
@@ -256,7 +265,11 @@ export class CompactionManager {
         }
       }
       const state = this.repo.getWorkingMemory(canonicalUserId);
-      const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+      const hot = this.repo.getHotMessages(
+        canonicalUserId,
+        state.compactedUntilTs,
+        state.compactedUntilMsgId,
+      );
       if (hot.length === 0 && !state.summaryText.trim()) {
         return false;
       }
@@ -308,7 +321,11 @@ export class CompactionManager {
     nowMs = Date.now(),
   ): Promise<boolean> {
     const state = this.repo.getWorkingMemory(canonicalUserId);
-    const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+    const hot = this.repo.getHotMessages(
+      canonicalUserId,
+      state.compactedUntilTs,
+      state.compactedUntilMsgId,
+    );
     if (hot.length === 0 && !state.summaryText.trim()) {
       this.clearDeferredClear(canonicalUserId);
       return false;
@@ -400,7 +417,11 @@ export class CompactionManager {
       }
       for (const uid of userIds) {
         const state = this.repo.getWorkingMemory(uid);
-        const hot = this.repo.getHotMessages(uid, state.compactedUntilTs);
+        const hot = this.repo.getHotMessages(
+          uid,
+          state.compactedUntilTs,
+          state.compactedUntilMsgId,
+        );
         if (hot.length === 0 && !state.summaryText.trim()) continue;
         const lastAt =
           this.lastInteractionAt.get(uid) ??
@@ -474,7 +495,11 @@ export class CompactionManager {
   private async commitSlice(canonicalUserId: string, minTriggerLength: number): Promise<boolean> {
     const committedSlice = await this.actorLock.run(canonicalUserId, async () => {
       const state = this.repo.getWorkingMemory(canonicalUserId);
-      const hot = this.repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+      const hot = this.repo.getHotMessages(
+        canonicalUserId,
+        state.compactedUntilTs,
+        state.compactedUntilMsgId,
+      );
       if (hot.length < minTriggerLength) return null;
 
       const keepCount = Math.min(this.config.hotMessagesKeepAfterCompact, Math.max(1, hot.length - 1));
@@ -495,7 +520,10 @@ export class CompactionManager {
       }
 
       const latestState = this.repo.getWorkingMemory(canonicalUserId);
-      if (latestState.compactedUntilTs !== state.compactedUntilTs) {
+      if (
+        latestState.compactedUntilTs !== state.compactedUntilTs ||
+        latestState.compactedUntilMsgId !== state.compactedUntilMsgId
+      ) {
         return null;
       }
 

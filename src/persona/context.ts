@@ -121,7 +121,11 @@ export function buildStaticSystemPrompt(
  */
 export function hydrateTranscriptFromDb(repo: HatoRepository, canonicalUserId: string): AgentMessage[] {
   const state = repo.getWorkingMemory(canonicalUserId);
-  const hot = repo.getHotMessages(canonicalUserId, state.compactedUntilTs);
+  const hot = repo.getHotMessages(
+    canonicalUserId,
+    state.compactedUntilTs,
+    state.compactedUntilMsgId,
+  );
   const messages: AgentMessage[] = [];
 
   if (state.summaryText.trim().length > 0) {

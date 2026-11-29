@@ -330,17 +330,30 @@ export class HatoRepository {
 
   /**
    * Fetch all messages after the compaction watermark in chronological order.
+   * Uses composite cursor (createdAt, id) when `compactedUntilMsgId` is present
+   * (normal compaction), and strict `createdAt > compactedUntilTs` when null
+   * (initial state or `/new` reset boundary).
    */
-  getHotMessages(canonicalUserId: string, compactedUntilTs: number): RawMessageRecord[] {
+  getHotMessages(
+    canonicalUserId: string,
+    compactedUntilTs: number,
+    compactedUntilMsgId?: string | null,
+  ): RawMessageRecord[] {
+    const cursorFilter =
+      compactedUntilMsgId
+        ? or(
+            gt(rawMessages.createdAt, compactedUntilTs),
+            and(
+              eq(rawMessages.createdAt, compactedUntilTs),
+              gt(rawMessages.id, compactedUntilMsgId),
+            ),
+          )!
+        : gt(rawMessages.createdAt, compactedUntilTs);
+
     const rows = this.db
       .select()
       .from(rawMessages)
-      .where(
-        and(
-          eq(rawMessages.canonicalUserId, canonicalUserId),
-          gt(rawMessages.createdAt, compactedUntilTs),
-        ),
-      )
+      .where(and(eq(rawMessages.canonicalUserId, canonicalUserId), cursorFilter))
       .orderBy(asc(rawMessages.createdAt), asc(rawMessages.id))
       .all();
 
@@ -521,7 +534,11 @@ export class HatoRepository {
     resetAtMs = Date.now(),
   ): { clearedHotMessages: number; hadSummary: boolean; archivedSessionId: string | null } {
     const state = this.getWorkingMemory(canonicalUserId);
-    const hot = this.getHotMessages(canonicalUserId, state.compactedUntilTs);
+    const hot = this.getHotMessages(
+      canonicalUserId,
+      state.compactedUntilTs,
+      state.compactedUntilMsgId,
+    );
     const prevResetAt = this.getSessionResetAt(canonicalUserId) ?? 0;
     const lastAny = this.getLastAnyMessage(canonicalUserId);
     const lastTrace = this.getLatestTurnTrace(canonicalUserId);
@@ -594,7 +611,7 @@ export class HatoRepository {
       .update(workingMemoryBlocks)
       .set({
         summaryText: "",
-        compactedUntilMsgId: lastAny?.id ?? state.compactedUntilMsgId,
+        compactedUntilMsgId: null,
         compactedUntilTs: cutoffTs,
         draftSummary: null,
         draftUntilMsgId: null,
@@ -2008,31 +2025,57 @@ export class HatoRepository {
     limit = 30,
   ): MemorySyncRecordView[] {
     const needle = query.trim().toLowerCase();
-    if (!needle) return [];
-    const rows = this.db
-      .select()
-      .from(memorySyncRecords)
-      .where(
-        and(
-          eq(memorySyncRecords.canonicalUserId, canonicalUserId),
-          ne(memorySyncRecords.status, "erased"),
-        ),
-      )
-      .orderBy(desc(memorySyncRecords.createdAt))
-      .limit(500)
-      .all();
+    if (!needle || limit <= 0) return [];
 
+    const batchSize = 200;
     const matched: MemorySyncRecordView[] = [];
-    for (const row of rows) {
-      const view = toMemorySyncRecordView(row);
-      const hitContent = view.content.toLowerCase().includes(needle);
-      const hitExtId = (view.externalMemoryId ?? "").toLowerCase().includes(needle);
-      const hitSrcId = view.sourceMsgIds.some((id) => id.toLowerCase().includes(needle));
-      if (hitContent || hitExtId || hitSrcId) {
-        matched.push(view);
-        if (matched.length >= limit) break;
+    let cursorCreatedAt: number | null = null;
+    let cursorId: string | null = null;
+
+    while (matched.length < limit) {
+      const conditions: SQL[] = [
+        eq(memorySyncRecords.canonicalUserId, canonicalUserId),
+        ne(memorySyncRecords.status, "erased"),
+      ];
+      if (cursorCreatedAt !== null && cursorId !== null) {
+        conditions.push(
+          or(
+            lt(memorySyncRecords.createdAt, cursorCreatedAt),
+            and(
+              eq(memorySyncRecords.createdAt, cursorCreatedAt),
+              lt(memorySyncRecords.id, cursorId),
+            ),
+          )!,
+        );
       }
+
+      const rows = this.db
+        .select()
+        .from(memorySyncRecords)
+        .where(and(...conditions))
+        .orderBy(desc(memorySyncRecords.createdAt), desc(memorySyncRecords.id))
+        .limit(batchSize)
+        .all();
+
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        const view = toMemorySyncRecordView(row);
+        const hitContent = view.content.toLowerCase().includes(needle);
+        const hitExtId = (view.externalMemoryId ?? "").toLowerCase().includes(needle);
+        const hitSrcId = view.sourceMsgIds.some((id) => id.toLowerCase().includes(needle));
+        if (hitContent || hitExtId || hitSrcId) {
+          matched.push(view);
+          if (matched.length >= limit) break;
+        }
+      }
+
+      if (rows.length < batchSize) break;
+      const lastRow = rows[rows.length - 1]!;
+      cursorCreatedAt = lastRow.createdAt;
+      cursorId = lastRow.id;
     }
+
     return matched;
   }
 
@@ -2127,7 +2170,11 @@ export class HatoRepository {
     }
 
     const wm = this.getWorkingMemory(canonicalUserId);
-    const hotCount = this.getHotMessages(canonicalUserId, wm.compactedUntilTs).length;
+    const hotCount = this.getHotMessages(
+      canonicalUserId,
+      wm.compactedUntilTs,
+      wm.compactedUntilMsgId,
+    ).length;
 
     const ticketRows = this.listTickets(canonicalUserId, 500);
     let activeTickets = 0;

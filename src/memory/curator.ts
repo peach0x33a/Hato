@@ -2,7 +2,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import {
+  resolveHindsightConfig,
   resolveMemoryCuratorConfig,
+  resolveMemoryEchoConfig,
   type HatoConfig,
   type ResolvedMemoryCuratorConfig,
 } from "../config/app.js";
@@ -19,6 +21,8 @@ import { buildFailedTraceSteps, computeTurnMetrics, extractTraceSteps, formatLlm
 import { stripErrorInterruptionNotices } from "../persona/interruption.js";
 import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
 import { logInfo, logWarn, summarizeError } from "../utils/logger.js";
+import { HindsightStore } from "./hindsight.js";
+import { MemoryEchoStore } from "./memoryecho.js";
 import type { MemoryStore } from "./store.js";
 
 const DEFAULT_CURATOR_PROMPT = `You are Hato's neutral, asynchronous Memory Curator. Objectively extract facts worth retaining long-term from timestamped conversation logs and route them strictly into two isolated banks: persona (personal life, preferences, events) and tech (tech stack, environment, engineering habits), plus optional upcoming proactive care follow-ups (open_loops).
@@ -76,6 +80,7 @@ export interface ForgetRunSummary {
 export class MemoryCurator {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly userLocks = new Map<string, Promise<unknown>>();
+  private readonly providerStores = new Map<string, MemoryStore>();
   private curatorPrompt = DEFAULT_CURATOR_PROMPT;
 
   constructor(
@@ -84,16 +89,63 @@ export class MemoryCurator {
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private memoryStore: MemoryStore | null,
+    providerStores?: readonly MemoryStore[],
   ) {
+    if (providerStores) {
+      for (const store of providerStores) {
+        this.providerStores.set(store.providerName, store);
+      }
+    }
+    if (memoryStore) {
+      this.providerStores.set(memoryStore.providerName, memoryStore);
+    }
     this.reloadPrompt();
+  }
+
+  registerProviderStore(store: MemoryStore): void {
+    this.providerStores.set(store.providerName, store);
   }
 
   updateConfig(nextConfig: HatoConfig, nextStore?: MemoryStore | null): void {
     this.hatoConfig = nextConfig;
     if (nextStore !== undefined) {
       this.memoryStore = nextStore;
+      if (nextStore !== null) {
+        this.providerStores.set(nextStore.providerName, nextStore);
+      }
     }
     this.reloadPrompt();
+  }
+
+  private resolveStoreForProvider(provider: string): MemoryStore | null {
+    const normalized = provider.trim();
+    if (!normalized || normalized === "none") return null;
+
+    if (this.memoryStore && this.memoryStore.providerName === normalized) {
+      return this.memoryStore;
+    }
+
+    const registered = this.providerStores.get(normalized);
+    if (registered) {
+      if (registered instanceof MemoryEchoStore && this.hatoConfig.memory.memoryecho?.enabled === false) {
+        return null;
+      }
+      return registered;
+    }
+
+    if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
+      const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
+      const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
+      return fallback.isConfigured() ? fallback : null;
+    }
+
+    if (normalized === "hindsight") {
+      const hsCfg = resolveHindsightConfig(this.hatoConfig);
+      const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
+      return fallback.isConfigured() ? fallback : null;
+    }
+
+    return null;
   }
 
   reloadPrompt(): void {
@@ -244,16 +296,6 @@ export class MemoryCurator {
       return emptyForgetSummary();
     }
 
-    const byBank: Record<"persona" | "tech", MemorySyncRecordView[]> = {
-      persona: [],
-      tech: [],
-    };
-    for (const rec of matches) {
-      if (rec.bank === "persona" || rec.bank === "tech") {
-        byBank[rec.bank].push(rec);
-      }
-    }
-
     const summary: ForgetRunSummary = {
       matchedCount: matches.length,
       erasedLocalCount: 0,
@@ -267,47 +309,89 @@ export class MemoryCurator {
     };
 
     const localIdsToErase: string[] = [];
+    const syncedMissingExternalId: MemorySyncRecordView[] = [];
+    const groups = new Map<
+      string,
+      { provider: string; bank: "persona" | "tech"; vaultId: string | null; records: MemorySyncRecordView[] }
+    >();
 
-    for (const bank of ["persona", "tech"] as const) {
-      const records = byBank[bank];
-      if (records.length === 0) continue;
-
-      const withoutRemoteId = records.filter((r) => !r.externalMemoryId);
-      for (const r of withoutRemoteId) {
-        localIdsToErase.push(r.id);
-      }
-
-      const withRemote = records.filter((r) => Boolean(r.externalMemoryId));
-      if (withRemote.length === 0) continue;
-
-      if (!this.memoryStore || !this.memoryStore.isConfigured()) {
-        summary.failedCount += withRemote.length;
-        summary.errors.push(`记忆提供商当前未启用，无法从远程 ${bank} 库删除 ${withRemote.length} 条记录`);
+    for (const rec of matches) {
+      if (rec.bank !== "persona" && rec.bank !== "tech") continue;
+      if (!rec.externalMemoryId) {
+        if (rec.status === "synced") {
+          syncedMissingExternalId.push(rec);
+          summary.unmappedCount++;
+        }
+        localIdsToErase.push(rec.id);
         continue;
       }
 
-      const remoteIds = withRemote.map((r) => r.externalMemoryId!);
-      const eraseRes = await this.memoryStore.erase(canonicalUserId, {
-        bank,
+      const provider = rec.provider?.trim() || "memoryecho";
+      const vaultId = rec.vaultId?.trim() || null;
+      const key = `${provider}\0${rec.bank}\0${vaultId ?? ""}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { provider, bank: rec.bank, vaultId, records: [] };
+        groups.set(key, group);
+      }
+      group.records.push(rec);
+    }
+
+    if (syncedMissingExternalId.length > 0) {
+      summary.errors.push(
+        `有 ${syncedMissingExternalId.length} 条已同步记录缺少 externalMemoryId，无法定位远程记忆进行删除（已清理本地台账）`,
+      );
+    }
+
+    for (const group of groups.values()) {
+      const store = this.resolveStoreForProvider(group.provider);
+      if (!store || !store.isConfigured()) {
+        summary.failedCount += group.records.length;
+        const vaultLabel = group.vaultId ? ` (vault=${group.vaultId})` : "";
+        summary.errors.push(
+          `原记忆提供商 ${group.provider}${vaultLabel} 当前未启用或未配置，无法从远程 ${group.bank} 库删除 ${group.records.length} 条记录，请恢复原配置后重试`,
+        );
+        continue;
+      }
+
+      const remoteIds = group.records.map((r) => r.externalMemoryId!);
+      const eraseRes = await store.erase(canonicalUserId, {
+        bank: group.bank,
+        vaultId: group.vaultId,
         memoryIds: remoteIds,
       });
 
-      if (!eraseRes.ok) {
-        summary.failedCount += withRemote.length;
-        summary.errors.push(eraseRes.errorMessage ?? `远程 ${bank} 库删除失败`);
-        continue;
+      const erasedSet = new Set(eraseRes.erased);
+      const alreadyErasedSet = new Set(eraseRes.alreadyErased);
+      const missingSet = new Set(eraseRes.missing);
+      const unmappedSet = new Set(eraseRes.unmapped);
+
+      let groupHadError = false;
+      for (const rec of group.records) {
+        const extId = rec.externalMemoryId!;
+        if (erasedSet.has(extId)) {
+          summary.erasedRemoteCount++;
+          localIdsToErase.push(rec.id);
+        } else if (alreadyErasedSet.has(extId)) {
+          summary.alreadyErasedCount++;
+          localIdsToErase.push(rec.id);
+        } else if (missingSet.has(extId) && !unmappedSet.has(extId)) {
+          summary.missingRemoteCount++;
+          localIdsToErase.push(rec.id);
+        } else if (unmappedSet.has(extId)) {
+          summary.unmappedCount++;
+          summary.failedCount++;
+          groupHadError = true;
+        } else {
+          summary.failedCount++;
+          groupHadError = true;
+        }
       }
 
-      summary.erasedRemoteCount += eraseRes.erased.length;
-      summary.alreadyErasedCount += eraseRes.alreadyErased.length;
-      summary.missingRemoteCount += eraseRes.missing.length;
-      summary.unmappedCount += eraseRes.unmapped.length;
-
-      const unmappedSet = new Set(eraseRes.unmapped);
-      for (const rec of withRemote) {
-        if (!unmappedSet.has(rec.externalMemoryId!)) {
-          localIdsToErase.push(rec.id);
-        }
+      if (!eraseRes.ok || groupHadError) {
+        summary.errors.push(
+          eraseRes.errorMessage ?? `远程 ${group.provider}/${group.bank} 库删除失败`,
+        );
       }
     }
 
@@ -353,7 +437,8 @@ export class MemoryCurator {
     opts: { maxCreatedAt?: number; maxMsgId?: string; includeDeniedRetries: boolean },
   ): Promise<RetainRunSummary> {
     const summary = emptySummary();
-    if (!this.memoryStore || !this.memoryStore.isConfigured()) {
+    const activeStore = this.memoryStore;
+    if (!activeStore || !activeStore.isConfigured()) {
       return summary;
     }
 
@@ -410,7 +495,8 @@ export class MemoryCurator {
           const formatted = formatDistilledMemory(item, fallbackStamp);
           summary.extractedCount++;
 
-          const res = await this.memoryStore!.retain(canonicalUserId, {
+          const storeForItem = activeStore;
+          const res = await storeForItem.retain(canonicalUserId, {
             bank,
             role: "user",
             content: formatted,
@@ -418,7 +504,7 @@ export class MemoryCurator {
 
           this.repo.insertMemorySyncRecord({
             canonicalUserId,
-            provider: this.memoryStore!.providerName,
+            provider: storeForItem.providerName,
             bank,
             vaultId: res.vaultId ?? null,
             sourceMsgIds,
@@ -497,18 +583,22 @@ export class MemoryCurator {
       lastErrorMessage: undefined as string | undefined,
     };
 
-    if (!this.memoryStore || !this.memoryStore.isConfigured()) return out;
-
     const retryables = this.repo.listRetryableMemorySyncRecords(canonicalUserId, {
       includeDenied,
       limit: 40,
     });
     for (const rec of retryables) {
+      const targetStore = this.resolveStoreForProvider(rec.provider);
+      if (!targetStore || !targetStore.isConfigured()) {
+        continue;
+      }
+
       out.retriedCount++;
-      const res = await this.memoryStore.retain(canonicalUserId, {
+      const res = await targetStore.retain(canonicalUserId, {
         bank: rec.bank,
         role: "user",
         content: rec.content,
+        vaultId: rec.vaultId ?? undefined,
       });
 
       this.repo.updateMemorySyncRecord(rec.id, {

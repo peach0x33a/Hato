@@ -6,6 +6,7 @@ export interface MemoryRetainInput {
   bank: MemorySyncBank;
   role: MemoryRetainRole;
   content: string;
+  vaultId?: string | null;
 }
 
 export interface MemoryRetainResult {
@@ -86,7 +87,7 @@ export interface MemoryStore {
   ): Promise<MemoryRecallResult>;
   erase(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; memoryIds: string[] },
+    params: { bank: MemorySyncBank; memoryIds: string[]; vaultId?: string | null },
   ): Promise<MemoryEraseResult>;
   listVaults?(): Promise<MemoryVaultInfo[]>;
   getUsage?(): Promise<MemoryUsageSummary | null>;

@@ -161,6 +161,7 @@ export class PersonaRuntime {
   private readonly pendingSupersededImages = new Map<string, ImageContent[]>();
   private reloadHandler: (() => Promise<void>) | null = null;
   private syncedCompactedUntilTs = 0;
+  private syncedCompactedUntilMsgId: string | null = null;
   private pendingTranscriptRefresh = false;
   private pendingToolSync = false;
   private turnPendingExecutedEvents: RawMessageRecord[] = [];
@@ -315,7 +316,9 @@ export class PersonaRuntime {
     const tools = this.allTools;
 
     const initialHistory = hydrateTranscriptFromDb(this.repo, canonicalUserId);
-    this.syncedCompactedUntilTs = this.repo.getWorkingMemory(canonicalUserId).compactedUntilTs;
+    const initialWm = this.repo.getWorkingMemory(canonicalUserId);
+    this.syncedCompactedUntilTs = initialWm.compactedUntilTs;
+    this.syncedCompactedUntilMsgId = initialWm.compactedUntilMsgId;
 
     this.agent = new Agent({
       initialState: {
@@ -756,7 +759,9 @@ export class PersonaRuntime {
     );
     const history = hydrateTranscriptFromDb(this.repo, canonicalUserId);
     this.agent.state.messages = leadingSystem ? [leadingSystem, ...history] : history;
-    this.syncedCompactedUntilTs = this.repo.getWorkingMemory(canonicalUserId).compactedUntilTs;
+    const wm = this.repo.getWorkingMemory(canonicalUserId);
+    this.syncedCompactedUntilTs = wm.compactedUntilTs;
+    this.syncedCompactedUntilMsgId = wm.compactedUntilMsgId;
     this.pendingTranscriptRefresh = false;
     this.lastCompletedEphemeralTail = null;
     this.sessionInjectedMemoryIds.clear();
@@ -764,7 +769,10 @@ export class PersonaRuntime {
 
   private syncTranscriptIfDrifted(canonicalUserId: string): void {
     const wm = this.repo.getWorkingMemory(canonicalUserId);
-    if (wm.compactedUntilTs !== this.syncedCompactedUntilTs) {
+    if (
+      wm.compactedUntilTs !== this.syncedCompactedUntilTs ||
+      wm.compactedUntilMsgId !== this.syncedCompactedUntilMsgId
+    ) {
       this.refreshTranscriptFromDb();
     }
   }
@@ -1775,6 +1783,7 @@ export class PersonaRuntime {
         channel: batch.originChannel,
         minCreatedAt: savedUserMsg.createdAt + 1,
         compactedUntilTs: wmState.compactedUntilTs,
+        compactedUntilMsgId: wmState.compactedUntilMsgId,
         sentParts: [...preReplyState.sentBubbles, ...sentMediaNotes],
         err: turnFailure,
       });
@@ -1897,6 +1906,7 @@ export class PersonaRuntime {
     channel: InboundBatch["originChannel"];
     minCreatedAt: number;
     compactedUntilTs: number;
+    compactedUntilMsgId: string | null;
     sentParts: string[];
     err: unknown;
   }): void {
@@ -1914,7 +1924,12 @@ export class PersonaRuntime {
         if (msg.role === "user") {
           continue;
         }
-        if (msg.role === "assistant" && msg.createdAt > params.compactedUntilTs) {
+        const isAfterCursor =
+          msg.createdAt > params.compactedUntilTs ||
+          (params.compactedUntilMsgId !== null &&
+            msg.createdAt === params.compactedUntilTs &&
+            msg.id > params.compactedUntilMsgId);
+        if (msg.role === "assistant" && isAfterCursor) {
           const parsed = parsePureErrorInterruptionNotice(msg.content);
           if (parsed) {
             this.repo.updateRawMessage(msg.id, {

@@ -105,25 +105,27 @@ export class MemoryEchoStore implements MemoryStore {
       return { ok: false, status: "error", errorMessage: "写入内容不能为空" };
     }
 
-    let vaultId: string | null = null;
-    try {
-      vaultId = await this.resolveVaultId(canonicalUserId, input.bank, {
-        createIfMissing: this.config.autoCreateVaults,
-      });
-    } catch (err) {
-      if (err instanceof MemoryEchoBillingError) {
+    let vaultId: string | null = input.vaultId?.trim() || null;
+    if (!vaultId) {
+      try {
+        vaultId = await this.resolveVaultId(canonicalUserId, input.bank, {
+          createIfMissing: this.config.autoCreateVaults,
+        });
+      } catch (err) {
+        if (err instanceof MemoryEchoBillingError) {
+          return {
+            ok: false,
+            status: "denied",
+            errorCode: err.errorCode,
+            errorMessage: err.message,
+          };
+        }
         return {
           ok: false,
-          status: "denied",
-          errorCode: err.errorCode,
-          errorMessage: err.message,
+          status: "error",
+          errorMessage: err instanceof Error ? err.message : String(err),
         };
       }
-      return {
-        ok: false,
-        status: "error",
-        errorMessage: err instanceof Error ? err.message : String(err),
-      };
     }
 
     if (!vaultId) {
@@ -276,7 +278,7 @@ export class MemoryEchoStore implements MemoryStore {
 
   async erase(
     canonicalUserId: string,
-    params: { bank: MemorySyncBank; memoryIds: string[] },
+    params: { bank: MemorySyncBank; memoryIds: string[]; vaultId?: string | null },
   ): Promise<MemoryEraseResult> {
     const cleanIds = [...new Set(params.memoryIds.map((id) => id.trim()).filter(Boolean))];
     if (cleanIds.length === 0) {
@@ -303,9 +305,11 @@ export class MemoryEchoStore implements MemoryStore {
       };
     }
 
-    const vaultId = await this.resolveVaultId(canonicalUserId, params.bank, {
-      createIfMissing: false,
-    });
+    const vaultId =
+      params.vaultId?.trim() ||
+      (await this.resolveVaultId(canonicalUserId, params.bank, {
+        createIfMissing: false,
+      }));
     if (!vaultId) {
       return {
         ok: false,

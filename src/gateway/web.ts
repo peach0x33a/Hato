@@ -74,7 +74,7 @@ export class WebChatGateway {
       const wm = repo.getWorkingMemory(uid);
       summaryText = wm.summaryText;
       compactedUntilTs = wm.compactedUntilTs;
-      rawMessages = repo.getHotMessages(uid, wm.compactedUntilTs);
+      rawMessages = repo.getHotMessages(uid, wm.compactedUntilTs, wm.compactedUntilMsgId);
     }
 
     const visibleMessages = rawMessages.filter(
