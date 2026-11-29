@@ -124,10 +124,10 @@ export function formatLlmRetryNotice(notice: LlmRetryNotice): string {
 }
 
 export async function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return;
   if (signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
+  if (ms <= 0) return;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
@@ -139,6 +139,29 @@ export async function abortableSleep(ms: number, signal?: AbortSignal): Promise<
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw new DOMException("Aborted", "AbortError");
+  }
+  promise.catch(() => undefined);
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 function buildSyntheticErrorMessage(
@@ -229,48 +252,58 @@ export function streamSimpleWithRetry(
       let retryErrorSummary: string | null = null;
 
       try {
-        const inner = await createStream();
-        for await (const event of inner) {
-          if (event.type === "error") {
-            lastErrorMessage = event.error;
-            if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(event.error)) {
-              retryErrorSummary = summarizeError(event.error.errorMessage ?? "LLM transient error");
-              break;
+        const inner = await raceWithAbort(Promise.resolve(createStream()), options.signal);
+        const iter = inner[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            const step = await raceWithAbort(iter.next(), options.signal);
+            if (step.done) break;
+            const event = step.value;
+            if (event.type === "error") {
+              lastErrorMessage = event.error;
+              if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(event.error)) {
+                retryErrorSummary = summarizeError(event.error.errorMessage ?? "LLM transient error");
+                break;
+              }
+              if (event.reason !== "aborted" && !options.signal?.aborted) {
+                logError(
+                  "LLM",
+                  `${formatLlmFailureContext(options.slot, options.model)} failed: ${summarizeError(
+                    event.error.errorMessage ?? "LLM error",
+                  )}`,
+                );
+              }
+              for (const b of buffered) outer.push(b);
+              outer.push(event);
+              outer.end();
+              return;
             }
-            if (event.reason !== "aborted" && !options.signal?.aborted) {
-              logError(
-                "LLM",
-                `${formatLlmFailureContext(options.slot, options.model)} failed: ${summarizeError(
-                  event.error.errorMessage ?? "LLM error",
-                )}`,
-              );
+
+            if (event.type === "done") {
+              for (const b of buffered) outer.push(b);
+              outer.push(event);
+              outer.end();
+              return;
             }
-            for (const b of buffered) outer.push(b);
-            outer.push(event);
-            outer.end();
-            return;
-          }
 
-          if (event.type === "done") {
-            for (const b of buffered) outer.push(b);
-            outer.push(event);
-            outer.end();
-            return;
-          }
-
-          const isDeltaEvent =
-            event.type === "text_delta" ||
-            event.type === "thinking_delta" ||
-            event.type === "toolcall_delta";
-          if (isDeltaEvent && event.delta.length > 0) {
-            if (!firstDeltaReported) {
-              firstDeltaReported = true;
-              options.onFirstDelta?.();
+            const isDeltaEvent =
+              event.type === "text_delta" ||
+              event.type === "thinking_delta" ||
+              event.type === "toolcall_delta";
+            if (isDeltaEvent && event.delta.length > 0) {
+              if (!firstDeltaReported) {
+                firstDeltaReported = true;
+                options.onFirstDelta?.();
+              }
+              options.onAttemptDelta?.({ attempt, event });
             }
-            options.onAttemptDelta?.({ attempt, event });
-          }
 
-          buffered.push(event);
+            buffered.push(event);
+          }
+        } finally {
+          if (options.signal?.aborted) {
+            void iter.return?.().catch(() => undefined);
+          }
         }
 
         if (retryErrorSummary === null) {
@@ -342,7 +375,7 @@ export function streamSimpleWithRetry(
       }
 
       try {
-        await sleep(delayMs, options.signal);
+        await raceWithAbort(sleep(delayMs, options.signal), options.signal);
       } catch {
         const abortedMsg = lastErrorMessage
           ? { ...lastErrorMessage, stopReason: "aborted" as const, errorMessage: "Request was aborted" }

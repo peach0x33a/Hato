@@ -1524,18 +1524,45 @@ export class PersonaRuntime {
     const recallCfg = resolveMemoryRecallConfig(this.hatoConfig);
     if (
       !turnState.abortedForSupersede &&
+      !options?.signal?.aborted &&
       !options?.shouldSuppressSend?.() &&
       (recallCfg.mode === "auto" || recallCfg.mode === "hybrid") &&
       this.memoryStore?.isConfigured() &&
       shouldAutoRecall(batch.combinedText, recallCfg.minQueryChars)
     ) {
       try {
-        const recallRes = await this.memoryStore.recall(canonicalUserId, {
+        const recallSignal = options?.signal;
+        const recallPromise = this.memoryStore.recall(canonicalUserId, {
           bank: "persona",
           query: batch.combinedText,
           limit: recallCfg.maxResults,
+          ...(recallSignal ? { signal: recallSignal } : {}),
         });
-        if (!recallRes.ok && recallRes.errorCode) {
+        let recallRes: Awaited<typeof recallPromise> | null = null;
+        if (recallSignal) {
+          recallPromise.catch(() => undefined);
+          let onAbort: (() => void) | undefined;
+          recallRes = await Promise.race([
+            recallPromise,
+            new Promise<null>((resolve) => {
+              if (recallSignal.aborted) {
+                resolve(null);
+                return;
+              }
+              onAbort = () => resolve(null);
+              recallSignal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ]).finally(() => {
+            if (onAbort) {
+              recallSignal.removeEventListener("abort", onAbort);
+            }
+          });
+        } else {
+          recallRes = await recallPromise;
+        }
+        if (recallSignal?.aborted || !recallRes) {
+          // Aborted during recall; do not mutate turn recall state.
+        } else if (!recallRes.ok && recallRes.errorCode) {
           logWarn("MEMORY", `auto recall denied (${recallRes.errorCode}): ${recallRes.errorMessage ?? ""}`);
         } else if (recallRes.items.length > 0) {
           const freshItems: MemoryRecallItem[] = [];
@@ -1550,10 +1577,12 @@ export class PersonaRuntime {
           this.activeTurnRecalledMemories = freshItems;
         }
       } catch (err) {
-        logWarn(
-          "MEMORY",
-          `auto recall exception: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        if (!options?.signal?.aborted) {
+          logWarn(
+            "MEMORY",
+            `auto recall exception: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     }
 

@@ -303,10 +303,15 @@ export class TicketCoordinator {
       return { id: t.id, briefTitle: t.briefTitle, question };
     });
 
+    if (signal?.aborted) {
+      return { handledByTicket: false };
+    }
+
     const classifyPromise = this.deps.router.classifyNeedsInputReply({
       canonicalUserId: batch.canonicalUserId,
       latestUserText: batch.combinedText,
       needsInputTickets: parsedQuestions,
+      signal,
     });
     let decision: Awaited<typeof classifyPromise> | null;
     if (signal) {

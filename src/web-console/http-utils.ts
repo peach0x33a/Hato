@@ -188,18 +188,72 @@ export function maskSecretPreview(secret: string): string {
   return `${clean.slice(0, 4)}***${clean.slice(-4)}`;
 }
 
-export async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = chunk as Buffer;
-    total += buf.byteLength;
-    if (total > MAX_JSON_BODY_BYTES) {
-      throw new HttpStatusError(413, "Request body exceeds 16MB limit");
-    }
-    chunks.push(buf);
+export async function readJsonBody(
+  req: IncomingMessage,
+  options?: { signal?: AbortSignal },
+): Promise<unknown> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+
+  const raw = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.byteLength;
+      if (total > MAX_JSON_BODY_BYTES) {
+        fail(new HttpStatusError(413, "Request body exceeds 16MB limit"));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString("utf8").trim());
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    const onClose = () => {
+      fail(new DOMException("Aborted", "AbortError"));
+    };
+
+    const onAbort = () => {
+      req.pause();
+      fail(new DOMException("Aborted", "AbortError"));
+    };
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
   if (!raw) return {};
   try {
     return JSON.parse(raw);

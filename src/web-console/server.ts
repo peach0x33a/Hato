@@ -219,6 +219,7 @@ export class WebConsoleServer {
   >();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private stopping = false;
+  private stopped = false;
   private readonly webTurnContext = new AsyncLocalStorage<WebTurnEntry>();
   private readonly parsedBodyCache = new WeakMap<IncomingMessage, unknown>();
   private readonly chatEventClients = new Set<ServerResponse>();
@@ -281,123 +282,173 @@ export class WebConsoleServer {
         const personaRuntime = deps.getPersonaRuntime();
         const actorLock = deps.getActorLock();
         const ticketCoordinator = deps.getTicketCoordinator?.();
+        const signal = turnEntry?.abortController.signal;
+        const safeEmit = (payload: Record<string, unknown>) => {
+          if (this.stopped) return;
+          emit(payload);
+        };
 
         compactionManager.markTurnStarted(uid);
-        await actorLock.run(uid, async () => {
+        let lockAcquired = false;
+        let lockWaitAborted = false;
+        let onAbortWhileWaiting: (() => void) | undefined;
+
+        const lockPromise = actorLock.run(uid, async () => {
+          lockAcquired = true;
+          if (lockWaitAborted || this.stopped || turnEntry?.cancelled || signal?.aborted) {
+            if (turnEntry) turnEntry.status = "cancelled";
+            if (!lockWaitAborted) {
+              safeEmit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
+            }
+            return;
+          }
           try {
-          if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
-            if (turnEntry) turnEntry.status = "cancelled";
-            emit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
-            return;
-          }
-          if (turnEntry) {
-            turnEntry.status = "running";
-          }
+            if (turnEntry) {
+              turnEntry.status = "running";
+            }
 
-          if (deps.tryHandleConfirmText) {
-            const confirmRes = await deps
-              .tryHandleConfirmText(uid, batch.combinedText)
-              .catch(() => ({ handled: false as const }));
-            if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
-              if (turnEntry) turnEntry.status = "cancelled";
-              emit({ type: "aborted", turnId: turnEntry?.turnId });
-              return;
-            }
-            if (confirmRes.handled) {
-              emit({
-                type: "assistant_bubbles",
-                bubbles: [confirmRes.reply || "已处理确认操作。"],
-              });
-              return;
-            }
-          }
-
-          if (ticketCoordinator) {
-            const routed = await ticketCoordinator
-              .tryRouteInboundToTicket(batch, {
-                signal: turnEntry?.abortController.signal,
-              })
-              .catch(() => ({ handledByTicket: false as const }));
-            if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
-              if (turnEntry) turnEntry.status = "cancelled";
-              emit({ type: "aborted", turnId: turnEntry?.turnId });
-              return;
-            }
-            if (routed.handledByTicket) {
-              personaRuntime.refreshTranscriptFromDb();
-              const ackBubbles = [`已收到补充说明，正在继续执行工单 ${routed.ticketId ?? ""}…`];
-              emit({ type: "assistant_bubbles", bubbles: ackBubbles });
-              return;
-            }
-          }
-
-          const output = await personaRuntime.handleUserBatch(batch, images, {
-            signal: turnEntry?.abortController.signal,
-            sendPhotoToUser: async (photo, caption) => {
-              const dataUrl = `data:image/png;base64,${photo.toString("base64")}`;
-              emit({ type: "photo", dataUrl, caption });
-            },
-            sendBubblesToUser: async (earlyBubbles) => {
-              if (earlyBubbles.length === 0) return;
-              for (const bubble of earlyBubbles) {
-                console.log(
-                  formatGatewayMessageLog({
-                    direction: "outbound",
-                    channel: "web",
-                    timeZone: deps.getConfig().owner.timezone,
-                    userSlug: uid,
-                    text: bubble,
-                  }),
-                );
+            if (deps.tryHandleConfirmText) {
+              const confirmRes = await deps
+                .tryHandleConfirmText(uid, batch.combinedText)
+                .catch(() => ({ handled: false as const }));
+              if (this.stopped || turnEntry?.cancelled || signal?.aborted) {
+                if (turnEntry) turnEntry.status = "cancelled";
+                safeEmit({ type: "aborted", turnId: turnEntry?.turnId });
+                return;
               }
-              emit({ type: "early_bubbles", bubbles: earlyBubbles });
-            },
-            onRetryNotice: async (noticeText) => {
-              emit({ type: "early_bubbles", bubbles: [noticeText] });
-            },
-          });
+              if (confirmRes.handled) {
+                safeEmit({
+                  type: "assistant_bubbles",
+                  bubbles: [confirmRes.reply || "已处理确认操作。"],
+                });
+                return;
+              }
+            }
 
-          if (output.abortedByStop || turnEntry?.cancelled) {
-            if (turnEntry) turnEntry.status = "cancelled";
-            emit({ type: "aborted", turnId: turnEntry?.turnId });
-            return;
-          }
-          if (turnEntry) {
-            turnEntry.status = "completed";
-          }
+            if (ticketCoordinator) {
+              const routed = await ticketCoordinator
+                .tryRouteInboundToTicket(batch, {
+                  signal,
+                })
+                .catch(() => ({ handledByTicket: false as const }));
+              if (this.stopped || turnEntry?.cancelled || signal?.aborted) {
+                if (turnEntry) turnEntry.status = "cancelled";
+                safeEmit({ type: "aborted", turnId: turnEntry?.turnId });
+                return;
+              }
+              if (routed.handledByTicket) {
+                if (!this.stopped) {
+                  personaRuntime.refreshTranscriptFromDb();
+                }
+                const ackBubbles = [`已收到补充说明，正在继续执行工单 ${routed.ticketId ?? ""}…`];
+                safeEmit({ type: "assistant_bubbles", bubbles: ackBubbles });
+                return;
+              }
+            }
 
-          for (const bubble of output.bubbles) {
-            console.log(
-              formatGatewayMessageLog({
-                direction: "outbound",
-                channel: "web",
-                timeZone: deps.getConfig().owner.timezone,
-                userSlug: uid,
-                text: bubble,
-              }),
-            );
-          }
+            const output = await personaRuntime.handleUserBatch(batch, images, {
+              signal,
+              sendPhotoToUser: async (photo, caption) => {
+                const dataUrl = `data:image/png;base64,${photo.toString("base64")}`;
+                safeEmit({ type: "photo", dataUrl, caption });
+              },
+              sendBubblesToUser: async (earlyBubbles) => {
+                if (earlyBubbles.length === 0 || this.stopped) return;
+                for (const bubble of earlyBubbles) {
+                  console.log(
+                    formatGatewayMessageLog({
+                      direction: "outbound",
+                      channel: "web",
+                      timeZone: deps.getConfig().owner.timezone,
+                      userSlug: uid,
+                      text: bubble,
+                    }),
+                  );
+                }
+                safeEmit({ type: "early_bubbles", bubbles: earlyBubbles });
+              },
+              onRetryNotice: async (noticeText) => {
+                safeEmit({ type: "early_bubbles", bubbles: [noticeText] });
+              },
+            });
 
-          emit({
-            type: "assistant_bubbles",
-            bubbles: output.bubbles,
-            telemetry: {
-              latencyMs: output.latencyMs,
-              ttftMs: output.ttftMs,
-              cacheHitRate: output.cacheHitRate,
-              tps: output.tps,
-              toolCalls: output.toolCalls,
-            },
-          });
+            if (this.stopped || output.abortedByStop || turnEntry?.cancelled) {
+              if (turnEntry) turnEntry.status = "cancelled";
+              safeEmit({ type: "aborted", turnId: turnEntry?.turnId });
+              return;
+            }
+            if (turnEntry) {
+              turnEntry.status = "completed";
+            }
 
-          deps.getMemoryCurator?.().recordInteraction(uid);
-          void actorLock.runDetached(() =>
-            compactionManager.checkHighWatermark(uid).catch(() => undefined),
-          );
+            for (const bubble of output.bubbles) {
+              console.log(
+                formatGatewayMessageLog({
+                  direction: "outbound",
+                  channel: "web",
+                  timeZone: deps.getConfig().owner.timezone,
+                  userSlug: uid,
+                  text: bubble,
+                }),
+              );
+            }
+
+            safeEmit({
+              type: "assistant_bubbles",
+              bubbles: output.bubbles,
+              telemetry: {
+                latencyMs: output.latencyMs,
+                ttftMs: output.ttftMs,
+                cacheHitRate: output.cacheHitRate,
+                tps: output.tps,
+                toolCalls: output.toolCalls,
+              },
+            });
+
+            if (!this.stopped) {
+              deps.getMemoryCurator?.().recordInteraction(uid);
+              void actorLock.runDetached(() => {
+                if (this.stopped) return Promise.resolve();
+                return compactionManager.checkHighWatermark(uid).catch(() => undefined);
+              });
+            }
           } finally {
-            compactionManager.recordInteraction(uid);
+            if (!this.stopped) {
+              compactionManager.recordInteraction(uid);
+            }
           }
         });
+
+        if (signal) {
+          lockPromise.catch(() => undefined);
+          await Promise.race([
+            lockPromise,
+            new Promise<void>((resolve) => {
+              if (signal.aborted && !lockAcquired) {
+                lockWaitAborted = true;
+                resolve();
+                return;
+              }
+              onAbortWhileWaiting = () => {
+                if (!lockAcquired) {
+                  lockWaitAborted = true;
+                  resolve();
+                }
+              };
+              signal.addEventListener("abort", onAbortWhileWaiting, { once: true });
+            }),
+          ]).finally(() => {
+            if (onAbortWhileWaiting) {
+              signal.removeEventListener("abort", onAbortWhileWaiting);
+            }
+          });
+          if (lockWaitAborted) {
+            if (turnEntry) turnEntry.status = "cancelled";
+            safeEmit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
+          }
+        } else {
+          await lockPromise;
+        }
       },
       readJsonBody: (req) => this.readCachedJsonBody(req),
       sendJson,
@@ -469,11 +520,14 @@ export class WebConsoleServer {
     res.end();
   }
 
-  private async readCachedJsonBody(req: IncomingMessage): Promise<unknown> {
+  private async readCachedJsonBody(
+    req: IncomingMessage,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown> {
     if (this.parsedBodyCache.has(req)) {
       return this.parsedBodyCache.get(req);
     }
-    const parsed = await readJsonBody(req);
+    const parsed = await readJsonBody(req, options);
     this.parsedBodyCache.set(req, parsed);
     return parsed;
   }
@@ -492,7 +546,20 @@ export class WebConsoleServer {
 
     const turnPromise = (async () => {
       try {
-        const body = (await this.readCachedJsonBody(req)) as { turnId?: unknown };
+        let body: { turnId?: unknown };
+        try {
+          body = (await this.readCachedJsonBody(req, {
+            signal: entry?.abortController.signal,
+          })) as { turnId?: unknown };
+        } catch (err) {
+          if (entry && (entry.cancelled || entry.abortController.signal.aborted)) {
+            entry.cancelled = true;
+            entry.status = "cancelled";
+            this.writeEarlyAbortedSse(res, entry.turnId);
+            return;
+          }
+          throw err;
+        }
         if (!entry) {
           const bodyTurnId =
             typeof body?.turnId === "string" && body.turnId.trim().length > 0
@@ -606,6 +673,7 @@ export class WebConsoleServer {
     if (!cfg.enabled) return null;
     if (this.server) return this.getAddress();
     this.stopping = false;
+    this.stopped = false;
     this.modelsDevRegistry.warmCache();
     if (!isLoopbackHost(cfg.host) && !getOptionalSecret(cfg.authTokenEnv)) {
       const msg = cfg.authTokenEnv
@@ -633,8 +701,9 @@ export class WebConsoleServer {
     return { host: cfg.host, port: this.boundPort };
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { drainTimeoutMs?: number }): Promise<{ drained: boolean }> {
     this.stopping = true;
+    const drainTimeoutMs = options?.drainTimeoutMs ?? 10_000;
     const srv = this.server;
     this.server = null;
     this.boundPort = null;
@@ -651,26 +720,46 @@ export class WebConsoleServer {
       }
     }
 
+    let drained = true;
     if (this.activeTurnPromises.size > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         Promise.allSettled([...this.activeTurnPromises]),
         new Promise<void>((resolveTimeout) => {
-          timer = setTimeout(resolveTimeout, 10_000);
+          timer = setTimeout(() => {
+            drained = false;
+            resolveTimeout();
+          }, drainTimeoutMs);
         }),
       ]).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
       });
+      if (!drained) {
+        logWarn(
+          "WEB",
+          `WebConsoleServer.stop() drain timed out after ${drainTimeoutMs}ms with ${this.activeTurnPromises.size} active turn(s); forcing close`,
+        );
+      }
     }
+
+    this.stopped = true;
 
     for (const client of this.chatEventClients) {
       if (!client.writableEnded) client.end();
     }
     this.chatEventClients.clear();
 
-    if (!srv) return;
+    if (!srv) return { drained };
     srv.closeAllConnections?.();
-    await closePromise;
+    if (drained) {
+      await closePromise;
+    } else {
+      await Promise.race([
+        closePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 200)),
+      ]);
+    }
+    return { drained };
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

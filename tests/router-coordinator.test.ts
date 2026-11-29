@@ -820,3 +820,182 @@ hindsight_llm = "faux-router-ttft/r1"
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("tryRouteInboundToTicket propagates AbortSignal into NeutralRouter.classifyNeedsInputReply, aborts in-flight stream and retry sleep, and does not claim ticket", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-router-abort-"));
+  const dbHandle = openDatabase(":memory:");
+  const repo = new HatoRepository(dbHandle.db);
+
+  try {
+    const hatoConfig = createDefaultHatoConfig({
+      timezone: "UTC",
+      userName: "Owner",
+      aiName: "Hato",
+      presetId: "custom",
+    });
+    repo.ensureOwner({
+      canonicalUserId: "owner",
+      tgUserId: "1",
+      qqOpenId: null,
+      timezone: "UTC",
+      proactiveChannel: "web",
+    });
+    const modelsTomlPath = join(tempDir, "models.toml");
+    writeFileSync(
+      modelsTomlPath,
+      `[slots]
+persona = "faux-router-abort/r1"
+router = "faux-router-abort/r1"
+curator = "faux-router-abort/r1"
+compactor = "faux-router-abort/r1"
+subagent = "faux-router-abort/r1"
+worker = "faux-router-abort/r1"
+hindsight_llm = "faux-router-abort/r1"
+
+[providers]
+`,
+      "utf8",
+    );
+    const fauxRouter = fauxProvider({
+      api: "hato-faux-router-abort",
+      provider: "faux-router-abort",
+      models: [{ id: "r1" }],
+    });
+    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+      extraProviders: [fauxRouter.provider],
+    });
+
+    const ticket = repo.createTicket({
+      id: "t_abort_1",
+      canonicalUserId: "owner",
+      status: "needs_input",
+      originChannel: "web",
+      originPlatformUserId: "owner",
+      briefTitle: "Need file path",
+      objective: "Ask user which file to inspect",
+      backend: "builtin-pi",
+      resultJson: JSON.stringify({ question: "Which file?" }),
+    });
+
+    // Case 1: Abort while stream is open
+    const capturedSignals: Array<AbortSignal | undefined> = [];
+    let openCalls = 0;
+    (
+      modelRegistry.models as unknown as {
+        streamSimple: (
+          m: unknown,
+          ctx: unknown,
+          opts?: { signal?: AbortSignal },
+        ) => ReturnType<typeof createAssistantMessageEventStream>;
+      }
+    ).streamSimple = (_m, _ctx, opts) => {
+      openCalls++;
+      capturedSignals.push(opts?.signal);
+      return createAssistantMessageEventStream();
+    };
+
+    const router = new NeutralRouter({
+      getHatoConfig: () => hatoConfig,
+      getMcpConfig: () => ({ mcpServers: {} }),
+      modelRegistry,
+      proxyRouter: new ScopedProxyRouter([]),
+      repo,
+    });
+    const coordinator = new TicketCoordinator({
+      getHatoConfig: () => hatoConfig,
+      repo,
+      router,
+      dispatcher: {} as WorkerDispatcher,
+      bus: { emit: () => {} } as never,
+    });
+
+    const ac1 = new AbortController();
+    setTimeout(() => ac1.abort(), 30);
+    const res1 = await coordinator.tryRouteInboundToTicket(
+      {
+        canonicalUserId: "owner",
+        originChannel: "web",
+        originPlatformUserId: "owner",
+        platformMsgIds: ["m1"],
+        latestPlatformMsgId: "m1",
+        combinedText: "use src/index.ts",
+        attachments: [],
+        firstTimestampMs: Date.now(),
+        lastTimestampMs: Date.now(),
+      },
+      { signal: ac1.signal },
+    );
+    assert.equal(res1.handledByTicket, false);
+    assert.equal(openCalls, 1);
+    assert.equal(capturedSignals[0]?.aborted, true);
+    assert.equal(repo.getTicket(ticket.id)?.status, "needs_input");
+
+    // Case 2: Abort during retry backoff sleep after transient 503
+    let retryCalls = 0;
+    const retrySignals: Array<AbortSignal | undefined> = [];
+    (
+      modelRegistry.models as unknown as {
+        streamSimple: (
+          m: unknown,
+          ctx: unknown,
+          opts?: { signal?: AbortSignal },
+        ) => ReturnType<typeof createAssistantMessageEventStream>;
+      }
+    ).streamSimple = (_m, _ctx, opts) => {
+      retryCalls++;
+      retrySignals.push(opts?.signal);
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        s.push({
+          type: "error",
+          reason: "error",
+          error: {
+            role: "assistant",
+            content: [],
+            api: "hato-faux-router-abort",
+            provider: "faux-router-abort",
+            model: "r1",
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "error",
+            errorMessage: "503 UNAVAILABLE",
+            timestamp: Date.now(),
+          },
+        });
+        s.end();
+      });
+      return s;
+    };
+
+    const ac2 = new AbortController();
+    setTimeout(() => ac2.abort(), 40);
+    const res2 = await coordinator.tryRouteInboundToTicket(
+      {
+        canonicalUserId: "owner",
+        originChannel: "web",
+        originPlatformUserId: "owner",
+        platformMsgIds: ["m2"],
+        latestPlatformMsgId: "m2",
+        combinedText: "use src/index.ts",
+        attachments: [],
+        firstTimestampMs: Date.now(),
+        lastTimestampMs: Date.now(),
+      },
+      { signal: ac2.signal },
+    );
+    assert.equal(res2.handledByTicket, false);
+    assert.equal(retryCalls, 1);
+    assert.equal(retrySignals[0]?.aborted, true);
+    assert.equal(repo.getTicket(ticket.id)?.status, "needs_input");
+  } finally {
+    delete process.env.FAUX_ROUTER_ABORT_KEY;
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

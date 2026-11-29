@@ -645,3 +645,59 @@ test("streamSimpleWithRetry emits live onFirstDelta/onAttemptDelta while paused 
   const committedToolEnds = events.filter((e) => e.type === "toolcall_end");
   assert.equal(committedToolEnds.length, 1);
 });
+
+test("streamSimpleWithRetry aborts immediately while inner stream is open and during retry sleep without incrementing retry count", async () => {
+  const openAc = new AbortController();
+  let openAttempts = 0;
+  const openStream = streamSimpleWithRetry(
+    () => {
+      openAttempts++;
+      const s = createAssistantMessageEventStream();
+      // Never ends on its own; relies on signal abort racing
+      return s;
+    },
+    {
+      signal: openAc.signal,
+      policy: { maxRetries: 3, initialDelayMs: 5000, jitter: false },
+    },
+  );
+  const startOpen = Date.now();
+  setTimeout(() => openAc.abort(), 25);
+  const openResult = await openStream.result();
+  assert.equal(openResult.stopReason, "aborted");
+  assert.equal(openAttempts, 1);
+  assert.ok(Date.now() - startOpen < 1000);
+
+  const sleepAc = new AbortController();
+  let sleepAttempts = 0;
+  let resets = 0;
+  const sleepStream = streamSimpleWithRetry(
+    () => {
+      sleepAttempts++;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        s.push({
+          type: "error",
+          reason: "error",
+          error: makeAssistantMessage({ stopReason: "error", errorMessage: "503 UNAVAILABLE" }),
+        });
+        s.end();
+      });
+      return s;
+    },
+    {
+      signal: sleepAc.signal,
+      policy: { maxRetries: 3, initialDelayMs: 5000, jitter: false },
+      onAttemptReset: () => {
+        resets++;
+        setTimeout(() => sleepAc.abort(), 20);
+      },
+    },
+  );
+  const startSleep = Date.now();
+  const sleepResult = await sleepStream.result();
+  assert.equal(sleepResult.stopReason, "aborted");
+  assert.equal(resets, 1);
+  assert.equal(sleepAttempts, 1);
+  assert.ok(Date.now() - startSleep < 1000);
+});

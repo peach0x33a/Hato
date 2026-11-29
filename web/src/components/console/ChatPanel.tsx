@@ -734,16 +734,14 @@ export function ChatPanel({
     void api
       .stopChatTurn(targetTurnId)
       .then((res) => {
-        if (stopFallbackTimerRef.current === fallbackTimer) {
-          window.clearTimeout(fallbackTimer);
-          stopFallbackTimerRef.current = null;
-        }
-        if (
-          res.stopped === false &&
-          activeTurnIdRef.current === targetTurnId &&
-          abortRef.current === targetController
-        ) {
-          targetController?.abort();
+        if (res.stopped === false) {
+          if (stopFallbackTimerRef.current === fallbackTimer) {
+            window.clearTimeout(fallbackTimer);
+            stopFallbackTimerRef.current = null;
+          }
+          if (activeTurnIdRef.current === targetTurnId && abortRef.current === targetController) {
+            targetController?.abort();
+          }
         }
       })
       .catch(() => {

@@ -180,8 +180,9 @@ export class NeutralRouter {
     canonicalUserId: string;
     latestUserText: string;
     needsInputTickets: ReadonlyArray<{ id: string; briefTitle: string; question?: string }>;
+    signal?: AbortSignal;
   }): Promise<InputClassifierDecision> {
-    if (params.needsInputTickets.length === 0) {
+    if (params.needsInputTickets.length === 0 || params.signal?.aborted) {
       return { route: "persona_chat" };
     }
 
@@ -202,6 +203,7 @@ export class NeutralRouter {
         DEFAULT_INPUT_CLASSIFIER_PROMPT,
         prompt,
         "input-router",
+        params.signal,
       );
       const parsed = extractJsonObject(rawText);
       if (parsed && Value.Check(InputClassifierDecisionSchema, parsed)) {
@@ -215,7 +217,9 @@ export class NeutralRouter {
         return { route: "persona_chat" };
       }
     } catch (err) {
-      logWarn("ROUTER", `Input classifier failed, routing to persona: ${summarizeError(err)}`);
+      if (!params.signal?.aborted) {
+        logWarn("ROUTER", `Input classifier failed, routing to persona: ${summarizeError(err)}`);
+      }
     }
 
     return { route: "persona_chat" };
@@ -226,6 +230,7 @@ export class NeutralRouter {
     systemPrompt: string,
     userPrompt: string,
     label: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     const cfg = this.deps.getHatoConfig();
     const resolved = this.deps.modelRegistry.resolveSlot("router");
@@ -267,11 +272,13 @@ export class NeutralRouter {
                   disableContinuation: true,
                   ...(supportsCustomFetchOption(resolved.model.api) ? { fetch: scopedFetch } : {}),
                   reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+                  ...(signal ? { signal } : {}),
                 },
               ),
             {
               model: resolved.model,
               slot: "ROUTER",
+              signal,
               onFirstDelta: () => {
                 if (firstDeltaPerf === null) {
                   firstDeltaPerf = performance.now();

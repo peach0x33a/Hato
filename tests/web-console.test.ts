@@ -2082,3 +2082,632 @@ hindsight_llm = "faux-provider/faux-persona-1"
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("WebConsoleServer aborts paused upload POST /api/chat/send immediately on /api/chat/stop and allows subsequent turns", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-paused-upload-"));
+  const envPath = join(tempDir, ".env");
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const staticDir = join(tempDir, "web-dist");
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(staticDir, "index.html"), "<html><body>Hato</body></html>", "utf8");
+
+  const tokenEnvName = "TEST_WEB_PAUSED_UPLOAD_TOKEN";
+  const secretToken = "paused-upload-token";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const currentConfig = createDefaultHatoConfig({
+    timezone: "UTC",
+    userName: "Owner",
+    aiName: "Hato",
+    presetId: "custom",
+  });
+  currentConfig.web.console.enabled = true;
+  currentConfig.web.console.host = "127.0.0.1";
+  currentConfig.web.console.port = 0;
+  currentConfig.web.console.auth_token_env = tokenEnvName;
+  writeHatoConfig(hatoTomlPath, currentConfig);
+
+  const dbHandle = openDatabase(":memory:");
+  const repo = new HatoRepository(dbHandle.db);
+  const modelsTomlPath = join(tempDir, "models.toml");
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const liveTraceTracker = new LiveTraceTracker();
+  const fakeBrowserRuntime = {
+    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    isPendingTakeover: () => false,
+    onEvent: () => () => {},
+  } as unknown as BrowserRuntime;
+
+  let personaCalls = 0;
+  const fakeRuntime = {
+    handleUserBatch: async (batch: { combinedText: string }) => {
+      personaCalls++;
+      return {
+        abortedByStop: false,
+        bubbles: [`reply:${batch.combinedText}`],
+        latencyMs: 5,
+        ttftMs: 2,
+        cacheHitRate: 0,
+        tps: 100,
+        toolCalls: [],
+      };
+    },
+  } as unknown as PersonaRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  try {
+    const addr = await server.start();
+    assert.ok(addr);
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+    const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+    const turnId = "turn-paused-upload-1";
+    const startMs = Date.now();
+    const pausedReq = http.request(
+      `${baseUrl}/api/chat/send`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          "X-Hato-Turn-Id": turnId,
+        },
+      },
+    );
+    const responsePromise = new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      pausedReq.on("response", (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () =>
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+        res.on("error", reject);
+      });
+      pausedReq.on("error", () => {
+        // Ignore socket close after response ends
+      });
+    });
+
+    // Write partial JSON body and pause indefinitely
+    pausedReq.write('{"text":"slow image upload","images":[{"data":"abc');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const stopRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopJson = (await stopRes.json()) as { ok: boolean; stopped: boolean };
+    assert.equal(stopJson.ok, true);
+    assert.equal(stopJson.stopped, true);
+
+    const abortedResp = await responsePromise;
+    assert.ok(Date.now() - startMs < 1000, "paused upload should abort well under 1s");
+    assert.equal(abortedResp.statusCode, 200);
+    const events = parseSseFrames(abortedResp.body);
+    assertCleanChatSse(events);
+    assert.equal(
+      events.some((e) => e.type === "aborted" && e.turnId === turnId),
+      true,
+    );
+    assert.equal(personaCalls, 0);
+    pausedReq.destroy();
+
+    // Subsequent turn succeeds cleanly
+    const nextRes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "next message", turnId: "turn-after-paused-upload" }),
+    });
+    assert.equal(nextRes.status, 200);
+    const nextEvents = parseSseFrames(await nextRes.text());
+    assertCleanChatSse(nextEvents);
+    assert.equal(personaCalls, 1);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer aborts queued turn waiting on actorLock immediately on /api/chat/stop", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-actor-lock-abort-"));
+  const envPath = join(tempDir, ".env");
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const staticDir = join(tempDir, "web-dist");
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(staticDir, "index.html"), "<html><body>Hato</body></html>", "utf8");
+
+  const tokenEnvName = "TEST_WEB_ACTOR_LOCK_ABORT_TOKEN";
+  const secretToken = "actor-lock-abort-token";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const currentConfig = createDefaultHatoConfig({
+    timezone: "UTC",
+    userName: "Owner",
+    aiName: "Hato",
+    presetId: "custom",
+  });
+  currentConfig.web.console.enabled = true;
+  currentConfig.web.console.host = "127.0.0.1";
+  currentConfig.web.console.port = 0;
+  currentConfig.web.console.auth_token_env = tokenEnvName;
+  writeHatoConfig(hatoTomlPath, currentConfig);
+
+  const dbHandle = openDatabase(":memory:");
+  const repo = new HatoRepository(dbHandle.db);
+  const modelsTomlPath = join(tempDir, "models.toml");
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const liveTraceTracker = new LiveTraceTracker();
+  const fakeBrowserRuntime = {
+    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    isPendingTakeover: () => false,
+    onEvent: () => () => {},
+  } as unknown as BrowserRuntime;
+
+  let releaseTurn1!: () => void;
+  const turn1Done = new Promise<void>((r) => {
+    releaseTurn1 = r;
+  });
+  let turn1Started!: () => void;
+  const waitTurn1Started = new Promise<void>((r) => {
+    turn1Started = r;
+  });
+  const handledTexts: string[] = [];
+
+  const fakeRuntime = {
+    handleUserBatch: async (batch: { combinedText: string }) => {
+      handledTexts.push(batch.combinedText);
+      if (batch.combinedText === "slow-turn-1") {
+        turn1Started();
+        await turn1Done;
+      }
+      return {
+        abortedByStop: false,
+        bubbles: [`ok:${batch.combinedText}`],
+        latencyMs: 5,
+        ttftMs: 2,
+        cacheHitRate: 0,
+        tps: 100,
+        toolCalls: [],
+      };
+    },
+  } as unknown as PersonaRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  try {
+    const addr = await server.start();
+    assert.ok(addr);
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+    const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+    const turn1Promise = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "slow-turn-1", turnId: "turn-lock-1" }),
+    });
+    await waitTurn1Started;
+
+    const startTurn2 = Date.now();
+    const turn2Promise = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json", "X-Hato-Turn-Id": "turn-lock-2" },
+      body: JSON.stringify({ text: "queued-turn-2", turnId: "turn-lock-2" }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const stopRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-lock-2" }),
+    });
+    assert.equal(stopRes.status, 200);
+
+    const turn2Res = await turn2Promise;
+    assert.ok(Date.now() - startTurn2 < 1000, "queued turn should abort without waiting for turn 1");
+    const turn2Events = parseSseFrames(await turn2Res.text());
+    assertCleanChatSse(turn2Events);
+    assert.equal(
+      turn2Events.some((e) => e.type === "aborted" && e.turnId === "turn-lock-2"),
+      true,
+    );
+
+    releaseTurn1();
+    const turn1Res = await turn1Promise;
+    const turn1Events = parseSseFrames(await turn1Res.text());
+    assertCleanChatSse(turn1Events);
+    assert.deepEqual(handledTexts, ["slow-turn-1"]);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer stop() aborts slow PersonaRuntime auto-recall cleanly and guards lingering callbacks after forced timeout", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-recall-shutdown-"));
+  const envPath = join(tempDir, ".env");
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const staticDir = join(tempDir, "web-dist");
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(staticDir, "index.html"), "<html><body>Hato</body></html>", "utf8");
+
+  const tokenEnvName = "TEST_WEB_RECALL_SHUTDOWN_TOKEN";
+  const secretToken = "recall-shutdown-token";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const currentConfig = createDefaultHatoConfig({
+    timezone: "UTC",
+    userName: "Owner",
+    aiName: "Hato",
+    presetId: "custom",
+  });
+  currentConfig.web.console.enabled = true;
+  currentConfig.web.console.host = "127.0.0.1";
+  currentConfig.web.console.port = 0;
+  const promptsDir = join(tempDir, "prompts");
+  mkdirSync(promptsDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  currentConfig.paths.prompts_dir = promptsDir;
+  currentConfig.web.console.auth_token_env = tokenEnvName;
+  currentConfig.memory = {
+    ...currentConfig.memory,
+    recall: {
+      enabled: true,
+      mode: "auto",
+      max_results: 5,
+      min_query_chars: 1,
+    },
+  };
+  writeHatoConfig(hatoTomlPath, currentConfig);
+
+  const dbHandle = openDatabase(":memory:");
+  const repo = new HatoRepository(dbHandle.db);
+  repo.ensureOwner({
+    canonicalUserId: "owner",
+    tgUserId: "1",
+    qqOpenId: null,
+    timezone: "UTC",
+    proactiveChannel: "web",
+  });
+  const modelsTomlPath = join(tempDir, "models.toml");
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-recall/p1"
+router = "faux-recall/p1"
+curator = "faux-recall/p1"
+compactor = "faux-recall/p1"
+subagent = "faux-recall/p1"
+worker = "faux-recall/p1"
+hindsight_llm = "faux-recall/p1"
+
+[providers]
+`,
+    "utf8",
+  );
+  const fauxRecall = fauxProvider({
+    api: "hato-faux-recall",
+    provider: "faux-recall",
+    models: [{ id: "p1" }],
+  });
+  fauxRecall.setResponses([fauxAssistantMessage("ok")]);
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    extraProviders: [fauxRecall.provider],
+  });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const liveTraceTracker = new LiveTraceTracker();
+  const fakeBrowserRuntime = {
+    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    isPendingTakeover: () => false,
+    onEvent: () => () => {},
+  } as unknown as BrowserRuntime;
+
+  let recallEntered!: () => void;
+  const waitRecallEntered = new Promise<void>((r) => {
+    recallEntered = r;
+  });
+  let observedRecallSignal: AbortSignal | undefined;
+  let cooperativeMode = true;
+  let releaseNonCooperative!: () => void;
+  const nonCooperativePromise = new Promise<void>((r) => {
+    releaseNonCooperative = r;
+  });
+
+  const mockMemoryStore = {
+    providerName: "mock-slow",
+    isConfigured: () => true,
+    resolveVaultId: async () => "v1",
+    retain: async () => ({ ok: true, id: "r1" }),
+    erase: async () => ({ ok: true, deleted: 0 }),
+    recall: async (_uid: string, params: { signal?: AbortSignal }) => {
+      observedRecallSignal = params.signal;
+      recallEntered();
+      if (cooperativeMode) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 15_000);
+          params.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      } else {
+        await nonCooperativePromise;
+      }
+      return { ok: true, items: [] };
+    },
+  };
+
+  const personaRuntime = new PersonaRuntime(
+    currentConfig,
+    modelRegistry,
+    proxyRouter,
+    repo,
+    undefined,
+    mockMemoryStore as never,
+    hatoTomlPath,
+  );
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => personaRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  try {
+    // 1. Cooperative slow auto-recall aborts promptly and drains cleanly
+    const addr1 = await server.start();
+    assert.ok(addr1);
+    const baseUrl1 = `http://${addr1.host}:${addr1.port}`;
+    const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+    const send1 = fetch(`${baseUrl1}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello slow recall", turnId: "turn-recall-coop" }),
+    });
+    await waitRecallEntered;
+    const stopStart1 = Date.now();
+    const stopRes1 = await server.stop();
+    assert.equal(stopRes1.drained, true);
+    assert.ok(Date.now() - stopStart1 < 1000);
+    assert.equal(observedRecallSignal?.aborted, true);
+    const res1 = await send1;
+    const events1 = parseSseFrames(await res1.text());
+    assertCleanChatSse(events1);
+
+    // 2. Non-cooperative slow auto-recall (ignores signal) STILL aborts promptly via PersonaRuntime race and drains cleanly
+    cooperativeMode = false;
+    let recallEntered2!: () => void;
+    const waitRecallEntered2 = new Promise<void>((r) => {
+      recallEntered2 = r;
+    });
+    recallEntered = recallEntered2;
+
+    const addr2 = await server.start();
+    assert.ok(addr2);
+    const baseUrl2 = `http://${addr2.host}:${addr2.port}`;
+    const send2 = fetch(`${baseUrl2}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello non-coop recall", turnId: "turn-recall-noncoop" }),
+    });
+    await waitRecallEntered2;
+
+    const stopStart2 = Date.now();
+    const stopRes2 = await server.stop();
+    assert.equal(stopRes2.drained, true);
+    assert.ok(Date.now() - stopStart2 < 1000);
+    const res2 = await send2;
+    const events2 = parseSseFrames(await res2.text());
+    assertCleanChatSse(events2);
+    releaseNonCooperative();
+
+    // 3. Forced-timeout close: a turn that outlives drainTimeoutMs must not touch closed DB when it later finishes
+    let stuckEntered!: () => void;
+    const waitStuckEntered = new Promise<void>((r) => {
+      stuckEntered = r;
+    });
+    let releaseStuck!: () => void;
+    const stuckPromise = new Promise<void>((r) => {
+      releaseStuck = r;
+    });
+    let activeRuntime: PersonaRuntime = personaRuntime;
+    const stuckRuntime = {
+      handleUserBatch: async () => {
+        stuckEntered();
+        await stuckPromise;
+        return {
+          abortedByStop: false,
+          bubbles: ["late bubble"],
+          latencyMs: 100,
+          ttftMs: 50,
+          cacheHitRate: 0,
+          tps: 10,
+          toolCalls: [],
+        };
+      },
+    } as unknown as PersonaRuntime;
+    activeRuntime = stuckRuntime;
+    const server3 = new WebConsoleServer({
+      hatoConfigPath: hatoTomlPath,
+      envPath,
+      staticDir,
+      getConfig: () => currentConfig,
+      getModelRegistry: () => modelRegistry,
+      getProxyRouter: () => proxyRouter,
+      getRepo: () => repo,
+      getPersonaRuntime: () => activeRuntime,
+      getCompactionManager: () => compaction,
+      getActorLock: () => actorLock,
+      getBrowserRuntime: () => fakeBrowserRuntime,
+      getLiveTraceTracker: () => liveTraceTracker,
+      getSlashDeps: () => ({} as never),
+      reloadAll: async () => ({ ok: true }),
+    });
+    const addr3 = await server3.start();
+    assert.ok(addr3);
+    const baseUrl3 = `http://${addr3.host}:${addr3.port}`;
+    const send3 = fetch(`${baseUrl3}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello stuck turn", turnId: "turn-stuck-timeout" }),
+    }).catch(() => undefined);
+    await waitStuckEntered;
+
+    const stopRes3 = await server3.stop({ drainTimeoutMs: 50 });
+    assert.equal(stopRes3.drained, false);
+    dbHandle.close();
+
+    releaseStuck();
+    await send3;
+    await new Promise((r) => setTimeout(r, 30));
+  } finally {
+    delete process.env[tokenEnvName];
+    delete process.env.FAUX_RECALL_KEY;
+    await server.stop();
+    try {
+      dbHandle.close();
+    } catch {
+      // already closed
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
