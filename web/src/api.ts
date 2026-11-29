@@ -1426,11 +1426,15 @@ export const api = {
     onEvent: (event: ChatSseEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
+    const extraHeaders: Record<string, string> = { "Content-Type": "application/json" };
+    if (payload.turnId) {
+      extraHeaders["X-Hato-Turn-Id"] = payload.turnId;
+    }
     await consumeSseStream(
       "/api/chat/send",
       {
         method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
+        headers: authHeaders(extraHeaders),
         body: JSON.stringify(payload),
         signal,
       },

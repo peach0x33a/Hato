@@ -206,6 +206,13 @@ export class WebConsoleServer {
   private readonly configMutation: ConfigMutationService<WebConsoleReloadResult>;
   private readonly webChatGateway: WebChatGateway;
   private readonly activeWebTurns = new Map<string, WebTurnEntry>();
+  private readonly earlyCancelledTurns = new Map<string, number>();
+  private readonly recentlyFinishedWebTurns = new Map<
+    string,
+    { status: "completed" | "cancelled"; expiresAt: number }
+  >();
+  private readonly activeTurnPromises = new Set<Promise<void>>();
+  private stopping = false;
   private readonly webTurnContext = new AsyncLocalStorage<WebTurnEntry>();
   private readonly parsedBodyCache = new WeakMap<IncomingMessage, unknown>();
   private readonly chatEventClients = new Set<ServerResponse>();
@@ -285,6 +292,11 @@ export class WebConsoleServer {
             const confirmRes = await deps
               .tryHandleConfirmText(uid, batch.combinedText)
               .catch(() => ({ handled: false as const }));
+            if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
+              if (turnEntry) turnEntry.status = "cancelled";
+              emit({ type: "aborted", turnId: turnEntry?.turnId });
+              return;
+            }
             if (confirmRes.handled) {
               emit({
                 type: "assistant_bubbles",
@@ -296,8 +308,15 @@ export class WebConsoleServer {
 
           if (ticketCoordinator) {
             const routed = await ticketCoordinator
-              .tryRouteInboundToTicket(batch)
+              .tryRouteInboundToTicket(batch, {
+                signal: turnEntry?.abortController.signal,
+              })
               .catch(() => ({ handledByTicket: false as const }));
+            if (turnEntry?.cancelled || turnEntry?.abortController.signal.aborted) {
+              if (turnEntry) turnEntry.status = "cancelled";
+              emit({ type: "aborted", turnId: turnEntry?.turnId });
+              return;
+            }
             if (routed.handledByTicket) {
               personaRuntime.refreshTranscriptFromDb();
               const ackBubbles = [`已收到补充说明，正在继续执行工单 ${routed.ticketId ?? ""}…`];
@@ -383,6 +402,67 @@ export class WebConsoleServer {
     return `${canonicalUserId}\0${turnId}`;
   }
 
+  private pruneTurnTtlMaps(now = Date.now()): void {
+    for (const [key, expiresAt] of this.earlyCancelledTurns) {
+      if (expiresAt <= now) this.earlyCancelledTurns.delete(key);
+    }
+    for (const [key, entry] of this.recentlyFinishedWebTurns) {
+      if (entry.expiresAt <= now) this.recentlyFinishedWebTurns.delete(key);
+    }
+  }
+
+  private extractEarlyTurnId(req: IncomingMessage): string | null {
+    const rawHeader = req.headers["x-hato-turn-id"];
+    const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    if (typeof headerVal === "string" && headerVal.trim().length > 0) {
+      return headerVal.trim();
+    }
+    try {
+      const parsedUrl = new URL(req.url ?? "/", "http://localhost");
+      const queryVal = parsedUrl.searchParams.get("turnId");
+      if (typeof queryVal === "string" && queryVal.trim().length > 0) {
+        return queryVal.trim();
+      }
+    } catch {
+      // ignore malformed URL
+    }
+    return null;
+  }
+
+  private createWebTurnEntry(uid: string, turnId: string): WebTurnEntry {
+    const key = this.webTurnKey(uid, turnId);
+    this.pruneTurnTtlMaps();
+    const preCancelled = this.earlyCancelledTurns.delete(key) || this.stopping;
+    const entry: WebTurnEntry = {
+      canonicalUserId: uid,
+      turnId,
+      abortController: new AbortController(),
+      cancelled: preCancelled,
+      status: preCancelled ? "cancelled" : "queued",
+    };
+    if (preCancelled) {
+      entry.abortController.abort();
+    }
+    this.activeWebTurns.set(key, entry);
+    return entry;
+  }
+
+  private writeEarlyAbortedSse(res: ServerResponse, turnId: string): void {
+    if (res.headersSent || res.writableEnded) return;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    });
+    res.write(
+      `data: ${JSON.stringify({ type: "aborted", turnId, queued: true })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({ type: "done", pendingTakeover: this.deps.getBrowserRuntime().isPendingTakeover() })}\n\n`,
+    );
+    res.end();
+  }
+
   private async readCachedJsonBody(req: IncomingMessage): Promise<unknown> {
     if (this.parsedBodyCache.has(req)) {
       return this.parsedBodyCache.get(req);
@@ -393,27 +473,56 @@ export class WebConsoleServer {
   }
 
   private async handleChatSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = (await this.readCachedJsonBody(req)) as { turnId?: unknown };
-    const turnId =
-      typeof body?.turnId === "string" && body.turnId.trim().length > 0
-        ? body.turnId.trim()
-        : randomUUID();
+    if (this.stopping) {
+      sendJson(res, 503, { ok: false, error: "Server is shutting down" });
+      return;
+    }
+
     const uid = this.deps.getConfig().owner.canonical_user_id;
-    const key = this.webTurnKey(uid, turnId);
-    const entry: WebTurnEntry = {
-      canonicalUserId: uid,
-      turnId,
-      abortController: new AbortController(),
-      cancelled: false,
-      status: "queued",
-    };
-    this.activeWebTurns.set(key, entry);
-    try {
-      await this.webTurnContext.run(entry, () => this.webChatGateway.handleSend(req, res));
-    } finally {
-      if (this.activeWebTurns.get(key) === entry) {
-        this.activeWebTurns.delete(key);
+    const earlyTurnId = this.extractEarlyTurnId(req);
+    let entry: WebTurnEntry | null = earlyTurnId
+      ? this.createWebTurnEntry(uid, earlyTurnId)
+      : null;
+
+    const turnPromise = (async () => {
+      try {
+        const body = (await this.readCachedJsonBody(req)) as { turnId?: unknown };
+        if (!entry) {
+          const bodyTurnId =
+            typeof body?.turnId === "string" && body.turnId.trim().length > 0
+              ? body.turnId.trim()
+              : randomUUID();
+          entry = this.createWebTurnEntry(uid, bodyTurnId);
+        }
+
+        if (entry.cancelled || entry.abortController.signal.aborted) {
+          entry.cancelled = true;
+          entry.status = "cancelled";
+          this.writeEarlyAbortedSse(res, entry.turnId);
+          return;
+        }
+
+        await this.webTurnContext.run(entry, () => this.webChatGateway.handleSend(req, res));
+      } finally {
+        if (entry) {
+          const key = this.webTurnKey(uid, entry.turnId);
+          if (this.activeWebTurns.get(key) === entry) {
+            this.activeWebTurns.delete(key);
+          }
+          this.pruneTurnTtlMaps();
+          this.recentlyFinishedWebTurns.set(key, {
+            status: entry.cancelled || entry.status === "cancelled" ? "cancelled" : "completed",
+            expiresAt: Date.now() + 60_000,
+          });
+        }
       }
+    })();
+
+    this.activeTurnPromises.add(turnPromise);
+    try {
+      await turnPromise;
+    } finally {
+      this.activeTurnPromises.delete(turnPromise);
     }
   }
 
@@ -425,13 +534,26 @@ export class WebConsoleServer {
       return;
     }
     const uid = this.deps.getConfig().owner.canonical_user_id;
-    const entry = this.activeWebTurns.get(this.webTurnKey(uid, turnId));
+    const key = this.webTurnKey(uid, turnId);
+    const entry = this.activeWebTurns.get(key);
     if (!entry) {
+      this.pruneTurnTtlMaps();
+      const finished = this.recentlyFinishedWebTurns.get(key);
+      if (finished) {
+        sendJson(res, 200, {
+          ok: true,
+          turnId,
+          stopped: false,
+          status: finished.status === "completed" ? "already_completed" : "cancelled",
+        });
+        return;
+      }
+      this.earlyCancelledTurns.set(key, Date.now() + 60_000);
       sendJson(res, 200, {
         ok: true,
         turnId,
-        stopped: false,
-        status: "already_completed",
+        stopped: true,
+        status: "cancelled",
       });
       return;
     }
@@ -477,6 +599,7 @@ export class WebConsoleServer {
     const cfg = resolveWebConsoleConfig(this.deps.getConfig());
     if (!cfg.enabled) return null;
     if (this.server) return this.getAddress();
+    this.stopping = false;
     this.modelsDevRegistry.warmCache();
     if (!isLoopbackHost(cfg.host) && !getOptionalSecret(cfg.authTokenEnv)) {
       const msg = cfg.authTokenEnv
@@ -505,16 +628,43 @@ export class WebConsoleServer {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    const srv = this.server;
+    this.server = null;
+    this.boundPort = null;
+
+    const closePromise = srv
+      ? new Promise<void>((resolveClose) => srv.close(() => resolveClose()))
+      : Promise.resolve();
+
+    for (const entry of this.activeWebTurns.values()) {
+      if (!entry.cancelled && entry.status !== "completed") {
+        entry.cancelled = true;
+        entry.status = "cancelled";
+        entry.abortController.abort();
+      }
+    }
+
+    if (this.activeTurnPromises.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.activeTurnPromises]),
+        new Promise<void>((resolveTimeout) => {
+          timer = setTimeout(resolveTimeout, 10_000);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+    }
+
     for (const client of this.chatEventClients) {
       if (!client.writableEnded) client.end();
     }
     this.chatEventClients.clear();
-    const srv = this.server;
-    this.server = null;
-    this.boundPort = null;
+
     if (!srv) return;
     srv.closeAllConnections?.();
-    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+    await closePromise;
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {

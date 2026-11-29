@@ -697,27 +697,60 @@ export function ChatPanel({
         window.clearTimeout(stopFallbackTimerRef.current);
         stopFallbackTimerRef.current = null;
       }
-      activeTurnIdRef.current = null;
-      abortRef.current = null;
+      if (activeTurnIdRef.current === turnId) {
+        activeTurnIdRef.current = null;
+      }
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setStreaming(false);
     }
   };
 
   const handleStopGeneration = () => {
-    const turnId = activeTurnIdRef.current;
-    if (!turnId) {
-      abortRef.current?.abort();
+    const targetTurnId = activeTurnIdRef.current;
+    const targetController = abortRef.current;
+    if (!targetTurnId) {
+      targetController?.abort();
       return;
     }
     if (stopFallbackTimerRef.current !== null) {
       window.clearTimeout(stopFallbackTimerRef.current);
+      stopFallbackTimerRef.current = null;
     }
-    stopFallbackTimerRef.current = window.setTimeout(() => {
-      abortRef.current?.abort();
+    const fallbackTimer = window.setTimeout(() => {
+      if (stopFallbackTimerRef.current === fallbackTimer) {
+        stopFallbackTimerRef.current = null;
+      }
+      if (activeTurnIdRef.current === targetTurnId && abortRef.current === targetController) {
+        targetController?.abort();
+      }
     }, 3000);
-    void api.stopChatTurn(turnId).catch(() => {
-      abortRef.current?.abort();
-    });
+    stopFallbackTimerRef.current = fallbackTimer;
+    void api
+      .stopChatTurn(targetTurnId)
+      .then((res) => {
+        if (stopFallbackTimerRef.current === fallbackTimer) {
+          window.clearTimeout(fallbackTimer);
+          stopFallbackTimerRef.current = null;
+        }
+        if (
+          res.stopped === false &&
+          activeTurnIdRef.current === targetTurnId &&
+          abortRef.current === targetController
+        ) {
+          targetController?.abort();
+        }
+      })
+      .catch(() => {
+        if (stopFallbackTimerRef.current === fallbackTimer) {
+          window.clearTimeout(fallbackTimer);
+          stopFallbackTimerRef.current = null;
+        }
+        if (activeTurnIdRef.current === targetTurnId && abortRef.current === targetController) {
+          targetController?.abort();
+        }
+      });
   };
 
   return (

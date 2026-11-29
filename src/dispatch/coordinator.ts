@@ -172,10 +172,18 @@ export class TicketCoordinator {
   /**
    * Check whether an incoming user batch answers an active `needs_input` ticket.
    */
-  async tryRouteInboundToTicket(batch: InboundBatch): Promise<{
+  async tryRouteInboundToTicket(
+    batch: InboundBatch,
+    options?: { signal?: AbortSignal },
+  ): Promise<{
     handledByTicket: boolean;
     ticketId?: string;
   }> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return { handledByTicket: false };
+    }
+
     const waitingTickets = this.deps.repo.listTicketsByStatus(
       batch.canonicalUserId,
       "needs_input",
@@ -207,11 +215,33 @@ export class TicketCoordinator {
       return { id: t.id, briefTitle: t.briefTitle, question };
     });
 
-    const decision = await this.deps.router.classifyNeedsInputReply({
+    const classifyPromise = this.deps.router.classifyNeedsInputReply({
       canonicalUserId: batch.canonicalUserId,
       latestUserText: batch.combinedText,
       needsInputTickets: parsedQuestions,
     });
+    let decision: Awaited<typeof classifyPromise> | null;
+    if (signal) {
+      classifyPromise.catch(() => undefined);
+      let onAbort: (() => void) | undefined;
+      decision = await Promise.race([
+        classifyPromise,
+        new Promise<null>((resolve) => {
+          onAbort = () => resolve(null);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]).finally(() => {
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      });
+    } else {
+      decision = await classifyPromise;
+    }
+
+    if (!decision || signal?.aborted) {
+      return { handledByTicket: false };
+    }
 
     if (decision.route !== "reply_ticket" || !decision.ticket_id) {
       return { handledByTicket: false };

@@ -14,6 +14,10 @@ import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { readEnvMap, writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
+import { TicketCoordinator } from "../src/dispatch/coordinator.js";
+import type { NeutralRouter, RouterDecision } from "../src/dispatch/router.js";
+import type { WorkerDispatcher } from "../src/dispatch/worker-dispatcher.js";
+import type { OutboundBus } from "../src/bus/outbound-bus.js";
 import { CompactionManager } from "../src/memory/compaction.js";
 import { PersonaRuntime } from "../src/persona/agent.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
@@ -843,7 +847,12 @@ reasoning = true
   const dbHandle = openDatabase(":memory:");
   let currentConfig = loadHatoConfig(hatoTomlPath);
   const repo = new HatoRepository(dbHandle.db);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo);
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter(currentConfig.network?.proxies ?? []);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -1444,6 +1453,628 @@ hindsight_llm = "faux-provider/faux-persona-1"
     assertCleanChatSse(nextEvents);
     const nextBubbles = nextEvents.find((e) => e.type === "assistant_bubbles");
     assert.deepEqual(nextBubbles?.bubbles, ["一切正常"]);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer stop during needs_input ticket classification aborts cleanly without claiming or resuming ticket", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-stop-p1-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_P1";
+  const secretToken = "console-secret-p1";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const uid = currentConfig.owner.canonical_user_id;
+  const repo = new HatoRepository(dbHandle.db);
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  let workerStartCount = 0;
+  let personaCallCount = 0;
+  let resolveClassifierEntered!: () => void;
+  const classifierEntered = new Promise<void>((r) => {
+    resolveClassifierEntered = r;
+  });
+  let resolveClassifierDecision!: (decision: {
+    route: "reply_ticket";
+    ticket_id: string;
+    objective_reply: string;
+  }) => void;
+  const classifierGate = new Promise<{
+    route: "reply_ticket";
+    ticket_id: string;
+    objective_reply: string;
+  }>((r) => {
+    resolveClassifierDecision = r;
+  });
+
+  const dispatcher: WorkerDispatcher = {
+    start: async () => {
+      workerStartCount += 1;
+      return {
+        ticket_id: "t_web_stop_p1",
+        status: "done",
+        narration_hint: "done",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+      };
+    },
+    resume: async () => {
+      workerStartCount += 1;
+      return {
+        ticket_id: "t_web_stop_p1",
+        status: "done",
+        narration_hint: "resumed",
+        verbatim_blocks: [],
+        artifacts: [],
+        required_secrets: [],
+        caveats: [],
+      };
+    },
+    abort: async () => {},
+    abortAll: async () => {},
+  };
+
+  const router = {
+    routeDelegation: async (): Promise<RouterDecision> => ({
+      decision: "needs_input",
+      brief_title: "测试工单",
+      question: "请确认路径",
+    }),
+    classifyNeedsInputReply: async () => {
+      resolveClassifierEntered();
+      return classifierGate;
+    },
+  } as unknown as NeutralRouter;
+
+  const bus = {
+    sendText: async () => ({ platformMsgId: "m1" }),
+    sendPhoto: async () => ({ platformMsgId: "m2" }),
+    sendFile: async () => ({ platformMsgId: "m3" }),
+    sendChatAction: async () => {},
+  } as unknown as OutboundBus;
+
+  const coordinator = new TicketCoordinator({
+    getHatoConfig: () => currentConfig,
+    repo,
+    router,
+    dispatcher,
+    bus,
+  });
+
+  repo.createTicket({
+    id: "t_web_stop_p1",
+    canonicalUserId: uid,
+    status: "needs_input",
+    backend: "builtin-pi",
+    briefTitle: "等待回复工单",
+    originChannel: "web",
+    resultJson: JSON.stringify({ question: "请提供参数" }),
+    mandateJson: JSON.stringify({
+      workspace_mode: "isolated",
+      workspace_dir: tempDir,
+      is_host_repo: false,
+      network: "egress",
+      timeout_ms: 60000,
+      skills: [],
+      allowed_mcp_servers: [],
+      confirm_before: [],
+    }),
+  });
+
+  const fakeRuntime = {
+    refreshTranscriptFromDb: () => {},
+    handleUserBatch: async () => {
+      personaCallCount += 1;
+      return {
+        bubbles: ["不应该到达这里"],
+        latencyMs: 1,
+        ttftMs: 1,
+        cacheHitRate: 0,
+        tps: 0,
+        toolCalls: [],
+      };
+    },
+  } as unknown as PersonaRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getTicketCoordinator: () => coordinator,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  try {
+    const addr = await server.start();
+    assert.ok(addr);
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+    const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+    const sendPromise = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "这是补充参数", turnId: "turn-p1-classify" }),
+    });
+
+    await classifierEntered;
+
+    const stopRes = await fetch(`${baseUrl}/api/chat/stop`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-p1-classify" }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopJson = (await stopRes.json()) as { ok: boolean; stopped: boolean; status: string };
+    assert.equal(stopJson.ok, true);
+    assert.equal(stopJson.stopped, true);
+    assert.equal(stopJson.status, "cancelled");
+
+    resolveClassifierDecision({
+      route: "reply_ticket",
+      ticket_id: "t_web_stop_p1",
+      objective_reply: "这是补充参数",
+    });
+
+    const sendRes = await sendPromise;
+    assert.equal(sendRes.status, 200);
+    const events = parseSseFrames(await sendRes.text());
+    assertCleanChatSse(events);
+    assert.equal(
+      events.some((e) => e.type === "aborted" && e.turnId === "turn-p1-classify"),
+      true,
+    );
+    assert.equal(
+      events.some((e) => e.type === "assistant_bubbles"),
+      false,
+    );
+    assert.equal(repo.getTicket("t_web_stop_p1")?.status, "needs_input");
+    assert.equal(workerStartCount, 0);
+    assert.equal(personaCallCount, 0);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer early stop during slow streaming upload cancels before body finishes and never invokes Persona", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-stop-upload-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_UPLOAD";
+  const secretToken = "console-secret-upload";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const repo = new HatoRepository(dbHandle.db);
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  let personaCallCount = 0;
+  const fakeRuntime = {
+    refreshTranscriptFromDb: () => {},
+    handleUserBatch: async () => {
+      personaCallCount += 1;
+      return {
+        bubbles: ["不应该调用 Persona"],
+        latencyMs: 1,
+        ttftMs: 1,
+        cacheHitRate: 0,
+        tps: 0,
+        toolCalls: [],
+      };
+    },
+  } as unknown as PersonaRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  const sendChunkedUpload = (
+    host: string,
+    port: number,
+    turnId: string,
+    sendHeader: boolean,
+  ): Promise<{ status: number; events: Array<Record<string, unknown>> }> =>
+    new Promise((resolve, reject) => {
+      const payload = JSON.stringify({
+        text: "带大图片的请求",
+        images: [{ data: "aGVsbG8=", mimeType: "image/png" }],
+        turnId,
+      });
+      const splitIdx = Math.floor(payload.length / 2);
+      const firstHalf = payload.slice(0, splitIdx);
+      const secondHalf = payload.slice(splitIdx);
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${secretToken}`,
+        "Content-Type": "application/json",
+      };
+      if (sendHeader) {
+        headers["X-Hato-Turn-Id"] = turnId;
+      }
+
+      const req = http.request(
+        { host, port, path: "/api/chat/send", method: "POST", headers },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              events: parseSseFrames(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+        },
+      );
+      req.on("error", reject);
+
+      req.write(firstHalf);
+      setTimeout(() => {
+        void fetch(`http://${host}:${port}/api/chat/stop`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${secretToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ turnId }),
+        })
+          .then(async (stopRes) => {
+            assert.equal(stopRes.status, 200);
+            const stopJson = (await stopRes.json()) as {
+              ok: boolean;
+              stopped: boolean;
+              status: string;
+            };
+            assert.equal(stopJson.ok, true);
+            assert.equal(stopJson.stopped, true);
+            assert.equal(stopJson.status, "cancelled");
+            req.write(secondHalf);
+            req.end();
+          })
+          .catch(reject);
+      }, 60);
+    });
+
+  try {
+    const addr = await server.start();
+    assert.ok(addr);
+
+    const headerRes = await sendChunkedUpload(addr.host, addr.port, "turn-upload-hdr", true);
+    assert.equal(headerRes.status, 200);
+    assertCleanChatSse(headerRes.events);
+    assert.equal(
+      headerRes.events.some(
+        (e) => e.type === "aborted" && e.turnId === "turn-upload-hdr" && e.queued === true,
+      ),
+      true,
+    );
+
+    const bodyRes = await sendChunkedUpload(addr.host, addr.port, "turn-upload-body", false);
+    assert.equal(bodyRes.status, 200);
+    assertCleanChatSse(bodyRes.events);
+    assert.equal(
+      bodyRes.events.some(
+        (e) => e.type === "aborted" && e.turnId === "turn-upload-body" && e.queued === true,
+      ),
+      true,
+    );
+
+    assert.equal(personaCallCount, 0);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("WebConsoleServer stop() waits for active generating turns to abort and finish before resolving", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-stop-drain-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_DRAIN";
+  const secretToken = "console-secret-drain";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const repo = new HatoRepository(dbHandle.db);
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const compaction = new CompactionManager(
+    {
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 10,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 50,
+      idleCommitAfterMinutes: 60,
+    },
+    repo,
+    actorLock,
+    { summarizeBlock: async () => "summary" },
+  );
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  let resolveHandlerEntered!: () => void;
+  const handlerEntered = new Promise<void>((r) => {
+    resolveHandlerEntered = r;
+  });
+  let handlerExited = false;
+  let handlerExitedAt = 0;
+  let stopResolvedAt = 0;
+
+  const fakeRuntime = {
+    refreshTranscriptFromDb: () => {},
+    handleUserBatch: async (_batch: unknown, _images: unknown, opts?: { signal?: AbortSignal }) => {
+      resolveHandlerEntered();
+      try {
+        await new Promise<void>((resolve) => {
+          if (opts?.signal?.aborted) {
+            setTimeout(resolve, 60);
+            return;
+          }
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              setTimeout(resolve, 60);
+            },
+            { once: true },
+          );
+        });
+        return {
+          abortedByStop: true,
+          bubbles: [],
+          latencyMs: 60,
+          ttftMs: 0,
+          cacheHitRate: 0,
+          tps: 0,
+          toolCalls: [],
+        };
+      } finally {
+        handlerExited = true;
+        handlerExitedAt = Date.now();
+      }
+    },
+  } as unknown as PersonaRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getCompactionManager: () => compaction,
+    getActorLock: () => actorLock,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ ok: true }),
+  });
+
+  try {
+    const addr = await server.start();
+    assert.ok(addr);
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+    const authHeaders = { Authorization: `Bearer ${secretToken}` };
+
+    const sendPromise = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "slow generation", turnId: "turn-shutdown-drain" }),
+    });
+
+    await handlerEntered;
+    assert.equal(handlerExited, false);
+
+    const stopPromise = server.stop().then(() => {
+      stopResolvedAt = Date.now();
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stopResolvedAt, 0);
+
+    await stopPromise;
+    assert.equal(handlerExited, true);
+    assert.ok(stopResolvedAt >= handlerExitedAt);
+
+    const sendRes = await sendPromise;
+    const events = parseSseFrames(await sendRes.text());
+    assertCleanChatSse(events);
+    assert.equal(
+      events.some((e) => e.type === "aborted" && e.turnId === "turn-shutdown-drain"),
+      true,
+    );
   } finally {
     delete process.env[tokenEnvName];
     await server.stop();
