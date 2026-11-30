@@ -4,7 +4,11 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { buildTicketSummaryView } from "../gateway/confirmation.js";
+import {
+  buildTicketSummaryView,
+  inferConfirmActionOutcome,
+  type ConfirmActionDetailedResult,
+} from "../gateway/confirmation.js";
 import { WebChatGateway } from "../gateway/web.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import type { ActorLock } from "../bus/actor-bus.js";
@@ -72,7 +76,7 @@ import type {
   MemorySyncBank,
   MemorySyncStatus,
 } from "../db/repo.js";
-import type { TicketCoordinator } from "../dispatch/coordinator.js";
+import type { TicketAbortOutcome, TicketCoordinator } from "../dispatch/coordinator.js";
 import type { HomeChannelPlatform, ProactiveChannelOption } from "../gateway/types.js";
 import { QqOpenApiClient } from "../gateway/qq-client.js";
 import { formatGatewayMessageLog } from "../gateway/msg-log.js";
@@ -150,13 +154,27 @@ export interface WebConsoleServerDeps {
   getMemoryCurator?: () => MemoryCurator;
   getMemoryStore?: () => MemoryStore | null;
   getTicketCoordinator?: () => TicketCoordinator;
-  stopTicket?: (canonicalUserId: string, ticketId: string) => Promise<{ message: string }>;
+  stopTicket?: (
+    canonicalUserId: string,
+    ticketId: string,
+  ) => Promise<{
+    outcome?: TicketAbortOutcome;
+    stopped?: Array<{ id: string; briefTitle: string }>;
+    nonCancellable?: Array<{ id: string; briefTitle: string; message: string }>;
+    message: string;
+  }>;
   onConfirmAction?: (
     ticketId: string,
     approved: boolean,
     confirmToken?: string,
     options?: { requireConfirmToken?: boolean },
   ) => Promise<string>;
+  onConfirmActionDetailed?: (
+    ticketId: string,
+    approved: boolean,
+    confirmToken?: string,
+    options?: { requireConfirmToken?: boolean },
+  ) => Promise<ConfirmActionDetailedResult>;
   getLiveTraceTracker?: () => LiveTraceTracker;
   getActorLock: () => ActorLock;
   getSlashDeps: (canonicalUserId: string) => SlashCommandDeps;
@@ -196,6 +214,22 @@ interface WebTurnEntry {
   abortController: AbortController;
   cancelled: boolean;
   status: "queued" | "running" | "completed" | "cancelled";
+}
+
+function inferServerTicketAbortOutcome(res: {
+  outcome?: TicketAbortOutcome;
+  stopped?: Array<{ id: string; briefTitle: string }>;
+  nonCancellable?: Array<{ id: string; briefTitle: string; message: string }>;
+  message: string;
+}): TicketAbortOutcome {
+  if (res.outcome) return res.outcome;
+  if (res.nonCancellable && res.nonCancellable.length > 0) return "non_cancellable";
+  const msg = res.message;
+  if (msg.includes("进程退出尚未确认")) return "process_exit_unconfirmed";
+  if (msg.includes("未找到工单")) return "not_found";
+  if (msg.includes("已结束")) return "already_finished";
+  if (msg.includes("不可取消") || msg.includes("无法中止")) return "non_cancellable";
+  return "stopped";
 }
 
 /**
@@ -288,7 +322,20 @@ export class WebConsoleServer {
           emit(payload);
         };
 
-        compactionManager.markTurnStarted(uid);
+        const endTurn =
+          typeof compactionManager.beginTurn === "function"
+            ? compactionManager.beginTurn(uid)
+            : (() => {
+                compactionManager.markTurnStarted(uid);
+                let ended = false;
+                return (opts?: { completed?: boolean; skipReschedule?: boolean }) => {
+                  if (ended) return;
+                  ended = true;
+                  if (!this.stopped && !opts?.skipReschedule) {
+                    compactionManager.recordInteraction(uid);
+                  }
+                };
+              })();
         let lockAcquired = false;
         let lockWaitAborted = false;
         let onAbortWhileWaiting: (() => void) | undefined;
@@ -300,8 +347,10 @@ export class WebConsoleServer {
             if (!lockWaitAborted) {
               safeEmit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
             }
+            endTurn({ completed: false, skipReschedule: this.stopped });
             return;
           }
+          let turnCompleted = false;
           try {
             if (turnEntry) {
               turnEntry.status = "running";
@@ -317,6 +366,7 @@ export class WebConsoleServer {
                 return;
               }
               if (confirmRes.handled) {
+                turnCompleted = true;
                 safeEmit({
                   type: "assistant_bubbles",
                   bubbles: [confirmRes.reply || "已处理确认操作。"],
@@ -337,6 +387,7 @@ export class WebConsoleServer {
                 return;
               }
               if (routed.handledByTicket) {
+                turnCompleted = true;
                 if (!this.stopped) {
                   personaRuntime.refreshTranscriptFromDb();
                 }
@@ -377,6 +428,7 @@ export class WebConsoleServer {
               safeEmit({ type: "aborted", turnId: turnEntry?.turnId });
               return;
             }
+            turnCompleted = true;
             if (turnEntry) {
               turnEntry.status = "completed";
             }
@@ -413,9 +465,7 @@ export class WebConsoleServer {
               });
             }
           } finally {
-            if (!this.stopped) {
-              compactionManager.recordInteraction(uid);
-            }
+            endTurn({ completed: turnCompleted, skipReschedule: this.stopped });
           }
         });
 
@@ -444,6 +494,7 @@ export class WebConsoleServer {
           });
           if (lockWaitAborted) {
             if (turnEntry) turnEntry.status = "cancelled";
+            endTurn({ completed: false, skipReschedule: this.stopped });
             safeEmit({ type: "aborted", turnId: turnEntry?.turnId, queued: true });
           }
         } else {
@@ -1012,7 +1063,7 @@ export class WebConsoleServer {
           return;
         }
         if (pathname === "/api/tickets" && method === "GET") {
-          this.handleListTickets(res);
+          this.handleListTickets(res, parsedUrl);
           return;
         }
         if (pathname === "/api/tickets/stream" && method === "GET") {
@@ -2281,10 +2332,35 @@ export class WebConsoleServer {
     sendJson(res, 200, { ok: true, backend, models });
   }
 
-  private handleListTickets(res: ServerResponse): void {
+  private handleListTickets(res: ServerResponse, parsedUrl?: URL): void {
     const repo = this.deps.getRepo();
     const uid = this.deps.getConfig().owner.canonical_user_id;
-    const tickets = repo.listTickets(uid, 20).map((t) => {
+    const ticketId = parsedUrl?.searchParams.get("ticketId")?.trim() ?? "";
+    const scope = parsedUrl?.searchParams.get("scope")?.trim() ?? "";
+    const rows = ticketId
+      ? (() => {
+          const single = repo.getTicket(ticketId);
+          return single && single.canonicalUserId === uid ? [single] : [];
+        })()
+      : scope === "active"
+        ? repo.listAllActiveTickets(uid)
+        : (() => {
+            const activeRows = repo.listAllActiveTickets(uid);
+            const recentRows = repo.listTickets(uid, 20);
+            const byId = new Map<string, (typeof recentRows)[number]>();
+            for (const r of activeRows) {
+              byId.set(r.id, r);
+            }
+            for (const r of recentRows) {
+              if (!byId.has(r.id)) {
+                byId.set(r.id, r);
+              }
+            }
+            return [...byId.values()].sort(
+              (a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id),
+            );
+          })();
+    const tickets = rows.map((t) => {
       const mandate = parseWorkerMandate(t.mandateJson);
       return buildTicketSummaryView(t, mandate?.workspace_dir);
     });
@@ -2383,17 +2459,27 @@ export class WebConsoleServer {
       sendJson(res, 404, { ok: false, error: `未找到工单 ${ticketId}` });
       return;
     }
+    const approved = Boolean(body.approved);
     const confirmToken =
       typeof body.confirmToken === "string" ? body.confirmToken : undefined;
-    const message = this.deps.onConfirmAction
-      ? await this.deps.onConfirmAction(ticketId, Boolean(body.approved), confirmToken, {
+    const result: ConfirmActionDetailedResult = this.deps.onConfirmActionDetailed
+      ? await this.deps.onConfirmActionDetailed(ticketId, approved, confirmToken, {
           requireConfirmToken: true,
         })
-      : await coordinator.handleConfirmAction(ticketId, Boolean(body.approved), {
-          confirmToken,
-          requireConfirmToken: true,
-        });
-    sendJson(res, 200, { ok: true, message });
+      : this.deps.onConfirmAction
+        ? await this.deps
+            .onConfirmAction(ticketId, approved, confirmToken, {
+              requireConfirmToken: true,
+            })
+            .then((message) => ({
+              outcome: inferConfirmActionOutcome(message, approved),
+              message,
+            }))
+        : await coordinator.handleConfirmActionDetailed(ticketId, approved, {
+            confirmToken,
+            requireConfirmToken: true,
+          });
+    sendJson(res, 200, { ok: true, outcome: result.outcome, message: result.message });
   }
 
   private async handleTicketAbort(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -2414,10 +2500,11 @@ export class WebConsoleServer {
       sendJson(res, 404, { ok: false, error: `未找到工单 ${ticketId}` });
       return;
     }
-    const message = this.deps.stopTicket
-      ? (await this.deps.stopTicket(uid, ticketId)).message
-      : (await coordinator.abortTicketDetailed(ticketId)).message;
-    sendJson(res, 200, { ok: true, message });
+    const raw = this.deps.stopTicket
+      ? await this.deps.stopTicket(uid, ticketId)
+      : await coordinator.abortTicketDetailed(ticketId);
+    const outcome = inferServerTicketAbortOutcome(raw);
+    sendJson(res, 200, { ok: true, outcome, message: raw.message });
   }
 
   private buildCostResolver(): (provider: string, modelId: string) => ModelCostRates | undefined {

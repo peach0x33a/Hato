@@ -28,12 +28,46 @@ export interface AcpConnectionOptions {
   env: Record<string, string>;
   spawnProcess?: typeof spawn;
   callbacks?: AcpClientCallbacks;
+  cancelGraceMs?: number;
+  killGraceMs?: number;
+  postKillWaitMs?: number;
+}
+
+export interface AcpCloseOutcome {
+  confirmed: boolean;
+  pid?: number;
+  pgid?: number;
 }
 
 const CANCEL_GRACE_MS = 2000;
 const KILL_GRACE_MS = 3000;
+const POST_KILL_WAIT_MS = 500;
 const MAX_BUFFER_CHARS = 512 * 1024;
 const PROGRESS_THROTTLE_MS = 1200;
+
+function isPidAlive(pid: number): boolean {
+  if (pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (process.platform === "win32" || pgid <= 0 || pgid === process.pid) {
+    return false;
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -156,7 +190,13 @@ export class AcpSessionConnection {
   private signal: NodeJS.Signals | null = null;
   private exited = false;
   private closed = false;
+  private closePromise: Promise<AcpCloseOutcome> | null = null;
   private spawnError: string | undefined;
+  private readonly validPid: number | undefined;
+  private readonly hasOwnProcessGroup: boolean;
+  private readonly cancelGraceMs: number;
+  private readonly killGraceMs: number;
+  private readonly postKillWaitMs: number;
 
   private activeSessionId: string | undefined;
   private activeTextDeltas: string[] = [];
@@ -173,13 +213,28 @@ export class AcpSessionConnection {
 
   constructor(options: AcpConnectionOptions) {
     this.callbacks = options.callbacks ?? {};
+    this.cancelGraceMs = options.cancelGraceMs ?? CANCEL_GRACE_MS;
+    this.killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+    this.postKillWaitMs = options.postKillWaitMs ?? POST_KILL_WAIT_MS;
     const spawnFn = options.spawnProcess ?? spawn;
 
     this.child = spawnFn(options.command, options.args, {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...(process.platform !== "win32" ? { detached: true } : {}),
     });
+
+    this.validPid =
+      typeof this.child.pid === "number" &&
+      this.child.pid > 0 &&
+      this.child.pid !== process.pid
+        ? this.child.pid
+        : undefined;
+    this.hasOwnProcessGroup =
+      process.platform !== "win32" &&
+      this.validPid !== undefined &&
+      isProcessGroupAlive(this.validPid);
 
     this.child.once("error", (err) => {
       this.spawnError = summarizeError(err);
@@ -505,7 +560,47 @@ export class AcpSessionConnection {
     }
   }
 
+  private isProcessTreeGone(): boolean {
+    const childExited =
+      this.exited ||
+      this.child.exitCode !== null ||
+      (this.child.signalCode !== null && this.child.signalCode !== undefined);
+    if (!childExited) {
+      return false;
+    }
+    const pid = this.validPid;
+    if (pid !== undefined) {
+      if (isPidAlive(pid)) return false;
+      if (this.hasOwnProcessGroup && isProcessGroupAlive(pid)) return false;
+    }
+    return true;
+  }
+
+  private signalProcessTree(sig: NodeJS.Signals): void {
+    const pid = this.validPid;
+    if (this.hasOwnProcessGroup && pid !== undefined) {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // Fall through to direct child.kill if group leader exited or group is unavailable
+      }
+    }
+    try {
+      this.child.kill(sig);
+    } catch {
+      // ignore if already exited
+    }
+  }
+
   async cancel(): Promise<void> {
+    if (this.closePromise) {
+      await this.closePromise;
+      return;
+    }
+    if (this.isProcessTreeGone()) {
+      return;
+    }
     if (this.activeSessionId && this.isAlive) {
       try {
         await this.connection.agent.notify(AGENT_METHODS.session_cancel, {
@@ -515,22 +610,82 @@ export class AcpSessionConnection {
         // ignore if stream already closed
       }
     }
-    await new Promise<void>((resolve) => {
-      if (!this.isAlive) {
-        resolve();
+    if (this.closePromise) {
+      await this.closePromise;
+      return;
+    }
+    if (this.isProcessTreeGone()) {
+      return;
+    }
+
+    const exitedCleanly = await new Promise<boolean>((resolve) => {
+      if (this.isProcessTreeGone()) {
+        resolve(true);
         return;
       }
-      const t = setTimeout(() => {
-        void this.close();
-        resolve();
-      }, CANCEL_GRACE_MS);
-      t.unref();
+      let settled = false;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+      const cleanup = () => {
+        this.child.removeListener("exit", onExit);
+        clearTimeout(graceTimer);
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(this.isProcessTreeGone());
+      };
+
+      const onExit = () => {
+        this.exited = true;
+        finish();
+      };
+
+      this.child.once("exit", onExit);
+      pollTimer = setInterval(() => {
+        if (this.closePromise !== null || this.isProcessTreeGone()) {
+          finish();
+        }
+      }, 25);
+      pollTimer.unref();
+
+      const graceTimer = setTimeout(() => {
+        finish();
+      }, this.cancelGraceMs);
     });
+
+    if (!exitedCleanly) {
+      await this.closeDetailed();
+    }
+  }
+
+  closeDetailed(): Promise<AcpCloseOutcome> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closed = true;
+    this.closePromise = this.performClose();
+    return this.closePromise;
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+    await this.closeDetailed();
+  }
+
+  private async performClose(): Promise<AcpCloseOutcome> {
+    const pid = this.validPid;
+    const pgid = this.hasOwnProcessGroup ? pid : undefined;
+    const buildOutcome = (confirmed: boolean): AcpCloseOutcome => ({
+      confirmed,
+      ...(pid !== undefined ? { pid } : {}),
+      ...(pgid !== undefined ? { pgid } : {}),
+    });
 
     try {
       this.connection.close();
@@ -538,49 +693,99 @@ export class AcpSessionConnection {
       // ignore
     }
 
-    if (!this.exited && this.child.exitCode === null) {
-      try {
-        this.child.stdin?.end();
-      } catch {
-        // ignore
-      }
-      try {
-        this.child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-
-      await new Promise<void>((resolve) => {
-        if (this.exited || this.child.exitCode !== null) {
-          resolve();
-          return;
-        }
-        const onExit = () => {
-          clearTimeout(killTimer);
-          clearTimeout(doneTimer);
-          resolve();
-        };
-        this.child.once("exit", onExit);
-
-        const killTimer = setTimeout(() => {
-          if (!this.exited && this.child.exitCode === null) {
-            try {
-              this.child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-          }
-        }, KILL_GRACE_MS);
-        killTimer.unref();
-
-        const doneTimer = setTimeout(() => {
-          this.child.removeListener("exit", onExit);
-          resolve();
-        }, KILL_GRACE_MS + 500);
-        doneTimer.unref();
-      });
+    try {
+      this.child.stdin?.end();
+    } catch {
+      // ignore
     }
+
+    if (this.isProcessTreeGone()) {
+      return buildOutcome(true);
+    }
+
+    return new Promise<AcpCloseOutcome>((resolve) => {
+      let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      let postKillTimer: ReturnType<typeof setTimeout> | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+      const clearTimers = () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (postKillTimer) {
+          clearTimeout(postKillTimer);
+          postKillTimer = null;
+        }
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
+
+      const finish = (confirmed: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.child.removeListener("exit", onExit);
+        clearTimers();
+        resolve(buildOutcome(confirmed));
+      };
+
+      const checkGone = () => {
+        if (this.isProcessTreeGone()) {
+          finish(true);
+        }
+      };
+
+      const onExit = () => {
+        this.exited = true;
+        checkGone();
+      };
+
+      if (!this.exited) {
+        this.child.once("exit", onExit);
+      }
+
+      this.signalProcessTree("SIGTERM");
+      checkGone();
+      if (settled) return;
+
+      pollTimer = setInterval(checkGone, 25);
+      pollTimer.unref();
+
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        checkGone();
+        if (settled) return;
+
+        this.signalProcessTree("SIGKILL");
+        checkGone();
+        if (settled) return;
+
+        postKillTimer = setTimeout(() => {
+          postKillTimer = null;
+          if (this.isProcessTreeGone()) {
+            finish(true);
+            return;
+          }
+          logWarn(
+            "WORKER",
+            `ACP 进程清理超时：SIGKILL 后仍未确认退出 (pgid=${pgid ?? "-"}, pid=${pid ?? "-"})`,
+          );
+          finish(false);
+        }, this.postKillWaitMs);
+      }, this.killGraceMs);
+    });
   }
+}
+
+const activeProbeConnections = new Set<AcpSessionConnection>();
+
+export async function abortAllActiveAcpProbes(): Promise<AcpCloseOutcome[]> {
+  if (activeProbeConnections.size === 0) return [];
+  const conns = [...activeProbeConnections];
+  return Promise.all(conns.map((conn) => conn.closeDetailed()));
 }
 
 export async function probeAcpHandshake(params: {
@@ -610,6 +815,7 @@ export async function probeAcpHandshake(params: {
       env: params.env ?? (process.env as Record<string, string>),
       spawnProcess: params.spawnProcess,
     });
+    activeProbeConnections.add(conn);
     const init = await conn.initialize(params.timeoutMs ?? 5000);
     return {
       ok: true,
@@ -630,7 +836,8 @@ export async function probeAcpHandshake(params: {
     };
   } finally {
     if (conn) {
-      await conn.close().catch(() => undefined);
+      activeProbeConnections.delete(conn);
+      await conn.closeDetailed().catch(() => undefined);
     }
   }
 }

@@ -95,6 +95,31 @@ export interface TurnTraceInsertedEvent {
   createdAt: number;
 }
 
+export const ACTIVE_TICKET_STATUSES = [
+  "routing",
+  "pending",
+  "running",
+  "needs_input",
+  "awaiting_confirm",
+] as const;
+
+export type ActiveTicketsCursor = { updatedAt: number; id: string } | number;
+
+export interface MemoryRemoteRef {
+  endpointKey: string | null;
+  vaultId: string | null;
+  externalMemoryId: string;
+}
+
+interface StoredMemoryRecordProvenance {
+  endpointKey?: string;
+  remoteRefs?: Array<{
+    endpointKey?: string | null;
+    vaultId?: string | null;
+    externalMemoryId?: string;
+  }>;
+}
+
 export class HatoRepository {
   private readonly turnTraceListeners = new Set<(info: TurnTraceInsertedEvent) => void>();
 
@@ -926,57 +951,179 @@ export class HatoRepository {
     return row ? row.createdAt : null;
   }
 
+  private ticketRevisionKey(ticketId: string): string {
+    return `ticket_revision:${ticketId}`;
+  }
+
+  private writeTicketRevision(
+    ticketId: string,
+    revision: number,
+    dbConn: Pick<HatoDb, "insert"> = this.db,
+  ): number {
+    const key = this.ticketRevisionKey(ticketId);
+    const now = Date.now();
+    const valueJson = JSON.stringify({ revision });
+    dbConn
+      .insert(runtimeSettings)
+      .values({ key, valueJson, updatedAt: now })
+      .onConflictDoUpdate({
+        target: runtimeSettings.key,
+        set: { valueJson, updatedAt: now },
+      })
+      .run();
+    return revision;
+  }
+
+  private bumpTicketRevision(
+    ticketId: string,
+    dbConn: Pick<HatoDb, "select" | "insert"> = this.db,
+  ): number {
+    const key = this.ticketRevisionKey(ticketId);
+    const existing = dbConn
+      .select()
+      .from(runtimeSettings)
+      .where(eq(runtimeSettings.key, key))
+      .get();
+    let prev = 1;
+    if (existing) {
+      try {
+        const parsed = JSON.parse(existing.valueJson) as { revision?: unknown };
+        if (typeof parsed?.revision === "number" && Number.isFinite(parsed.revision) && parsed.revision >= 1) {
+          prev = Math.floor(parsed.revision);
+        }
+      } catch {
+        prev = 1;
+      }
+    }
+    return this.writeTicketRevision(ticketId, prev + 1, dbConn);
+  }
+
+  private attachTicketRevisions<T extends { id: string }>(
+    rows: T[],
+  ): Array<T & { revision: number }> {
+    if (rows.length === 0) return [];
+    const keys = rows.map((row) => this.ticketRevisionKey(row.id));
+    const settingRows = this.db
+      .select()
+      .from(runtimeSettings)
+      .where(inArray(runtimeSettings.key, keys))
+      .all();
+    const revByTicketId = new Map<string, number>();
+    for (const s of settingRows) {
+      const ticketId = s.key.slice("ticket_revision:".length);
+      try {
+        const parsed = JSON.parse(s.valueJson) as { revision?: unknown };
+        if (typeof parsed?.revision === "number" && Number.isFinite(parsed.revision) && parsed.revision >= 1) {
+          revByTicketId.set(ticketId, Math.floor(parsed.revision));
+        }
+      } catch {
+        // fallback to 1
+      }
+    }
+    return rows.map((row) => ({
+      ...row,
+      revision: revByTicketId.get(row.id) ?? 1,
+    }));
+  }
+
+  private attachTicketRevision<T extends { id: string }>(
+    row: T | null | undefined,
+  ): (T & { revision: number }) | null {
+    if (!row) return null;
+    return this.attachTicketRevisions([row])[0]!;
+  }
+
   listTickets(canonicalUserId: string, limit = 15) {
-    return this.db
+    const rows = this.db
       .select()
       .from(tickets)
       .where(eq(tickets.canonicalUserId, canonicalUserId))
       .orderBy(desc(tickets.updatedAt))
       .limit(limit)
       .all();
+    return this.attachTicketRevisions(rows);
   }
 
-  listActiveTickets(canonicalUserId: string, limit = 15) {
-    return this.db
+  listAllActiveTickets(canonicalUserId: string) {
+    const rows = this.db
       .select()
       .from(tickets)
       .where(
         and(
           eq(tickets.canonicalUserId, canonicalUserId),
-          inArray(tickets.status, ["routing", "pending", "running", "needs_input", "awaiting_confirm"]),
+          inArray(tickets.status, [...ACTIVE_TICKET_STATUSES]),
         ),
       )
-      .orderBy(desc(tickets.updatedAt))
-      .limit(limit)
+      .orderBy(desc(tickets.updatedAt), desc(tickets.id))
       .all();
+    return this.attachTicketRevisions(rows);
+  }
+
+  listActiveTickets(
+    canonicalUserId: string,
+    limit = 15,
+    cursor?: ActiveTicketsCursor,
+  ) {
+    const conditions: SQL[] = [
+      eq(tickets.canonicalUserId, canonicalUserId),
+      inArray(tickets.status, [...ACTIVE_TICKET_STATUSES]),
+    ];
+    if (cursor && typeof cursor === "object") {
+      const cursorFilter = or(
+        lt(tickets.updatedAt, cursor.updatedAt),
+        and(eq(tickets.updatedAt, cursor.updatedAt), lt(tickets.id, cursor.id)),
+      );
+      if (cursorFilter) {
+        conditions.push(cursorFilter);
+      }
+    }
+    const baseQuery = this.db
+      .select()
+      .from(tickets)
+      .where(and(...conditions))
+      .orderBy(desc(tickets.updatedAt), desc(tickets.id))
+      .limit(limit);
+    const rows =
+      typeof cursor === "number" && Number.isFinite(cursor) && cursor > 0
+        ? baseQuery.offset(Math.floor(cursor)).all()
+        : baseQuery.all();
+    return this.attachTicketRevisions(rows);
   }
 
   listTicketsByStatus(canonicalUserId: string, status: string, limit = 15) {
-    return this.db
+    const rows = this.db
       .select()
       .from(tickets)
       .where(and(eq(tickets.canonicalUserId, canonicalUserId), eq(tickets.status, status)))
       .orderBy(desc(tickets.updatedAt))
       .limit(limit)
       .all();
+    return this.attachTicketRevisions(rows);
   }
 
   listExpiredWorkspaceTickets(nowMs = Date.now(), limit = 50) {
-    return this.db
+    const rows = this.db
       .select()
       .from(tickets)
       .where(lte(tickets.workspaceExpiresAt, nowMs))
       .orderBy(asc(tickets.workspaceExpiresAt))
       .limit(limit)
       .all();
+    return this.attachTicketRevisions(rows);
   }
 
   clearTicketWorkspaceExpiry(ticketId: string): void {
-    this.db
-      .update(tickets)
-      .set({ workspaceExpiresAt: null, updatedAt: Date.now() })
-      .where(eq(tickets.id, ticketId))
-      .run();
+    this.db.transaction((tx) => {
+      const updated = tx
+        .update(tickets)
+        .set({ workspaceExpiresAt: null, updatedAt: Date.now() })
+        .where(eq(tickets.id, ticketId))
+        .returning({ id: tickets.id })
+        .get();
+      if (updated) {
+        this.bumpTicketRevision(ticketId, tx);
+      }
+    });
   }
 
   createTicket(params: {
@@ -995,40 +1142,44 @@ export class HatoRepository {
   }) {
     const now = Date.now();
     const id = params.id ?? `t_${randomBytes(4).toString("hex")}`;
-    this.db
-      .insert(tickets)
-      .values({
-        id,
-        canonicalUserId: params.canonicalUserId,
-        status: params.status,
-        backend: params.backend,
-        briefTitle: params.briefTitle,
-        contextId: params.contextId ?? null,
-        contextFromMsgId: params.contextFromMsgId ?? null,
-        contextToMsgId: params.contextToMsgId ?? null,
-        maxLookbackMsgId: params.maxLookbackMsgId ?? null,
-        externalSessionId: null,
-        progressNote: params.progressNote ?? null,
-        originChannel: params.originChannel,
-        mandateJson: params.mandateJson ?? null,
-        modelSnapshotJson: null,
-        resultJson: null,
-        workspaceExpiresAt: null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
+    this.db.transaction((tx) => {
+      tx
+        .insert(tickets)
+        .values({
+          id,
+          canonicalUserId: params.canonicalUserId,
+          status: params.status,
+          backend: params.backend,
+          briefTitle: params.briefTitle,
+          contextId: params.contextId ?? null,
+          contextFromMsgId: params.contextFromMsgId ?? null,
+          contextToMsgId: params.contextToMsgId ?? null,
+          maxLookbackMsgId: params.maxLookbackMsgId ?? null,
+          externalSessionId: null,
+          progressNote: params.progressNote ?? null,
+          originChannel: params.originChannel,
+          mandateJson: params.mandateJson ?? null,
+          modelSnapshotJson: null,
+          resultJson: null,
+          workspaceExpiresAt: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      this.writeTicketRevision(id, 1, tx);
+    });
     return this.getTicket(id)!;
   }
 
   getTicket(ticketId: string) {
-    return this.db.select().from(tickets).where(eq(tickets.id, ticketId)).get() ?? null;
+    const row = this.db.select().from(tickets).where(eq(tickets.id, ticketId)).get() ?? null;
+    return this.attachTicketRevision(row);
   }
 
   getTicketByContextId(contextId: string) {
-    return (
-      this.db.select().from(tickets).where(eq(tickets.contextId, contextId)).get() ?? null
-    );
+    const row =
+      this.db.select().from(tickets).where(eq(tickets.contextId, contextId)).get() ?? null;
+    return this.attachTicketRevision(row);
   }
 
   updateTicket(
@@ -1049,14 +1200,20 @@ export class HatoRepository {
       workspaceExpiresAt: number | null;
     }>,
   ) {
-    this.db
-      .update(tickets)
-      .set({
-        ...patch,
-        updatedAt: Date.now(),
-      })
-      .where(eq(tickets.id, ticketId))
-      .run();
+    this.db.transaction((tx) => {
+      const updated = tx
+        .update(tickets)
+        .set({
+          ...patch,
+          updatedAt: Date.now(),
+        })
+        .where(eq(tickets.id, ticketId))
+        .returning({ id: tickets.id })
+        .get();
+      if (updated) {
+        this.bumpTicketRevision(ticketId, tx);
+      }
+    });
     return this.getTicket(ticketId);
   }
 
@@ -1079,17 +1236,21 @@ export class HatoRepository {
     }>,
   ) {
     if (expectedStatuses.length === 0) return null;
-    return (
-      this.db
-        .update(tickets)
-        .set({
-          ...patch,
-          updatedAt: Date.now(),
-        })
-        .where(and(eq(tickets.id, ticketId), inArray(tickets.status, [...expectedStatuses])))
-        .returning()
-        .get() ?? null
-    );
+    return this.db.transaction((tx) => {
+      const updated =
+        tx
+          .update(tickets)
+          .set({
+            ...patch,
+            updatedAt: Date.now(),
+          })
+          .where(and(eq(tickets.id, ticketId), inArray(tickets.status, [...expectedStatuses])))
+          .returning()
+          .get() ?? null;
+      if (!updated) return null;
+      const revision = this.bumpTicketRevision(ticketId, tx);
+      return { ...updated, revision };
+    });
   }
 
   transitionTicketStatus(
@@ -1130,18 +1291,22 @@ export class HatoRepository {
           : eq(tickets.resultJson, params.expectedResultJson),
       );
     }
-    return (
-      this.db
-        .update(tickets)
-        .set({
-          ...(params.patch ?? {}),
-          status: params.toStatus,
-          updatedAt: Date.now(),
-        })
-        .where(and(...conditions))
-        .returning()
-        .get() ?? null
-    );
+    return this.db.transaction((tx) => {
+      const updated =
+        tx
+          .update(tickets)
+          .set({
+            ...(params.patch ?? {}),
+            status: params.toStatus,
+            updatedAt: Date.now(),
+          })
+          .where(and(...conditions))
+          .returning()
+          .get() ?? null;
+      if (!updated) return null;
+      const revision = this.bumpTicketRevision(ticketId, tx);
+      return { ...updated, revision };
+    });
   }
 
   claimNeedsInputTicket(params: {
@@ -1213,6 +1378,7 @@ export class HatoRepository {
       if (!updated) {
         return null;
       }
+      const revision = this.bumpTicketRevision(params.ticketId, tx);
 
       tx.insert(rawMessages)
         .values({
@@ -1241,7 +1407,7 @@ export class HatoRepository {
       };
 
       return {
-        ticket: updated,
+        ticket: { ...updated, revision },
         previousResultJson: current.resultJson,
         replyMessage: replyRecord,
       };
@@ -1682,28 +1848,31 @@ export class HatoRepository {
       .all();
     if (stale.length === 0) return 0;
     const now = Date.now();
-    for (const row of stale) {
-      this.db
-        .update(tickets)
-        .set({
-          status: "failed",
-          progressNote: reason,
-          resultJson:
-            row.resultJson ??
-            JSON.stringify({
-              ticket_id: row.id,
-              status: "failed",
-              narration_hint: reason,
-              verbatim_blocks: [],
-              artifacts: [],
-              required_secrets: [],
-              caveats: ["process restarted while ticket was in progress"],
-            }),
-          updatedAt: now,
-        })
-        .where(eq(tickets.id, row.id))
-        .run();
-    }
+    this.db.transaction((tx) => {
+      for (const row of stale) {
+        tx
+          .update(tickets)
+          .set({
+            status: "failed",
+            progressNote: reason,
+            resultJson:
+              row.resultJson ??
+              JSON.stringify({
+                ticket_id: row.id,
+                status: "failed",
+                narration_hint: reason,
+                verbatim_blocks: [],
+                artifacts: [],
+                required_secrets: [],
+                caveats: ["process restarted while ticket was in progress"],
+              }),
+            updatedAt: now,
+          })
+          .where(eq(tickets.id, row.id))
+          .run();
+        this.bumpTicketRevision(row.id, tx);
+      }
+    });
     return stale.length;
   }
 
@@ -1903,6 +2072,9 @@ export class HatoRepository {
   }): MemorySyncRecordView {
     const now = Date.now();
     const id = `mem_${now}_${randomUUID().slice(0, 8)}`;
+    const cleanEndpoint = params.endpointKey?.trim() || null;
+    const cleanVault = params.vaultId?.trim() || null;
+    const cleanExtId = params.externalMemoryId?.trim() || null;
     this.db.transaction(() => {
       this.db
         .insert(memorySyncRecords)
@@ -1911,10 +2083,10 @@ export class HatoRepository {
           canonicalUserId: params.canonicalUserId,
           provider: params.provider,
           bank: params.bank,
-          vaultId: params.vaultId ?? null,
+          vaultId: cleanVault,
           sourceMsgIdsJson: JSON.stringify(params.sourceMsgIds),
           content: params.content,
-          externalMemoryId: params.externalMemoryId ?? null,
+          externalMemoryId: cleanExtId,
           status: params.status,
           errorCode: params.errorCode ?? null,
           errorMessage: params.errorMessage ?? null,
@@ -1923,8 +2095,13 @@ export class HatoRepository {
         })
         .run();
 
-      if (params.endpointKey?.trim()) {
-        this.setMemoryRecordEndpoint(id, params.endpointKey);
+      if (cleanEndpoint || cleanExtId) {
+        this.writeMemoryRecordProvenance(id, {
+          endpointKey: cleanEndpoint,
+          remoteRefs: cleanExtId
+            ? [{ endpointKey: cleanEndpoint, vaultId: cleanVault, externalMemoryId: cleanExtId }]
+            : [],
+        });
       }
     });
 
@@ -1933,10 +2110,10 @@ export class HatoRepository {
       canonicalUserId: params.canonicalUserId,
       provider: params.provider,
       bank: params.bank,
-      vaultId: params.vaultId ?? null,
+      vaultId: cleanVault,
       sourceMsgIds: params.sourceMsgIds,
       content: params.content,
-      externalMemoryId: params.externalMemoryId ?? null,
+      externalMemoryId: cleanExtId,
       status: params.status,
       errorCode: params.errorCode ?? null,
       errorMessage: params.errorMessage ?? null,
@@ -1957,11 +2134,29 @@ export class HatoRepository {
     },
   ): void {
     this.db.transaction(() => {
+      const existingRow = this.db
+        .select()
+        .from(memorySyncRecords)
+        .where(eq(memorySyncRecords.id, id))
+        .get();
+      const existingEndpoint = this.getMemoryRecordEndpoint(id);
+      const existingRefs = this.getMemoryRecordRemoteRefs(id);
+
+      const nextVault =
+        patch.vaultId !== undefined
+          ? (patch.vaultId?.trim() || null)
+          : (existingRow?.vaultId?.trim() || null);
+      const nextExtId =
+        patch.externalMemoryId !== undefined
+          ? (patch.externalMemoryId?.trim() || null)
+          : (existingRow?.externalMemoryId?.trim() || null);
+      const nextEndpoint = patch.endpointKey?.trim() || existingEndpoint || null;
+
       this.db
         .update(memorySyncRecords)
         .set({
-          ...(patch.vaultId !== undefined ? { vaultId: patch.vaultId } : {}),
-          ...(patch.externalMemoryId !== undefined ? { externalMemoryId: patch.externalMemoryId } : {}),
+          ...(patch.vaultId !== undefined ? { vaultId: nextVault } : {}),
+          ...(patch.externalMemoryId !== undefined ? { externalMemoryId: nextExtId } : {}),
           status: patch.status,
           errorCode: patch.errorCode ?? null,
           errorMessage: patch.errorMessage ?? null,
@@ -1970,8 +2165,20 @@ export class HatoRepository {
         .where(eq(memorySyncRecords.id, id))
         .run();
 
-      if (patch.endpointKey?.trim()) {
-        this.setMemoryRecordEndpoint(id, patch.endpointKey);
+      const mergedRefs = [...existingRefs];
+      if (patch.externalMemoryId?.trim()) {
+        mergedRefs.push({
+          endpointKey: nextEndpoint,
+          vaultId: nextVault,
+          externalMemoryId: patch.externalMemoryId.trim(),
+        });
+      }
+      const dedupedRefs = this.dedupeMemoryRemoteRefs(mergedRefs, nextEndpoint);
+      if (nextEndpoint || dedupedRefs.length > 0) {
+        this.writeMemoryRecordProvenance(id, {
+          endpointKey: nextEndpoint,
+          remoteRefs: dedupedRefs,
+        });
       }
     });
   }
@@ -2005,24 +2212,142 @@ export class HatoRepository {
     return `memory_record_endpoint:${recordId}`;
   }
 
+  private dedupeMemoryRemoteRefs(
+    refs: readonly MemoryRemoteRef[],
+    fallbackEndpoint: string | null,
+  ): MemoryRemoteRef[] {
+    const out: MemoryRemoteRef[] = [];
+    const seen = new Set<string>();
+    for (const ref of refs) {
+      const extId = ref.externalMemoryId?.trim();
+      if (!extId) continue;
+      const endpointKey = ref.endpointKey?.trim() || fallbackEndpoint || null;
+      const vaultId = ref.vaultId?.trim() || null;
+      const key = `${endpointKey ?? ""}\0${vaultId ?? ""}\0${extId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ endpointKey, vaultId, externalMemoryId: extId });
+    }
+    return out;
+  }
+
+  private writeMemoryRecordProvenance(
+    recordId: string,
+    data: { endpointKey: string | null; remoteRefs: readonly MemoryRemoteRef[] },
+  ): void {
+    const cleanId = recordId.trim();
+    if (!cleanId) return;
+    const cleanEndpoint = data.endpointKey?.trim() || null;
+    const dedupedRefs = this.dedupeMemoryRemoteRefs(data.remoteRefs, cleanEndpoint);
+    const payload: StoredMemoryRecordProvenance = {};
+    if (cleanEndpoint) {
+      payload.endpointKey = cleanEndpoint;
+    }
+    if (dedupedRefs.length > 0) {
+      payload.remoteRefs = dedupedRefs;
+    }
+    this.setRuntimeSetting(this.memoryRecordEndpointKey(cleanId), payload);
+  }
+
   setMemoryRecordEndpoint(recordId: string, endpointKey: string | null | undefined): void {
     const cleanId = recordId.trim();
     const cleanEndpoint = endpointKey?.trim();
     if (!cleanId || !cleanEndpoint) return;
-    this.setRuntimeSetting(this.memoryRecordEndpointKey(cleanId), {
+    const existingRefs = this.getMemoryRecordRemoteRefs(cleanId).map((ref) => ({
+      ...ref,
+      endpointKey: ref.endpointKey ?? cleanEndpoint,
+    }));
+    this.writeMemoryRecordProvenance(cleanId, {
       endpointKey: cleanEndpoint,
+      remoteRefs: existingRefs,
     });
   }
 
   getMemoryRecordEndpoint(recordId: string): string | null {
     const cleanId = recordId.trim();
     if (!cleanId) return null;
-    const raw = this.getRuntimeSetting<{ endpointKey?: unknown }>(
+    const raw = this.getRuntimeSetting<StoredMemoryRecordProvenance>(
       this.memoryRecordEndpointKey(cleanId),
     );
     return typeof raw?.endpointKey === "string" && raw.endpointKey.trim()
       ? raw.endpointKey.trim()
       : null;
+  }
+
+  getMemoryRecordRemoteRefs(recordId: string): MemoryRemoteRef[] {
+    const cleanId = recordId.trim();
+    if (!cleanId) return [];
+    const raw = this.getRuntimeSetting<StoredMemoryRecordProvenance>(
+      this.memoryRecordEndpointKey(cleanId),
+    );
+    const fallbackEndpoint =
+      typeof raw?.endpointKey === "string" && raw.endpointKey.trim()
+        ? raw.endpointKey.trim()
+        : null;
+    const collected: MemoryRemoteRef[] = [];
+    if (Array.isArray(raw?.remoteRefs)) {
+      for (const item of raw.remoteRefs) {
+        if (!item || typeof item !== "object") continue;
+        const extId =
+          typeof item.externalMemoryId === "string" ? item.externalMemoryId.trim() : "";
+        if (!extId) continue;
+        const ep =
+          typeof item.endpointKey === "string" && item.endpointKey.trim()
+            ? item.endpointKey.trim()
+            : fallbackEndpoint;
+        const vault =
+          typeof item.vaultId === "string" && item.vaultId.trim() ? item.vaultId.trim() : null;
+        collected.push({ endpointKey: ep, vaultId: vault, externalMemoryId: extId });
+      }
+    }
+    const row = this.db
+      .select({
+        externalMemoryId: memorySyncRecords.externalMemoryId,
+        vaultId: memorySyncRecords.vaultId,
+      })
+      .from(memorySyncRecords)
+      .where(eq(memorySyncRecords.id, cleanId))
+      .get();
+    const rowExtId = row?.externalMemoryId?.trim() || "";
+    if (rowExtId && !collected.some((ref) => ref.externalMemoryId === rowExtId)) {
+      collected.push({
+        endpointKey: fallbackEndpoint,
+        vaultId: row?.vaultId?.trim() || null,
+        externalMemoryId: rowExtId,
+      });
+    }
+    return this.dedupeMemoryRemoteRefs(collected, fallbackEndpoint);
+  }
+
+  replaceMemoryRecordRemoteRefs(
+    recordId: string,
+    remainingRefs: readonly MemoryRemoteRef[],
+  ): void {
+    const cleanId = recordId.trim();
+    if (!cleanId) return;
+    this.db.transaction(() => {
+      const existingEndpoint = this.getMemoryRecordEndpoint(cleanId);
+      const deduped = this.dedupeMemoryRemoteRefs(remainingRefs, existingEndpoint);
+      const primary = deduped[deduped.length - 1] ?? null;
+      const effectiveEndpoint = primary?.endpointKey ?? existingEndpoint ?? null;
+      this.db
+        .update(memorySyncRecords)
+        .set({
+          externalMemoryId: primary?.externalMemoryId ?? null,
+          ...(primary?.vaultId ? { vaultId: primary.vaultId } : {}),
+          updatedAt: Date.now(),
+        })
+        .where(eq(memorySyncRecords.id, cleanId))
+        .run();
+      if (effectiveEndpoint || deduped.length > 0) {
+        this.writeMemoryRecordProvenance(cleanId, {
+          endpointKey: effectiveEndpoint,
+          remoteRefs: deduped,
+        });
+      } else {
+        this.deleteRuntimeSetting(this.memoryRecordEndpointKey(cleanId));
+      }
+    });
   }
 
   deleteMemoryRecordEndpoints(recordIds: string[]): void {
@@ -2163,7 +2488,11 @@ export class HatoRepository {
       for (const row of rows) {
         const view = toMemorySyncRecordView(row);
         const hitContent = view.content.toLowerCase().includes(needle);
-        const hitExtId = (view.externalMemoryId ?? "").toLowerCase().includes(needle);
+        const hitExtId =
+          (view.externalMemoryId ?? "").toLowerCase().includes(needle) ||
+          this.getMemoryRecordRemoteRefs(row.id).some((ref) =>
+            ref.externalMemoryId.toLowerCase().includes(needle),
+          );
         const hitSrcId = view.sourceMsgIds.some((id) => id.toLowerCase().includes(needle));
         if (hitContent || hitExtId || hitSrcId) {
           matched.push(view);
@@ -2186,6 +2515,8 @@ export class HatoRepository {
       .update(memorySyncRecords)
       .set({
         status: "erased",
+        externalMemoryId: null,
+        vaultId: null,
         errorCode: null,
         errorMessage: null,
         updatedAt: Date.now(),

@@ -13,6 +13,7 @@ import { streamSimpleWithRetry } from "../utils/llm-retry.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type {
   HatoRepository,
+  MemoryRemoteRef,
   MemorySyncBank,
   MemorySyncRecordView,
   RawMessageRecord,
@@ -73,6 +74,11 @@ export interface ForgetRunSummary {
   matchedContents: string[];
 }
 
+export type MemoryStoreSelection =
+  | { status: "matched"; store: MemoryStore; verifiedOriginalEndpoint: boolean }
+  | { status: "missing_provenance" }
+  | { status: "unavailable" };
+
 /**
  * Coordinates asynchronous neutral memory extraction (Curator slot), bank routing
  * (`persona` vs `tech`), pre-compaction retention, degraded retries, and `/forget`.
@@ -80,7 +86,13 @@ export interface ForgetRunSummary {
 export class MemoryCurator {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly userLocks = new Map<string, Promise<unknown>>();
+  private readonly inflightTasks = new Set<Promise<unknown>>();
   private readonly providerStores = new Map<string, MemoryStore>();
+  private readonly transientStores = new Set<MemoryStore>();
+  private readonly closedStores = new Set<MemoryStore>();
+  private disposed = false;
+  private disposePromise: Promise<void> | null = null;
+  private readonly disposeController = new AbortController();
   private curatorPrompt = DEFAULT_CURATOR_PROMPT;
 
   constructor(
@@ -173,7 +185,15 @@ export class MemoryCurator {
         const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
         if (normalizeMemoryEndpointKey(meCfg.baseUrl) === expectedKey) {
           const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
-          return fallback.isConfigured() ? fallback : null;
+          if (fallback.isConfigured()) {
+            if (this.disposed) {
+              fallback.close();
+              return null;
+            }
+            this.transientStores.add(fallback);
+            return fallback;
+          }
+          return null;
         }
       }
 
@@ -181,7 +201,11 @@ export class MemoryCurator {
         const hsCfg = resolveHindsightConfig(this.hatoConfig);
         if (normalizeMemoryEndpointKey(hsCfg.baseUrl) === expectedKey) {
           const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
-          return fallback.isConfigured() ? fallback : null;
+          if (fallback.isConfigured()) {
+            this.transientStores.add(fallback);
+            return fallback;
+          }
+          return null;
         }
       }
 
@@ -201,16 +225,71 @@ export class MemoryCurator {
     if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
       const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
       const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
-      return fallback.isConfigured() ? fallback : null;
+      if (fallback.isConfigured()) {
+        if (this.disposed) {
+          fallback.close();
+          return null;
+        }
+        this.transientStores.add(fallback);
+        return fallback;
+      }
+      return null;
     }
 
     if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
       const hsCfg = resolveHindsightConfig(this.hatoConfig);
       const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
-      return fallback.isConfigured() ? fallback : null;
+      if (fallback.isConfigured()) {
+        this.transientStores.add(fallback);
+        return fallback;
+      }
+      return null;
     }
 
     return null;
+  }
+
+  /**
+   * Select the target MemoryStore for a ledger record (shared by `/forget` and sync retries).
+   * Records that already hold a remote `externalMemoryId` without endpoint provenance are
+   * refused (`missing_provenance`) whenever the candidate store is endpoint-based, preventing
+   * cross-instance overwrites or false-positive erases.
+   */
+  selectStoreForRecord(params: {
+    provider: string;
+    endpointKey: string | null | undefined;
+    externalMemoryId: string | null | undefined;
+  }): MemoryStoreSelection {
+    const normalizedProvider = params.provider.trim();
+    if (!normalizedProvider || normalizedProvider === "none") {
+      return { status: "unavailable" };
+    }
+
+    const expectedKey = normalizeMemoryEndpointKey(params.endpointKey);
+    const hasExternalId = Boolean(params.externalMemoryId?.trim());
+
+    if (expectedKey) {
+      const store = this.resolveStoreForTarget(normalizedProvider, expectedKey);
+      if (!store || !store.isConfigured()) {
+        return { status: "unavailable" };
+      }
+      const resolvedKey = normalizeMemoryEndpointKey(store.endpointKey);
+      if (resolvedKey !== expectedKey) {
+        return { status: "unavailable" };
+      }
+      return { status: "matched", store, verifiedOriginalEndpoint: true };
+    }
+
+    const candidate = this.resolveStoreForTarget(normalizedProvider, null);
+    if (!candidate || !candidate.isConfigured()) {
+      return { status: "unavailable" };
+    }
+
+    if (hasExternalId && normalizeMemoryEndpointKey(candidate.endpointKey)) {
+      return { status: "missing_provenance" };
+    }
+
+    return { status: "matched", store: candidate, verifiedOriginalEndpoint: false };
   }
 
   reloadPrompt(): void {
@@ -227,6 +306,7 @@ export class MemoryCurator {
   }
 
   isActive(): boolean {
+    if (this.disposed) return false;
     return (
       this.getCuratorConfig().enabled &&
       Boolean(this.memoryStore && this.memoryStore.isConfigured())
@@ -239,7 +319,7 @@ export class MemoryCurator {
    */
   recordInteraction(canonicalUserId: string): void {
     this.clearUserTimer(canonicalUserId);
-    if (!this.isActive()) return;
+    if (this.disposed || !this.isActive()) return;
 
     const cfg = this.getCuratorConfig();
     const pending = this.repo.listMessagesPendingRetain(canonicalUserId, cfg.batchMessageThreshold + 1);
@@ -256,6 +336,7 @@ export class MemoryCurator {
     const idleMs = Math.max(1, cfg.idleRetainAfterMinutes) * 60_000;
     const timer = setTimeout(() => {
       this.timers.delete(canonicalUserId);
+      if (this.disposed) return;
       void this.retainPending(canonicalUserId).catch((err) => {
         logWarn(
           "CURATOR",
@@ -275,7 +356,7 @@ export class MemoryCurator {
     canonicalUserId: string,
     messagesToCompact: readonly RawMessageRecord[],
   ): Promise<RetainRunSummary> {
-    if (messagesToCompact.length === 0 || !this.isActive()) {
+    if (this.disposed || messagesToCompact.length === 0 || !this.isActive()) {
       return emptySummary();
     }
     const cutoffMsg = messagesToCompact[messagesToCompact.length - 1]!;
@@ -295,7 +376,7 @@ export class MemoryCurator {
     canonicalUserId: string,
     opts?: { includeDeniedRetries?: boolean },
   ): Promise<RetainRunSummary> {
-    if (!this.isActive()) {
+    if (this.disposed || !this.isActive()) {
       return emptySummary();
     }
     return this.runWithUserLock(canonicalUserId, () =>
@@ -312,7 +393,7 @@ export class MemoryCurator {
     canonicalUserId: string,
     opts?: { includeDenied?: boolean },
   ): Promise<Pick<RetainRunSummary, "retriedCount" | "syncedCount" | "degradedCount" | "deniedCount" | "errorCount" | "lastErrorCode" | "lastErrorMessage">> {
-    if (!this.memoryStore || !this.memoryStore.isConfigured()) {
+    if (this.disposed || !this.memoryStore || !this.memoryStore.isConfigured()) {
       return {
         retriedCount: 0,
         syncedCount: 0,
@@ -331,11 +412,12 @@ export class MemoryCurator {
    */
   async forgetByQuery(canonicalUserId: string, query: string): Promise<ForgetRunSummary> {
     const trimmed = query.trim();
-    if (!trimmed) {
+    if (!trimmed || this.disposed) {
       return emptyForgetSummary();
     }
 
     return this.runWithUserLock(canonicalUserId, async () => {
+      if (this.disposed) return emptyForgetSummary();
       const matches = this.repo.searchMemorySyncRecords(canonicalUserId, trimmed, 50);
       return this.eraseMatchedRecords(canonicalUserId, matches);
     });
@@ -343,11 +425,12 @@ export class MemoryCurator {
 
   async forgetByRecordIds(canonicalUserId: string, recordIds: string[]): Promise<ForgetRunSummary> {
     const cleanIds = [...new Set(recordIds.map((id) => id.trim()).filter(Boolean))];
-    if (cleanIds.length === 0) {
+    if (cleanIds.length === 0 || this.disposed) {
       return emptyForgetSummary();
     }
 
     return this.runWithUserLock(canonicalUserId, async () => {
+      if (this.disposed) return emptyForgetSummary();
       const matches = this.repo.getMemorySyncRecordsByIds(canonicalUserId, cleanIds);
       return this.eraseMatchedRecords(canonicalUserId, matches);
     });
@@ -357,12 +440,16 @@ export class MemoryCurator {
     canonicalUserId: string,
     matches: MemorySyncRecordView[],
   ): Promise<ForgetRunSummary> {
-    if (matches.length === 0) {
+    const targetMatches = matches.filter(
+      (m): m is MemorySyncRecordView & { bank: "persona" | "tech" } =>
+        m.bank === "persona" || m.bank === "tech",
+    );
+    if (targetMatches.length === 0) {
       return emptyForgetSummary();
     }
 
     const summary: ForgetRunSummary = {
-      matchedCount: matches.length,
+      matchedCount: targetMatches.length,
       erasedLocalCount: 0,
       erasedRemoteCount: 0,
       alreadyErasedCount: 0,
@@ -370,25 +457,44 @@ export class MemoryCurator {
       unmappedCount: 0,
       failedCount: 0,
       errors: [],
-      matchedContents: matches.map((m) => m.content),
+      matchedContents: targetMatches.map((m) => m.content),
     };
+
+    interface TrackedRemoteRef {
+      groupKey: string;
+      rawRef: MemoryRemoteRef;
+      externalMemoryId: string;
+    }
 
     const localIdsToErase: string[] = [];
     const syncedMissingExternalId: MemorySyncRecordView[] = [];
+    const recordRemoteRefs = new Map<string, { rec: MemorySyncRecordView; refs: TrackedRemoteRef[] }>();
     const groups = new Map<
       string,
       {
+        key: string;
         provider: string;
         endpointKey: string | null;
         bank: "persona" | "tech";
         vaultId: string | null;
-        records: MemorySyncRecordView[];
+        remoteIds: Set<string>;
+        recordIds: Set<string>;
       }
     >();
 
-    for (const rec of matches) {
-      if (rec.bank !== "persona" && rec.bank !== "tech") continue;
-      if (!rec.externalMemoryId) {
+    for (const rec of targetMatches) {
+      let rawRefs = this.repo.getMemoryRecordRemoteRefs(rec.id);
+      if (rawRefs.length === 0 && rec.externalMemoryId?.trim()) {
+        rawRefs = [
+          {
+            endpointKey: this.repo.getMemoryRecordEndpoint(rec.id),
+            vaultId: rec.vaultId?.trim() || null,
+            externalMemoryId: rec.externalMemoryId.trim(),
+          },
+        ];
+      }
+
+      if (rawRefs.length === 0) {
         if (rec.status === "synced") {
           syncedMissingExternalId.push(rec);
           summary.unmappedCount++;
@@ -400,15 +506,51 @@ export class MemoryCurator {
       }
 
       const provider = rec.provider?.trim() || "memoryecho";
-      const endpointKey = normalizeMemoryEndpointKey(this.repo.getMemoryRecordEndpoint(rec.id)) ?? null;
-      const vaultId = rec.vaultId?.trim() || null;
-      const key = `${provider}\0${endpointKey ?? ""}\0${rec.bank}\0${vaultId ?? ""}`;
-      let group = groups.get(key);
-      if (!group) {
-        group = { provider, endpointKey, bank: rec.bank, vaultId, records: [] };
-        groups.set(key, group);
+      const tracked: TrackedRemoteRef[] = [];
+      for (const ref of rawRefs) {
+        const extId = ref.externalMemoryId.trim();
+        if (!extId) continue;
+        const endpointKey = normalizeMemoryEndpointKey(ref.endpointKey) ?? null;
+        const vaultId = ref.vaultId?.trim() || rec.vaultId?.trim() || null;
+        const groupKey = `${provider}\0${endpointKey ?? ""}\0${rec.bank}\0${vaultId ?? ""}`;
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = {
+            key: groupKey,
+            provider,
+            endpointKey,
+            bank: rec.bank,
+            vaultId,
+            remoteIds: new Set<string>(),
+            recordIds: new Set<string>(),
+          };
+          groups.set(groupKey, group);
+        }
+        group.remoteIds.add(extId);
+        group.recordIds.add(rec.id);
+        tracked.push({
+          groupKey,
+          rawRef: {
+            endpointKey: ref.endpointKey ?? endpointKey,
+            vaultId,
+            externalMemoryId: extId,
+          },
+          externalMemoryId: extId,
+        });
       }
-      group.records.push(rec);
+
+      if (tracked.length === 0) {
+        if (rec.status === "synced") {
+          syncedMissingExternalId.push(rec);
+          summary.unmappedCount++;
+          summary.failedCount++;
+        } else {
+          localIdsToErase.push(rec.id);
+        }
+        continue;
+      }
+
+      recordRemoteRefs.set(rec.id, { rec, refs: tracked });
     }
 
     if (syncedMissingExternalId.length > 0) {
@@ -417,31 +559,56 @@ export class MemoryCurator {
       );
     }
 
+    type GroupOutcome =
+      | { status: "selection_failed" }
+      | {
+          status: "executed";
+          ok: boolean;
+          erasedSet: Set<string>;
+          alreadyErasedSet: Set<string>;
+          missingSet: Set<string>;
+          unmappedSet: Set<string>;
+          derivedCleanupFailed: boolean;
+          errorMessage?: string;
+        };
+
+    const groupOutcomes = new Map<string, GroupOutcome>();
+
     for (const group of groups.values()) {
-      const store = this.resolveStoreForTarget(group.provider, group.endpointKey);
-      if (!group.endpointKey && store && normalizeMemoryEndpointKey(store.endpointKey)) {
-        summary.failedCount += group.records.length;
+      if (this.disposed) {
+        groupOutcomes.set(group.key, { status: "selection_failed" });
+        summary.errors.push("MemoryCurator 已关闭，已保留未确认删除的记忆记录以便后续重试");
+        continue;
+      }
+
+      const sampleExtId = group.remoteIds.values().next().value ?? null;
+      const selection = this.selectStoreForRecord({
+        provider: group.provider,
+        endpointKey: group.endpointKey,
+        externalMemoryId: sampleExtId,
+      });
+      if (selection.status === "missing_provenance") {
+        groupOutcomes.set(group.key, { status: "selection_failed" });
         const vaultLabel = group.vaultId ? ` (vault=${group.vaultId})` : "";
         summary.errors.push(
-          `记忆提供商 ${group.provider}${vaultLabel} 的 ${group.records.length} 条记录缺少原始服务端点记录（可能来自升级前），无法确认归属实例；请先运行 scripts/backfill-memory-endpoints.ts 回填端点映射后再删除`,
+          `记忆提供商 ${group.provider}${vaultLabel} 的 ${group.recordIds.size} 条记录缺少原始服务端点记录（可能来自升级前），无法确认归属实例；请先运行 scripts/backfill-memory-endpoints.ts 回填端点映射后再删除`,
         );
         continue;
       }
-      if (!store || !store.isConfigured()) {
-        summary.failedCount += group.records.length;
+      if (selection.status !== "matched") {
+        groupOutcomes.set(group.key, { status: "selection_failed" });
         const endpointLabel = group.endpointKey ? ` @ ${group.endpointKey}` : "";
         const vaultLabel = group.vaultId ? ` (vault=${group.vaultId})` : "";
         summary.errors.push(
-          `原记忆提供商 ${group.provider}${endpointLabel}${vaultLabel} 当前不可用或与当前配置地址不一致，无法从远程 ${group.bank} 库删除 ${group.records.length} 条记录，请恢复原配置后重试`,
+          `原记忆提供商 ${group.provider}${endpointLabel}${vaultLabel} 当前不可用或与当前配置地址不一致，无法从远程 ${group.bank} 库删除 ${group.recordIds.size} 条记录，请恢复原配置后重试`,
         );
         continue;
       }
 
-      const remoteIds = group.records.map((r) => r.externalMemoryId!);
-      const eraseRes = await store.erase(canonicalUserId, {
+      const eraseRes = await selection.store.erase(canonicalUserId, {
         bank: group.bank,
         vaultId: group.vaultId,
-        memoryIds: remoteIds,
+        memoryIds: [...group.remoteIds],
       });
 
       const erasedSet = new Set(eraseRes.erased);
@@ -449,48 +616,86 @@ export class MemoryCurator {
       const missingSet = new Set(eraseRes.missing);
       const unmappedSet = new Set(eraseRes.unmapped);
 
-      let groupHadError = false;
-      if (eraseRes.derivedCleanupFailed) {
-        groupHadError = true;
-        for (const rec of group.records) {
-          const extId = rec.externalMemoryId!;
-          if (unmappedSet.has(extId)) {
-            summary.unmappedCount++;
+      groupOutcomes.set(group.key, {
+        status: "executed",
+        ok: eraseRes.ok,
+        erasedSet,
+        alreadyErasedSet,
+        missingSet,
+        unmappedSet,
+        derivedCleanupFailed: eraseRes.derivedCleanupFailed,
+        errorMessage: eraseRes.errorMessage,
+      });
+
+      for (const extId of group.remoteIds) {
+        if (unmappedSet.has(extId)) {
+          summary.unmappedCount++;
+        } else if (!eraseRes.derivedCleanupFailed) {
+          if (erasedSet.has(extId)) {
+            summary.erasedRemoteCount++;
+          } else if (alreadyErasedSet.has(extId)) {
+            summary.alreadyErasedCount++;
+          } else if (missingSet.has(extId)) {
+            summary.missingRemoteCount++;
           }
-          summary.failedCount++;
         }
+      }
+
+      if (eraseRes.derivedCleanupFailed) {
         summary.errors.push(
           eraseRes.errorMessage ??
             `远程 ${group.provider}/${group.bank} 衍生记忆清理未完成 (derivedCleanupFailed)，已保留本地台账以便重试`,
         );
-        continue;
+      } else {
+        const anyUnconfirmedInGroup = [...group.remoteIds].some(
+          (extId) =>
+            !erasedSet.has(extId) &&
+            !alreadyErasedSet.has(extId) &&
+            !(missingSet.has(extId) && !unmappedSet.has(extId)),
+        );
+        if (!eraseRes.ok || anyUnconfirmedInGroup) {
+          summary.errors.push(
+            eraseRes.errorMessage ?? `远程 ${group.provider}/${group.bank} 库删除失败`,
+          );
+        }
       }
+    }
 
-      for (const rec of group.records) {
-        const extId = rec.externalMemoryId!;
-        if (erasedSet.has(extId)) {
-          summary.erasedRemoteCount++;
-          localIdsToErase.push(rec.id);
-        } else if (alreadyErasedSet.has(extId)) {
-          summary.alreadyErasedCount++;
-          localIdsToErase.push(rec.id);
-        } else if (missingSet.has(extId) && !unmappedSet.has(extId)) {
-          summary.missingRemoteCount++;
-          localIdsToErase.push(rec.id);
-        } else if (unmappedSet.has(extId)) {
-          summary.unmappedCount++;
-          summary.failedCount++;
-          groupHadError = true;
+    for (const { rec, refs } of recordRemoteRefs.values()) {
+      const confirmedRefs: MemoryRemoteRef[] = [];
+      const remainingUnconfirmedRefs: MemoryRemoteRef[] = [];
+      let recHadDerivedCleanupFailed = false;
+
+      for (const tracked of refs) {
+        const outcome = groupOutcomes.get(tracked.groupKey);
+        if (!outcome || outcome.status !== "executed") {
+          remainingUnconfirmedRefs.push(tracked.rawRef);
+          continue;
+        }
+        if (outcome.derivedCleanupFailed) {
+          recHadDerivedCleanupFailed = true;
+          remainingUnconfirmedRefs.push(tracked.rawRef);
+          continue;
+        }
+        const extId = tracked.externalMemoryId;
+        const confirmed =
+          outcome.erasedSet.has(extId) ||
+          outcome.alreadyErasedSet.has(extId) ||
+          (outcome.missingSet.has(extId) && !outcome.unmappedSet.has(extId));
+        if (confirmed) {
+          confirmedRefs.push(tracked.rawRef);
         } else {
-          summary.failedCount++;
-          groupHadError = true;
+          remainingUnconfirmedRefs.push(tracked.rawRef);
         }
       }
 
-      if (!eraseRes.ok || groupHadError) {
-        summary.errors.push(
-          eraseRes.errorMessage ?? `远程 ${group.provider}/${group.bank} 库删除失败`,
-        );
+      if (remainingUnconfirmedRefs.length === 0) {
+        localIdsToErase.push(rec.id);
+      } else {
+        summary.failedCount++;
+        if (confirmedRefs.length > 0 && !recHadDerivedCleanupFailed) {
+          this.repo.replaceMemoryRecordRemoteRefs(rec.id, remainingUnconfirmedRefs);
+        }
       }
     }
 
@@ -502,10 +707,65 @@ export class MemoryCurator {
     return summary;
   }
 
-  dispose(): void {
+  private collectAllStores(): Set<MemoryStore> {
+    const stores = new Set<MemoryStore>();
+    if (this.memoryStore) stores.add(this.memoryStore);
+    for (const store of this.providerStores.values()) {
+      stores.add(store);
+    }
+    for (const store of this.transientStores) {
+      stores.add(store);
+    }
+    return stores;
+  }
+
+  dispose(): Promise<void> {
+    if (this.disposePromise) {
+      return this.disposePromise;
+    }
+    this.disposed = true;
+    if (!this.disposeController.signal.aborted) {
+      this.disposeController.abort();
+    }
     for (const key of [...this.timers.keys()]) {
       this.clearUserTimer(key);
     }
+
+    for (const store of this.collectAllStores()) {
+      try {
+        store.beginShutdown?.();
+      } catch {
+        // Ignore store beginShutdown errors on shutdown
+      }
+    }
+
+    const closeAllStores = () => {
+      for (const store of this.collectAllStores()) {
+        if (this.closedStores.has(store)) continue;
+        this.closedStores.add(store);
+        try {
+          store.close?.();
+        } catch {
+          // Ignore store cleanup errors on shutdown
+        }
+      }
+    };
+
+    const snapshot = [...this.inflightTasks, ...this.userLocks.values()];
+    if (snapshot.length === 0) {
+      closeAllStores();
+      this.disposePromise = Promise.resolve();
+      return this.disposePromise;
+    }
+
+    this.disposePromise = (async () => {
+      while (this.inflightTasks.size > 0 || this.userLocks.size > 0) {
+        await Promise.allSettled([...this.inflightTasks, ...this.userLocks.values()]);
+      }
+      closeAllStores();
+    })();
+
+    return this.disposePromise;
   }
 
   private clearUserTimer(canonicalUserId: string): void {
@@ -522,8 +782,10 @@ export class MemoryCurator {
       () => undefined,
       () => undefined,
     );
+    this.inflightTasks.add(tail);
     this.userLocks.set(canonicalUserId, tail);
     void tail.finally(() => {
+      this.inflightTasks.delete(tail);
       if (this.userLocks.get(canonicalUserId) === tail) {
         this.userLocks.delete(canonicalUserId);
       }
@@ -536,6 +798,9 @@ export class MemoryCurator {
     opts: { maxCreatedAt?: number; maxMsgId?: string; includeDeniedRetries: boolean },
   ): Promise<RetainRunSummary> {
     const summary = emptySummary();
+    if (this.disposed) {
+      return summary;
+    }
     const activeStore = this.memoryStore;
     if (!activeStore || !activeStore.isConfigured()) {
       return summary;
@@ -550,6 +815,10 @@ export class MemoryCurator {
     summary.lastErrorCode = retried.lastErrorCode;
     summary.lastErrorMessage = retried.lastErrorMessage;
 
+    if (this.disposed) {
+      return summary;
+    }
+
     const cfg = this.getCuratorConfig();
     let pending = this.repo.listMessagesPendingRetain(canonicalUserId, 200);
     if (opts.maxCreatedAt !== undefined && opts.maxMsgId !== undefined) {
@@ -563,6 +832,7 @@ export class MemoryCurator {
 
     const chunkSize = Math.max(2, cfg.maxBatchMessages);
     for (let i = 0; i < pending.length; i += chunkSize) {
+      if (this.disposed) break;
       const chunk = pending.slice(i, i + chunkSize);
       const lastMsg = chunk[chunk.length - 1]!;
       const hasUserOrEvent = chunk.some(
@@ -579,6 +849,7 @@ export class MemoryCurator {
       try {
         extracted = await this.extractMemoriesWithCuratorLlm(canonicalUserId, chunk);
       } catch (err) {
+        if (this.disposed) break;
         const msg = err instanceof Error ? err.message : String(err);
         logWarn("CURATOR", `extraction LLM call failed for ${canonicalUserId}: ${msg}`);
         summary.errorCount++;
@@ -586,13 +857,19 @@ export class MemoryCurator {
         break;
       }
 
+      if (this.disposed) break;
+
       const sourceMsgIds = chunk.map((m) => m.id);
       const fallbackStamp = formatFullDateTime(lastMsg.createdAt, this.getEffectiveTimezone(canonicalUserId));
+      let stoppedByDispose = false;
 
       const persistBankItems = async (bank: MemorySyncBank, items: CuratorFactItem[]) => {
         for (const item of items) {
+          if (this.disposed) {
+            stoppedByDispose = true;
+            break;
+          }
           const formatted = formatDistilledMemory(item, fallbackStamp);
-          summary.extractedCount++;
 
           const storeForItem = activeStore;
           const res = await storeForItem.retain(canonicalUserId, {
@@ -600,6 +877,13 @@ export class MemoryCurator {
             role: "user",
             content: formatted,
           });
+
+          if (this.disposed && !res.ok && !res.externalMemoryId) {
+            stoppedByDispose = true;
+            break;
+          }
+
+          summary.extractedCount++;
 
           this.repo.insertMemorySyncRecord({
             canonicalUserId,
@@ -626,7 +910,13 @@ export class MemoryCurator {
       };
 
       await persistBankItems("persona", extracted.persona);
-      await persistBankItems("tech", extracted.tech);
+      if (!stoppedByDispose) {
+        await persistBankItems("tech", extracted.tech);
+      }
+
+      if (stoppedByDispose) {
+        break;
+      }
 
       if (extracted.openLoops && extracted.openLoops.length > 0) {
         const tz = this.getEffectiveTimezone(canonicalUserId);
@@ -683,14 +973,26 @@ export class MemoryCurator {
       lastErrorMessage: undefined as string | undefined,
     };
 
+    if (this.disposed) {
+      return out;
+    }
+
     const maxRetries = 40;
     const pageSize = 40;
     let cursor: { createdAt: number; id: string } | undefined =
       this.repo.getMemoryRetryCursor(canonicalUserId) ?? undefined;
-    let wrappedAround = false;
+    let wrappedAround = cursor === undefined;
     let lastVisitedCursor: { createdAt: number; id: string } | null = null;
+    const visitedIds = new Set<string>();
 
     while (out.retriedCount < maxRetries) {
+      if (this.disposed) {
+        if (lastVisitedCursor) {
+          this.repo.setMemoryRetryCursor(canonicalUserId, lastVisitedCursor);
+        }
+        break;
+      }
+
       const retryables = this.repo.listRetryableMemorySyncRecords(canonicalUserId, {
         includeDenied,
         limit: pageSize,
@@ -707,17 +1009,32 @@ export class MemoryCurator {
         break;
       }
 
+      let hitVisited = false;
+      let stoppedByDispose = false;
       for (const rec of retryables) {
+        if (this.disposed) {
+          stoppedByDispose = true;
+          break;
+        }
         if (out.retriedCount >= maxRetries) break;
-        lastVisitedCursor = { createdAt: rec.createdAt, id: rec.id };
+        if (visitedIds.has(rec.id)) {
+          hitVisited = true;
+          break;
+        }
+        visitedIds.add(rec.id);
 
         const expectedEndpoint = this.repo.getMemoryRecordEndpoint(rec.id);
-        const targetStore = this.resolveStoreForTarget(rec.provider, expectedEndpoint);
-        if (!targetStore || !targetStore.isConfigured()) {
+        const selection = this.selectStoreForRecord({
+          provider: rec.provider,
+          endpointKey: expectedEndpoint,
+          externalMemoryId: rec.externalMemoryId,
+        });
+        if (selection.status !== "matched") {
+          lastVisitedCursor = { createdAt: rec.createdAt, id: rec.id };
           continue;
         }
 
-        out.retriedCount++;
+        const targetStore = selection.store;
         const res = await targetStore.retain(canonicalUserId, {
           bank: rec.bank,
           role: "user",
@@ -725,13 +1042,32 @@ export class MemoryCurator {
           vaultId: rec.vaultId ?? undefined,
         });
 
+        if (this.disposed && !res.ok && !res.externalMemoryId) {
+          stoppedByDispose = true;
+          break;
+        }
+
+        out.retriedCount++;
+        lastVisitedCursor = { createdAt: rec.createdAt, id: rec.id };
+
+        const hadExternalId = Boolean(rec.externalMemoryId?.trim());
+        const expectedKey = normalizeMemoryEndpointKey(expectedEndpoint);
+        const targetEndpointKey = normalizeMemoryEndpointKey(targetStore.endpointKey);
+        const canUpdateRemoteBinding =
+          !hadExternalId ||
+          (selection.verifiedOriginalEndpoint &&
+            Boolean(expectedKey) &&
+            expectedKey === targetEndpointKey);
+
         this.repo.updateMemorySyncRecord(rec.id, {
           vaultId: res.vaultId ?? rec.vaultId,
-          externalMemoryId: res.externalMemoryId ?? rec.externalMemoryId,
+          externalMemoryId: canUpdateRemoteBinding
+            ? (res.externalMemoryId ?? rec.externalMemoryId)
+            : rec.externalMemoryId,
           status: res.status,
           errorCode: res.errorCode ?? null,
           errorMessage: res.errorMessage ?? null,
-          endpointKey: targetStore.endpointKey ?? null,
+          ...(canUpdateRemoteBinding ? { endpointKey: targetStore.endpointKey ?? null } : {}),
         });
 
         if (res.status === "synced") out.syncedCount++;
@@ -743,11 +1079,31 @@ export class MemoryCurator {
         if (res.errorMessage) out.lastErrorMessage = res.errorMessage;
       }
 
+      if (stoppedByDispose) {
+        if (lastVisitedCursor) {
+          this.repo.setMemoryRetryCursor(canonicalUserId, lastVisitedCursor);
+        }
+        break;
+      }
+
+      if (hitVisited) {
+        this.repo.setMemoryRetryCursor(
+          canonicalUserId,
+          out.retriedCount >= maxRetries ? lastVisitedCursor : null,
+        );
+        break;
+      }
       if (out.retriedCount >= maxRetries) {
         this.repo.setMemoryRetryCursor(canonicalUserId, lastVisitedCursor);
         break;
       }
       if (retryables.length < pageSize) {
+        if (out.retriedCount === 0 && cursor !== undefined && !wrappedAround) {
+          wrappedAround = true;
+          cursor = undefined;
+          this.repo.setMemoryRetryCursor(canonicalUserId, null);
+          continue;
+        }
         this.repo.setMemoryRetryCursor(canonicalUserId, null);
         break;
       }
@@ -847,6 +1203,7 @@ export class MemoryCurator {
                 apiKey,
                 sessionId: `${canonicalUserId}:curator`,
                 disableContinuation: true,
+                signal: this.disposeController.signal,
                 ...(supportsCustomFetchOption(resolved.model.api) ? { fetch: scopedFetch } : {}),
                 reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
               },
@@ -854,6 +1211,7 @@ export class MemoryCurator {
           {
             model: resolved.model,
             slot: "CURATOR",
+            signal: this.disposeController.signal,
           },
         );
         for await (const ev of stream) {
@@ -868,32 +1226,38 @@ export class MemoryCurator {
         return stream.result();
       });
     } catch (err) {
-      const latencyMs = Math.max(1, Math.round(performance.now() - callStartPerf));
-      try {
-        this.repo.insertTurnTrace({
-          canonicalUserId,
-          slot: "curator",
-          provider: resolved.providerSlug,
-          modelId: resolved.model.id,
-          api: String(resolved.model.api),
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          cacheHitRate: 0,
-          ttftMs: latencyMs,
-          tps: null,
-          userPreview: `[记忆提炼] 分析 ${messages.length} 条日志`,
-          recalledIds: [],
-          timeCardText: `${baseCuratorSnapshot}\n[error] ${summarizeError(err)}`,
-          toolCalls: [],
-          steps: buildFailedTraceSteps([], err),
-          latencyMs,
-        });
-      } catch {
-        // Ignore trace DB error
+      if (!this.disposed) {
+        const latencyMs = Math.max(1, Math.round(performance.now() - callStartPerf));
+        try {
+          this.repo.insertTurnTrace({
+            canonicalUserId,
+            slot: "curator",
+            provider: resolved.providerSlug,
+            modelId: resolved.model.id,
+            api: String(resolved.model.api),
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            cacheHitRate: 0,
+            ttftMs: latencyMs,
+            tps: null,
+            userPreview: `[记忆提炼] 分析 ${messages.length} 条日志`,
+            recalledIds: [],
+            timeCardText: `${baseCuratorSnapshot}\n[error] ${summarizeError(err)}`,
+            toolCalls: [],
+            steps: buildFailedTraceSteps([], err),
+            latencyMs,
+          });
+        } catch {
+          // Ignore trace DB error
+        }
       }
       throw err;
+    }
+
+    if (this.disposed) {
+      throw new Error("MemoryCurator 已关闭");
     }
 
     const nowPerf = performance.now();

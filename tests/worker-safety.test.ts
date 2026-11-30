@@ -327,16 +327,16 @@ await conn.closed;
       ).pooledSessions;
       const pooledEntry = pooledMap.get("t_resume_pooled_race");
       expect(pooledEntry).toBeDefined();
-      const originalClose = pooledEntry!.conn.close.bind(pooledEntry!.conn);
+      const originalCloseDetailed = pooledEntry!.conn.closeDetailed.bind(pooledEntry!.conn);
       let releaseClose!: () => void;
       const closeGate = new Promise<void>((r) => {
         releaseClose = r;
       });
       let closeCalled = false;
-      pooledEntry!.conn.close = async () => {
+      pooledEntry!.conn.closeDetailed = async () => {
         closeCalled = true;
         await closeGate;
-        await originalClose();
+        return originalCloseDetailed();
       };
 
       const abortPromiseA = runnerA.abort("t_resume_pooled_race");

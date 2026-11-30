@@ -86,6 +86,12 @@ export interface ExecutionProgressCallback {
   approvedConfirmKey?: string;
 }
 
+export interface WorkerAbortOutcome {
+  processExitUnconfirmed?: boolean;
+  unconfirmedPids?: number[];
+  unconfirmedPgids?: number[];
+}
+
 export interface ExecutionRunner {
   execute(
     ticket: TicketExecutionHandle,
@@ -100,8 +106,8 @@ export interface ExecutionRunner {
     callbacks?: ExecutionProgressCallback,
   ): Promise<WorkerResult>;
 
-  abort(ticketId: string): Promise<void>;
-  abortAll?(): Promise<void>;
+  abort(ticketId: string): Promise<WorkerAbortOutcome | void>;
+  abortAll?(): Promise<WorkerAbortOutcome | void>;
 }
 
 export interface WorkerExecutionDispatcher {
@@ -118,8 +124,8 @@ export interface WorkerExecutionDispatcher {
     callbacks?: ExecutionProgressCallback,
   ): Promise<WorkerResult>;
 
-  abort(ticketId: string): Promise<void>;
-  abortAll(): Promise<void>;
+  abort(ticketId: string): Promise<WorkerAbortOutcome | void>;
+  abortAll(): Promise<WorkerAbortOutcome | void>;
 }
 
 export interface TicketLiveMetaUpdate {
@@ -134,6 +140,7 @@ export interface TicketLiveMetaUpdate {
   confirmPrompt?: string;
   createdAt: number;
   updatedAt: number;
+  revision?: number;
 }
 
 export interface TicketActivitySink {

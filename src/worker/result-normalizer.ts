@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type Stats,
+} from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { WorkerResultSchema, type WorkerResult } from "../dispatch/schema.js";
@@ -117,12 +125,25 @@ export function normalizeExternalCliResult(
     ? []
     : collectNewArtifacts(params.workspaceDir, params.beforeFilesSnapshot);
 
+  const isTruncatedFinalJson =
+    !parsedJsonText && isTruncatedStructuredWorkerResultText(params.finalText, params.ticketId);
+  const hasIncompleteStructuredResult = hasCorruptedManifest || isTruncatedFinalJson;
   const partialSensitiveArtifacts = [
     ...explicitInspection.partialSensitiveArtifacts,
-    ...(!parsedJsonText
+    ...(isTruncatedFinalJson
       ? extractPartialSensitiveArtifacts(params.finalText, params.workspaceDir)
       : []),
   ];
+  const partialTruncatedArtifacts = [
+    ...explicitInspection.partialTruncatedArtifacts,
+    ...(isTruncatedFinalJson
+      ? extractPartialTruncatedArtifacts(params.finalText, params.workspaceDir)
+      : []),
+  ];
+  const proseSensitiveHints =
+    !parsedJsonText && !isTruncatedFinalJson
+      ? extractPartialSensitiveArtifacts(params.finalText, params.workspaceDir)
+      : [];
 
   const baseResult = resolveBaseWorkerResult({
     params,
@@ -132,31 +153,76 @@ export function normalizeExternalCliResult(
     newFiles,
   });
 
-  const conservativeNewFiles = hasCorruptedManifest
-    ? newFiles.map((artifact) => ({ ...artifact, sensitive: true as const }))
+  const confirmedManifestPaths = new Set<string>();
+  if (!explicitInspection.hasUnreadableManifest) {
+    const trustedLists: ReadonlyArray<readonly WorkerResult["artifacts"][number][]> = [
+      explicit?.accepted ? explicit.result.artifacts : [],
+      explicitInspection.secondaryAcceptedArtifacts,
+      parsedJsonText?.accepted ? parsedJsonText.result.artifacts : [],
+    ];
+    for (const list of trustedLists) {
+      for (const item of list) {
+        const resolvedPath = resolveAuthorizedWorkspacePath(item.path, params.workspaceDir);
+        if (resolvedPath) {
+          confirmedManifestPaths.add(resolvedPath);
+        }
+      }
+    }
+  }
+
+  const conservativeNewFiles = hasIncompleteStructuredResult
+    ? newFiles.map((artifact) =>
+        confirmedManifestPaths.has(artifact.path)
+          ? artifact
+          : { ...artifact, sensitive: true as const },
+      )
     : newFiles;
 
-  // Always aggregate artifact sensitivity across every round source (explicit manifest,
-  // finalText JSON, partial/corrupted raw text, and new workspace files when relevant)
-  // so an accepted result from one source cannot drop `sensitive: true` from another.
+  const conservativePartialTruncated = hasIncompleteStructuredResult
+    ? partialTruncatedArtifacts.map((artifact) =>
+        confirmedManifestPaths.has(artifact.path)
+          ? artifact
+          : { ...artifact, sensitive: true as const },
+      )
+    : [];
+
+  // Always aggregate artifact sensitivity across every round source (explicit manifests,
+  // finalText JSON, partial/corrupted manifest or truncated envelope, and new workspace files
+  // when relevant) so an accepted result from one source cannot drop `sensitive: true` from another.
   const mergedArtifactsRaw = mergeArtifacts(
     params.workspaceDir,
     baseResult.artifacts,
     explicit?.result.artifacts ?? [],
+    explicitInspection.secondaryArtifacts,
     parsedJsonText?.result.artifacts ?? [],
     partialSensitiveArtifacts,
-    hasCorruptedManifest ? conservativeNewFiles : [],
+    conservativePartialTruncated,
+    hasIncompleteStructuredResult ? conservativeNewFiles : [],
   );
-  const finalArtifacts = hasCorruptedManifest
-    ? mergedArtifactsRaw.map((artifact) => ({ ...artifact, sensitive: true as const }))
-    : mergedArtifactsRaw;
+  const proseSensitivePaths = new Set(proseSensitiveHints.map((item) => item.path));
+  const finalArtifacts = mergedArtifactsRaw.map((artifact) => {
+    const unconfirmedIncomplete =
+      hasIncompleteStructuredResult && !confirmedManifestPaths.has(artifact.path);
+    return artifact.sensitive === true ||
+      unconfirmedIncomplete ||
+      proseSensitivePaths.has(artifact.path)
+      ? { ...artifact, sensitive: true as const }
+      : artifact;
+  });
 
   const caveats = [...baseResult.caveats];
   if (hasCorruptedManifest) {
     const corruptedCaveat =
-      "结果清单文件损坏或截断，未确认的新增文件已按敏感文件拦截，未自动外发或载入图片上下文。";
+      "结果清单文件无法读取、损坏或截断，未确认的新增文件已按敏感文件拦截，未自动外发或载入图片上下文。";
     if (!caveats.includes(corruptedCaveat)) {
       caveats.push(corruptedCaveat);
+    }
+  }
+  if (isTruncatedFinalJson) {
+    const truncatedStdoutCaveat =
+      "标准输出结构化结果被截断，未由完整清单确认分类的附件已按敏感文件暂缓自动外发与图片上下文载入。";
+    if (!caveats.includes(truncatedStdoutCaveat)) {
+      caveats.push(truncatedStdoutCaveat);
     }
   }
 
@@ -368,8 +434,12 @@ interface ParsedStructuredWorkerResult {
 
 interface ExplicitResultInspection {
   parsed: ParsedStructuredWorkerResult | null;
+  secondaryArtifacts: WorkerResult["artifacts"];
+  secondaryAcceptedArtifacts: WorkerResult["artifacts"];
   corruptedManifestPaths: string[];
+  hasUnreadableManifest: boolean;
   partialSensitiveArtifacts: WorkerResult["artifacts"];
+  partialTruncatedArtifacts: WorkerResult["artifacts"];
 }
 
 function inspectExplicitResultFiles(
@@ -399,21 +469,56 @@ function inspectExplicitResultFiles(
   });
 
   let parsedResult: ParsedStructuredWorkerResult | null = null;
+  const secondaryArtifacts: WorkerResult["artifacts"] = [];
+  const secondaryAcceptedArtifacts: WorkerResult["artifacts"] = [];
   const corruptedManifestPaths: string[] = [];
+  let hasUnreadableManifest = false;
   const partialSensitiveArtifacts: WorkerResult["artifacts"] = [];
+  const partialTruncatedArtifacts: WorkerResult["artifacts"] = [];
 
   for (const { path, isShared } of candidates) {
-    if (!existsSync(path)) continue;
-    let rawText = "";
+    let lstat: Stats;
     try {
-      if (runEpoch !== undefined) {
-        const st = statSync(path);
-        if (st.mtimeMs < runEpoch) {
-          continue;
-        }
+      lstat = lstatSync(path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue;
       }
-      rawText = readFileSync(path, "utf8");
-    } catch {
+      continue;
+    }
+
+    let st: Stats = lstat;
+    let statError = false;
+    if (lstat.isSymbolicLink()) {
+      try {
+        st = statSync(path);
+      } catch {
+        statError = true;
+      }
+    }
+
+    if (runEpoch !== undefined && st.mtimeMs < runEpoch) {
+      continue;
+    }
+
+    let rawText = "";
+    let readFailed = statError || !st.isFile();
+    if (!readFailed) {
+      try {
+        rawText = readFileSync(path, "utf8");
+      } catch {
+        readFailed = true;
+      }
+    }
+
+    if (readFailed) {
+      // Only trigger conservative protection when we can attribute this manifest path
+      // to the current ticket and round without risking cross-ticket interference.
+      if (!isShared || !isSharedWorkspace) {
+        corruptedManifestPaths.push(path);
+        hasUnreadableManifest = true;
+      }
       continue;
     }
 
@@ -434,14 +539,19 @@ function inspectExplicitResultFiles(
           continue;
         }
       }
-      if (isShared && isSharedWorkspace) {
-        const ticketIdMatch = rawText.match(/"ticket_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
-        if (ticketIdMatch?.[1] && unescapeJsonStringLiteral(ticketIdMatch[1]).trim() !== ticketId) {
-          continue;
-        }
+      const ticketIdMatch = rawText.match(/"ticket_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const matchedTicketId = ticketIdMatch?.[1]
+        ? unescapeJsonStringLiteral(ticketIdMatch[1]).trim()
+        : "";
+      if (matchedTicketId && matchedTicketId !== ticketId) {
+        continue;
+      }
+      if (isShared && isSharedWorkspace && matchedTicketId !== ticketId) {
+        continue;
       }
       corruptedManifestPaths.push(path);
       partialSensitiveArtifacts.push(...extractPartialSensitiveArtifacts(rawText, workspaceDir));
+      partialTruncatedArtifacts.push(...extractPartialTruncatedArtifacts(rawText, workspaceDir));
       continue;
     }
 
@@ -453,8 +563,14 @@ function inspectExplicitResultFiles(
       continue;
     }
     if (
+      typeof parsed.ticket_id === "string" &&
+      parsed.ticket_id.trim() &&
+      parsed.ticket_id.trim() !== ticketId
+    ) {
+      continue;
+    }
+    if (
       isShared &&
-      runEpoch !== undefined &&
       isSharedWorkspace &&
       (typeof parsed.ticket_id !== "string" || parsed.ticket_id.trim() !== ticketId)
     ) {
@@ -462,15 +578,9 @@ function inspectExplicitResultFiles(
     }
     const coerced = coerceWorkerResult(ticketId, parsed, workspaceDir);
     if (!coerced) {
-      if (
-        typeof parsed.ticket_id === "string" &&
-        parsed.ticket_id.trim() &&
-        parsed.ticket_id.trim() !== ticketId
-      ) {
-        continue;
-      }
       corruptedManifestPaths.push(path);
       partialSensitiveArtifacts.push(...extractPartialSensitiveArtifacts(rawText, workspaceDir));
+      partialTruncatedArtifacts.push(...extractPartialTruncatedArtifacts(rawText, workspaceDir));
       continue;
     }
     if (
@@ -479,7 +589,7 @@ function inspectExplicitResultFiles(
       exitCode !== undefined &&
       exitCode !== 0 &&
       coerced.status === "done" &&
-      parsed.ticket_id !== ticketId
+      (typeof parsed.ticket_id !== "string" || parsed.ticket_id.trim() !== ticketId)
     ) {
       continue;
     }
@@ -490,14 +600,24 @@ function inspectExplicitResultFiles(
       hasHardFailure,
       timedOut,
     });
-    parsedResult = { result: coerced, accepted };
-    break;
+    if (!parsedResult) {
+      parsedResult = { result: coerced, accepted };
+    } else {
+      secondaryArtifacts.push(...coerced.artifacts);
+      if (accepted) {
+        secondaryAcceptedArtifacts.push(...coerced.artifacts);
+      }
+    }
   }
 
   return {
     parsed: parsedResult,
+    secondaryArtifacts,
+    secondaryAcceptedArtifacts,
     corruptedManifestPaths,
+    hasUnreadableManifest,
     partialSensitiveArtifacts,
+    partialTruncatedArtifacts,
   };
 }
 
@@ -563,12 +683,184 @@ function tryParseJsonWorkerResult(
   }
 }
 
+function stripTopLevelJsonFenceForTruncation(text: string): string {
+  const trimmed = text.trim();
+  const closedFence = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
+  if (closedFence) {
+    return closedFence[1]!.trim();
+  }
+  const openFence = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*)$/i);
+  if (openFence) {
+    return openFence[1]!.trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Returns true only when `finalText` is a truncated top-level WorkerResult JSON envelope
+ * belonging to `ticketId` (as opposed to ordinary prose containing JSON examples).
+ */
+export function isTruncatedStructuredWorkerResultText(
+  finalText: string,
+  ticketId: string,
+): boolean {
+  const candidateText = stripTopLevelJsonFenceForTruncation(finalText);
+  if (!candidateText.startsWith("{")) return false;
+  try {
+    JSON.parse(candidateText);
+    return false;
+  } catch {
+    // Expected for truncated JSON envelopes
+  }
+
+  const ticketIdMatch = candidateText.match(/"ticket_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
+  if (ticketIdMatch?.[1] !== undefined) {
+    const parsedTicketId = unescapeJsonStringLiteral(ticketIdMatch[1]).trim();
+    if (parsedTicketId !== ticketId) {
+      return false;
+    }
+  }
+
+  const topLevelKeys = new Set<string>();
+  let sawValueForArtifacts = false;
+  let topLevelArtifactsArray = false;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  let expectingTopLevelValueForKey: string | null = null;
+  let sawColonForTopLevelKey = false;
+  let closedAtRoot = false;
+
+  for (let i = 0; i < candidateText.length; i++) {
+    const ch = candidateText[i]!;
+    if (closedAtRoot) {
+      if (!/\s/.test(ch)) {
+        return false;
+      }
+      continue;
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        if (depth === 1 && stringStart !== -1 && expectingTopLevelValueForKey === null) {
+          const rawKey = candidateText.slice(stringStart + 1, i);
+          const key = unescapeJsonStringLiteral(rawKey);
+          let j = i + 1;
+          while (j < candidateText.length && /\s/.test(candidateText[j]!)) j++;
+          if (candidateText[j] === ":") {
+            topLevelKeys.add(key);
+            expectingTopLevelValueForKey = key;
+            sawColonForTopLevelKey = false;
+          }
+        }
+        stringStart = -1;
+      }
+      continue;
+    }
+
+    if (depth === 1 && expectingTopLevelValueForKey !== null) {
+      if (!sawColonForTopLevelKey) {
+        if (ch === ":") {
+          sawColonForTopLevelKey = true;
+        }
+        continue;
+      }
+      if (/\s/.test(ch)) continue;
+      if (expectingTopLevelValueForKey === "artifacts") {
+        sawValueForArtifacts = true;
+        if (ch === "[") {
+          topLevelArtifactsArray = true;
+        }
+      }
+      expectingTopLevelValueForKey = null;
+      sawColonForTopLevelKey = false;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stringStart = i;
+      continue;
+    }
+
+    if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0) {
+        closedAtRoot = true;
+      }
+    }
+  }
+
+  if (topLevelKeys.size === 0) return false;
+  if (sawValueForArtifacts && !topLevelArtifactsArray) return false;
+  let hasSignatureKey = false;
+  for (const key of topLevelKeys) {
+    if (!WORKER_RESULT_ALLOWED_KEYS.has(key)) {
+      return false;
+    }
+    if (WORKER_RESULT_SIGNATURE_KEYS.has(key)) {
+      hasSignatureKey = true;
+    }
+  }
+  return hasSignatureKey;
+}
+
 function unescapeJsonStringLiteral(raw: string): string {
   try {
     return JSON.parse(`"${raw}"`) as string;
   } catch {
     return raw;
   }
+}
+
+export function extractPartialTruncatedArtifacts(
+  finalText: string,
+  workspaceDir: string,
+): WorkerResult["artifacts"] {
+  if (!finalText || !workspaceDir) return [];
+  const artifactsIdx = finalText.search(/"artifacts"\s*:\s*\[/);
+  if (artifactsIdx < 0) return [];
+  const tail = finalText.slice(artifactsIdx);
+  const artifacts: WorkerResult["artifacts"] = [];
+  const seen = new Set<string>();
+  const objectPattern = /\{[^{}]*(?:\}|$)/g;
+  for (const match of tail.matchAll(objectPattern)) {
+    const segment = match[0];
+    const pathMatch = segment.match(/"path"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (!pathMatch?.[1]) continue;
+    const rawPath = unescapeJsonStringLiteral(pathMatch[1]);
+    const resolvedPath = resolveAuthorizedWorkspacePath(rawPath, workspaceDir);
+    if (!resolvedPath || seen.has(resolvedPath) || !existsSync(resolvedPath)) continue;
+    seen.add(resolvedPath);
+    const filenameMatch = segment.match(/"filename"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const filename =
+      (filenameMatch?.[1] ? unescapeJsonStringLiteral(filenameMatch[1]) : "") ||
+      basename(rawPath) ||
+      resolvedPath.split("/").pop() ||
+      rawPath;
+    const ext = filename.includes(".") ? `.${filename.split(".").pop()!.toLowerCase()}` : "";
+    const sendAsMatch = segment.match(/"send_as"\s*:\s*"(photo|file)"/);
+    const sendAs: "photo" | "file" =
+      sendAsMatch?.[1] === "photo" || IMAGE_EXTENSIONS.has(ext) ? "photo" : "file";
+    const markedSensitive = /"sensitive"\s*:\s*true\b/.test(segment);
+    artifacts.push({
+      path: resolvedPath,
+      filename,
+      send_as: sendAs,
+      ...(markedSensitive ? { sensitive: true } : {}),
+    });
+  }
+  return artifacts;
 }
 
 export function extractPartialSensitiveArtifacts(

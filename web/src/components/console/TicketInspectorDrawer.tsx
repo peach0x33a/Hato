@@ -14,7 +14,14 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type TicketSummary, type WorkerActivityItem } from "@/api";
+import {
+  api,
+  fetchLatestTicketSummary,
+  mergeTicketSummary,
+  resolveTicketAbortToast,
+  type TicketSummary,
+  type WorkerActivityItem,
+} from "@/api";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button";
 import { EASE_OUT } from "@/lib/ease";
@@ -276,6 +283,50 @@ export function TicketInspectorDrawer({
   const [actionBusy, setActionBusy] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const activeTicketIdRef = useRef<string | null>(ticketId);
+  activeTicketIdRef.current = ticketId;
+  const lastTicketRef = useRef<{ id: string; status: string } | null>(null);
+  lastTicketRef.current = ticket ? { id: ticket.id, status: ticket.status } : null;
+
+  const refreshTicketDetail = useCallback(async (targetId: string) => {
+    try {
+      const latest = await fetchLatestTicketSummary(targetId);
+      if (latest && activeTicketIdRef.current === targetId) {
+        setTicket((prev) => mergeTicketSummary(prev, latest));
+      }
+    } catch {
+      // Non-fatal; SSE stream or periodic sync will reconcile.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ticketId) return;
+    const matched = activeTickets.find((t) => t.id === ticketId);
+    if (!matched) {
+      if (lastTicketRef.current?.id === ticketId && ACTIVE_STATUSES.has(lastTicketRef.current.status)) {
+        void refreshTicketDetail(ticketId);
+      }
+      return;
+    }
+    setTicket((prev) => {
+      const merged = mergeTicketSummary(prev, matched);
+      if (
+        prev &&
+        merged !== prev &&
+        prev.id === merged.id &&
+        prev.revision === merged.revision &&
+        prev.updatedAt === merged.updatedAt &&
+        prev.status === merged.status &&
+        prev.confirmToken === merged.confirmToken &&
+        prev.confirmPrompt === merged.confirmPrompt &&
+        prev.progressNote === merged.progressNote &&
+        prev.workspaceDir === merged.workspaceDir
+      ) {
+        return prev;
+      }
+      return merged;
+    });
+  }, [ticketId, activeTickets, refreshTicketDetail]);
 
   useEffect(() => {
     setConfirmingAbort(false);
@@ -288,20 +339,29 @@ export function TicketInspectorDrawer({
     }
 
     const fallback = activeTickets.find((t) => t.id === ticketId) ?? null;
-    if (fallback) {
-      setTicket(fallback);
+    setTicket((prev) => {
+      const base = prev?.id === ticketId ? prev : null;
+      return fallback ? mergeTicketSummary(base, fallback) : base;
+    });
+    if (!fallback) {
+      void refreshTicketDetail(ticketId);
     }
     setItems([]);
 
     const unsub = api.subscribeTicketStream(
       ticketId,
       (ev) => {
+        if (activeTicketIdRef.current !== ticketId) return;
         setConnected(true);
         if (ev.type === "snapshot") {
-          setTicket(ev.ticket);
+          if (ev.ticket.id === ticketId) {
+            setTicket((prev) => mergeTicketSummary(prev, ev.ticket));
+          }
           setItems(ev.items);
         } else if (ev.type === "ticket") {
-          setTicket(ev.ticket);
+          if (ev.ticket.id === ticketId) {
+            setTicket((prev) => mergeTicketSummary(prev, ev.ticket));
+          }
         } else if (ev.type === "item") {
           setItems((prev) => {
             const idx = prev.findIndex(
@@ -392,9 +452,11 @@ export function TicketInspectorDrawer({
     setActionBusy(true);
     try {
       const res = await api.abortTicket(ticket.id);
-      onToast({ title: "已中止后台任务", description: res.message, status: "info" });
+      const toastMeta = resolveTicketAbortToast(res);
+      onToast({ title: toastMeta.title, description: res.message, status: toastMeta.status });
       setConfirmingAbort(false);
       await onTicketMutated();
+      await refreshTicketDetail(ticket.id);
     } catch (err) {
       onToast({
         title: "中止任务失败",
@@ -408,9 +470,11 @@ export function TicketInspectorDrawer({
 
   const handleConfirm = async (approved: boolean) => {
     if (!ticket) return;
+    const targetId = ticket.id;
     setActionBusy(true);
     try {
-      await onConfirmTicket(ticket.id, approved, ticket.confirmToken);
+      await onConfirmTicket(targetId, approved, ticket.confirmToken);
+      await refreshTicketDetail(targetId);
     } finally {
       setActionBusy(false);
     }

@@ -38,6 +38,12 @@ interface RawVaultPayload {
   updated_at?: unknown;
 }
 
+interface InflightVaultDiscovery {
+  controller: AbortController;
+  waiters: Set<symbol>;
+  promise: Promise<string | null>;
+}
+
 /**
  * MemoryEcho (https://docs.artific.social/MemoryEcho/) REST API provider.
  * Uses `query-readonly` for non-polluting semantic recall, `append-*-message`
@@ -45,8 +51,16 @@ interface RawVaultPayload {
  */
 export class MemoryEchoStore implements MemoryStore {
   readonly providerName = "memoryecho";
-  private readonly vaultResolveLocks = new Map<string, Promise<string | null>>();
+  private readonly vaultResolveLocks = new Map<string, InflightVaultDiscovery>();
+  private shuttingDown = false;
+  private closed = false;
+  private readonly discoveryCloseController = new AbortController();
+  private readonly closeController = new AbortController();
   private boundApiKey: string | undefined;
+
+  private get isStopping(): boolean {
+    return this.shuttingDown || this.closed;
+  }
 
   get endpointKey(): string | undefined {
     return normalizeMemoryEndpointKey(this.config.baseUrl);
@@ -59,6 +73,30 @@ export class MemoryEchoStore implements MemoryStore {
     private readonly apiKeyOverride?: string,
   ) {
     this.boundApiKey = this.resolveInitialApiKey(config, apiKeyOverride);
+  }
+
+  beginShutdown(): void {
+    if (!this.shuttingDown) {
+      this.shuttingDown = true;
+    }
+    if (!this.discoveryCloseController.signal.aborted) {
+      this.discoveryCloseController.abort();
+    }
+    for (const [lockKey, entry] of this.vaultResolveLocks.entries()) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort();
+      }
+      this.vaultResolveLocks.delete(lockKey);
+    }
+  }
+
+  close(): void {
+    this.beginShutdown();
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.closeController.signal.aborted) {
+      this.closeController.abort();
+    }
   }
 
   updateConfig(nextConfig: ResolvedMemoryEchoConfig): void {
@@ -96,7 +134,7 @@ export class MemoryEchoStore implements MemoryStore {
   async resolveVaultId(
     canonicalUserId: string,
     bank: MemorySyncBank,
-    opts?: { createIfMissing?: boolean },
+    opts?: { createIfMissing?: boolean; signal?: AbortSignal },
   ): Promise<string | null> {
     const target = this.captureRequestTarget();
     return this.resolveVaultIdWithTarget(canonicalUserId, bank, target, opts);
@@ -106,8 +144,12 @@ export class MemoryEchoStore implements MemoryStore {
     canonicalUserId: string,
     bank: MemorySyncBank,
     target: { baseUrl: string; endpointKey: string | undefined; apiKey: string | undefined; timeoutMs: number },
-    opts?: { createIfMissing?: boolean },
+    opts?: { createIfMissing?: boolean; signal?: AbortSignal },
   ): Promise<string | null> {
+    if (this.isStopping || opts?.signal?.aborted) {
+      return null;
+    }
+
     const configured = this.config.vaults[bank]?.trim();
     if (configured) return configured;
 
@@ -117,28 +159,106 @@ export class MemoryEchoStore implements MemoryStore {
       return cached.vaultId.trim();
     }
 
-    const lockKey = `${target.endpointKey ?? "default"}:${canonicalUserId}:${bank}`;
-    const inflight = this.vaultResolveLocks.get(lockKey);
-    if (inflight) return inflight;
-
-    const promise = this.discoverOrCreateVault(
-      canonicalUserId,
-      bank,
-      settingKey,
-      opts?.createIfMissing ?? false,
-      target,
-    );
-    this.vaultResolveLocks.set(lockKey, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.vaultResolveLocks.get(lockKey) === promise) {
-        this.vaultResolveLocks.delete(lockKey);
-      }
+    const createIfMissing = opts?.createIfMissing ?? false;
+    const lockKey = `${target.endpointKey ?? "default"}:${canonicalUserId}:${bank}:${createIfMissing ? "create" : "lookup"}`;
+    let entry = this.vaultResolveLocks.get(lockKey);
+    if (entry && entry.controller.signal.aborted) {
+      entry = undefined;
     }
+
+    if (!entry) {
+      const controller = new AbortController();
+      const waiters = new Set<symbol>();
+      const createdEntry: InflightVaultDiscovery = {
+        controller,
+        waiters,
+        promise: Promise.resolve(null),
+      };
+      createdEntry.promise = this.discoverOrCreateVault(
+        canonicalUserId,
+        bank,
+        settingKey,
+        createIfMissing,
+        target,
+        controller.signal,
+      ).finally(() => {
+        if (this.vaultResolveLocks.get(lockKey) === createdEntry) {
+          this.vaultResolveLocks.delete(lockKey);
+        }
+      });
+      entry = createdEntry;
+      this.vaultResolveLocks.set(lockKey, entry);
+    }
+
+    const waiterId = Symbol("vault-waiter");
+    const activeEntry = entry;
+    activeEntry.waiters.add(waiterId);
+
+    return await new Promise<string | null>((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        opts?.signal?.removeEventListener("abort", onCallerAbort);
+        this.discoveryCloseController.signal.removeEventListener("abort", onStoreClose);
+        activeEntry.waiters.delete(waiterId);
+      };
+      const abortIfUnreferenced = (forceAbort: boolean) => {
+        if (forceAbort || activeEntry.waiters.size === 0 || this.isStopping) {
+          if (!activeEntry.controller.signal.aborted) {
+            activeEntry.controller.abort();
+          }
+          if (this.vaultResolveLocks.get(lockKey) === activeEntry) {
+            this.vaultResolveLocks.delete(lockKey);
+          }
+        }
+      };
+      const onCallerAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        abortIfUnreferenced(false);
+        resolve(null);
+      };
+      const onStoreClose = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        abortIfUnreferenced(true);
+        resolve(null);
+      };
+
+      if (this.isStopping) {
+        onStoreClose();
+        return;
+      }
+      if (opts?.signal?.aborted) {
+        onCallerAbort();
+        return;
+      }
+
+      opts?.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      this.discoveryCloseController.signal.addEventListener("abort", onStoreClose, { once: true });
+
+      activeEntry.promise.then(
+        (val) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve(val);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
   }
 
   async retain(canonicalUserId: string, input: MemoryRetainInput): Promise<MemoryRetainResult> {
+    if (this.isStopping) {
+      return { ok: false, status: "error", errorMessage: "MemoryEcho 已关闭" };
+    }
     const target = this.captureRequestTarget();
     const apiKey = target.apiKey;
     if (!this.config.enabled || !apiKey) {
@@ -175,6 +295,10 @@ export class MemoryEchoStore implements MemoryStore {
           errorMessage: err instanceof Error ? err.message : String(err),
         };
       }
+    }
+
+    if (this.isStopping) {
+      return { ok: false, status: "error", errorMessage: "MemoryEcho 已关闭" };
     }
 
     if (!vaultId) {
@@ -255,6 +379,16 @@ export class MemoryEchoStore implements MemoryStore {
     canonicalUserId: string,
     params: { bank: MemorySyncBank; query: string; limit?: number; signal?: AbortSignal },
   ): Promise<MemoryRecallResult> {
+    if (this.isStopping || params.signal?.aborted) {
+      return {
+        ok: false,
+        bank: params.bank,
+        items: [],
+        degraded: true,
+        errorMessage: this.isStopping ? "MemoryEcho 已关闭" : "请求已取消",
+      };
+    }
+
     const target = this.captureRequestTarget();
     const apiKey = target.apiKey;
     if (!this.config.enabled || !apiKey) {
@@ -272,9 +406,34 @@ export class MemoryEchoStore implements MemoryStore {
       return { ok: true, bank: params.bank, items: [], degraded: false };
     }
 
-    const vaultId = await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
-      createIfMissing: false,
-    });
+    let vaultId: string | null;
+    try {
+      vaultId = await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
+        createIfMissing: false,
+        signal: params.signal,
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      logWarn("MEMORY", `MemoryEcho recall vault lookup failed: ${errorMessage}`);
+      return {
+        ok: false,
+        bank: params.bank,
+        items: [],
+        degraded: true,
+        ...(err instanceof MemoryEchoBillingError ? { errorCode: err.errorCode } : {}),
+        errorMessage,
+      };
+    }
+
+    if (this.isStopping || params.signal?.aborted) {
+      return {
+        ok: false,
+        bank: params.bank,
+        items: [],
+        degraded: true,
+        errorMessage: this.isStopping ? "MemoryEcho 已关闭" : "请求已取消",
+      };
+    }
     if (!vaultId) {
       return { ok: true, bank: params.bank, items: [], degraded: false };
     }
@@ -290,6 +449,7 @@ export class MemoryEchoStore implements MemoryStore {
       baseUrl: target.baseUrl,
       timeoutMs: target.timeoutMs,
       signal: params.signal,
+      abortOnShutdown: true,
     });
 
     if (res.statusCode === 402) {
@@ -335,6 +495,17 @@ export class MemoryEchoStore implements MemoryStore {
     canonicalUserId: string,
     params: { bank: MemorySyncBank; memoryIds: string[]; vaultId?: string | null },
   ): Promise<MemoryEraseResult> {
+    if (this.isStopping) {
+      return {
+        ok: false,
+        erased: [],
+        alreadyErased: [],
+        missing: [],
+        unmapped: [],
+        derivedCleanupFailed: false,
+        errorMessage: "MemoryEcho 已关闭",
+      };
+    }
     const cleanIds = [...new Set(params.memoryIds.map((id) => id.trim()).filter(Boolean))];
     if (cleanIds.length === 0) {
       return {
@@ -361,17 +532,44 @@ export class MemoryEchoStore implements MemoryStore {
       };
     }
 
-    const vaultId =
-      params.vaultId?.trim() ||
-      (await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
-        createIfMissing: false,
-      }));
+    let vaultId: string | null = params.vaultId?.trim() || null;
+    if (!vaultId) {
+      try {
+        vaultId = await this.resolveVaultIdWithTarget(canonicalUserId, params.bank, target, {
+          createIfMissing: false,
+        });
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        logWarn("MEMORY", `MemoryEcho erase vault lookup failed: ${errorMessage}`);
+        return {
+          ok: false,
+          erased: [],
+          alreadyErased: [],
+          missing: [],
+          unmapped: [],
+          derivedCleanupFailed: false,
+          errorMessage,
+        };
+      }
+    }
+
+    if (this.isStopping) {
+      return {
+        ok: false,
+        erased: [],
+        alreadyErased: [],
+        missing: [],
+        unmapped: [],
+        derivedCleanupFailed: false,
+        errorMessage: "MemoryEcho 已关闭",
+      };
+    }
     if (!vaultId) {
       return {
         ok: false,
         erased: [],
         alreadyErased: [],
-        missing: cleanIds,
+        missing: [],
         unmapped: [],
         derivedCleanupFailed: false,
         errorMessage: `未找到 ${params.bank} 记忆库（Vault）`,
@@ -387,7 +585,33 @@ export class MemoryEchoStore implements MemoryStore {
       derivedCleanupFailed: false,
     };
 
+    const mergeEraseData = (data: {
+      erased?: unknown;
+      already_erased?: unknown;
+      missing?: unknown;
+      unmapped?: unknown;
+      derived_cleanup_failed?: unknown;
+      derivedCleanupFailed?: unknown;
+    } | null) => {
+      agg.erased.push(...readStringArray(data?.erased));
+      agg.alreadyErased.push(...readStringArray(data?.already_erased));
+      agg.missing.push(...readStringArray(data?.missing));
+      agg.unmapped.push(...readStringArray(data?.unmapped));
+      if (data?.derived_cleanup_failed === true || data?.derivedCleanupFailed === true) {
+        agg.derivedCleanupFailed = true;
+      }
+    };
+
+    const erasePath = `/api/v1/memory/vaults/${encodeURIComponent(vaultId)}/messages/erase`;
+    let hadFailure = false;
+
     for (let i = 0; i < cleanIds.length; i += MAX_ERASE_BATCH) {
+      if (this.isStopping) {
+        hadFailure = true;
+        agg.errorMessage = agg.errorMessage ?? "MemoryEcho 已关闭";
+        break;
+      }
+
       const chunk = cleanIds.slice(i, i + MAX_ERASE_BATCH);
       const res = await this.requestJson<{
         erased?: unknown;
@@ -396,7 +620,7 @@ export class MemoryEchoStore implements MemoryStore {
         unmapped?: unknown;
         derived_cleanup_failed?: unknown;
         derivedCleanupFailed?: unknown;
-      }>(`/api/v1/memory/vaults/${encodeURIComponent(vaultId)}/messages/erase`, {
+      }>(erasePath, {
         method: "POST",
         body: { memory_ids: chunk },
         apiKey,
@@ -404,21 +628,48 @@ export class MemoryEchoStore implements MemoryStore {
         timeoutMs: target.timeoutMs,
       });
 
-      if (!res.ok) {
-        return {
-          ...agg,
-          ok: false,
-          errorMessage: res.errorMessage ?? `HTTP ${res.statusCode}`,
-        };
+      if (res.ok) {
+        mergeEraseData(res.data);
+        continue;
       }
 
-      agg.erased.push(...readStringArray(res.data?.erased));
-      agg.alreadyErased.push(...readStringArray(res.data?.already_erased));
-      agg.missing.push(...readStringArray(res.data?.missing));
-      agg.unmapped.push(...readStringArray(res.data?.unmapped));
-      if (res.data?.derived_cleanup_failed === true || res.data?.derivedCleanupFailed === true) {
-        agg.derivedCleanupFailed = true;
+      if (!this.isStopping && chunk.length > 1) {
+        for (const singleId of chunk) {
+          if (this.isStopping) {
+            hadFailure = true;
+            agg.errorMessage = agg.errorMessage ?? "MemoryEcho 已关闭";
+            break;
+          }
+          const singleRes = await this.requestJson<{
+            erased?: unknown;
+            already_erased?: unknown;
+            missing?: unknown;
+            unmapped?: unknown;
+            derived_cleanup_failed?: unknown;
+            derivedCleanupFailed?: unknown;
+          }>(erasePath, {
+            method: "POST",
+            body: { memory_ids: [singleId] },
+            apiKey,
+            baseUrl: target.baseUrl,
+            timeoutMs: target.timeoutMs,
+          });
+          if (singleRes.ok) {
+            mergeEraseData(singleRes.data);
+          } else {
+            hadFailure = true;
+            agg.errorMessage =
+              agg.errorMessage ?? (singleRes.errorMessage ?? `HTTP ${singleRes.statusCode}`);
+          }
+        }
+      } else {
+        hadFailure = true;
+        agg.errorMessage = agg.errorMessage ?? (res.errorMessage ?? `HTTP ${res.statusCode}`);
       }
+    }
+
+    if (hadFailure) {
+      agg.ok = false;
     }
 
     return agg;
@@ -434,6 +685,7 @@ export class MemoryEchoStore implements MemoryStore {
       apiKey,
       baseUrl: target.baseUrl,
       timeoutMs: target.timeoutMs,
+      abortOnShutdown: true,
     });
     if (!res.ok || !Array.isArray(res.data)) {
       throw new Error(res.errorMessage ?? `列出记忆库失败 (HTTP ${res.statusCode})`);
@@ -457,6 +709,7 @@ export class MemoryEchoStore implements MemoryStore {
       apiKey,
       baseUrl: target.baseUrl,
       timeoutMs: target.timeoutMs,
+      abortOnShutdown: true,
     });
 
     if (!res.ok || !res.data) return null;
@@ -487,7 +740,9 @@ export class MemoryEchoStore implements MemoryStore {
     settingKey: string,
     createIfMissing: boolean,
     target: { baseUrl: string; apiKey: string | undefined; timeoutMs: number },
+    discoverySignal: AbortSignal,
   ): Promise<string | null> {
+    if (this.isStopping || discoverySignal.aborted) return null;
     const apiKey = target.apiKey;
     if (!apiKey) return null;
 
@@ -497,23 +752,42 @@ export class MemoryEchoStore implements MemoryStore {
       apiKey,
       baseUrl: target.baseUrl,
       timeoutMs: target.timeoutMs,
+      signal: discoverySignal,
+      abortOnShutdown: true,
     });
 
-    if (existingListRes.ok && Array.isArray(existingListRes.data)) {
-      const matched = existingListRes.data
-        .map(normalizeVault)
-        .find((v) => v && v.name === targetName);
-      if (matched) {
-        this.repo.setRuntimeSetting(settingKey, {
-          vaultId: matched.id,
-          name: matched.name,
-          updatedAt: Date.now(),
-        });
-        return matched.id;
-      }
+    if (this.isStopping || discoverySignal.aborted) {
+      return null;
     }
 
-    if (!createIfMissing) {
+    if (existingListRes.statusCode === 402) {
+      const code = readString(existingListRes.data?.error_code) ?? "BILLING_DENIED";
+      const msg = readString(existingListRes.data?.error) ?? `查询 MemoryEcho Vault 被拒 (${code})`;
+      throw new MemoryEchoBillingError(code, msg);
+    }
+
+    if (!existingListRes.ok || !Array.isArray(existingListRes.data)) {
+      throw new Error(
+        existingListRes.errorMessage ?? `查询记忆库失败 (HTTP ${existingListRes.statusCode})`,
+      );
+    }
+
+    const matched = existingListRes.data
+      .map(normalizeVault)
+      .find((v) => v && v.name === targetName);
+    if (matched) {
+      if (this.isStopping || discoverySignal.aborted) {
+        return null;
+      }
+      this.repo.setRuntimeSetting(settingKey, {
+        vaultId: matched.id,
+        name: matched.name,
+        updatedAt: Date.now(),
+      });
+      return matched.id;
+    }
+
+    if (!createIfMissing || this.isStopping || discoverySignal.aborted) {
       return null;
     }
 
@@ -534,7 +808,13 @@ export class MemoryEchoStore implements MemoryStore {
       apiKey,
       baseUrl: target.baseUrl,
       timeoutMs: target.timeoutMs,
+      signal: discoverySignal,
+      abortOnShutdown: true,
     });
+
+    if (this.isStopping || discoverySignal.aborted) {
+      return null;
+    }
 
     if (createRes.statusCode === 402) {
       const code = readString(createRes.data?.error_code) ?? "BILLING_DENIED";
@@ -549,6 +829,10 @@ export class MemoryEchoStore implements MemoryStore {
     const created = normalizeVault(createRes.data);
     if (!created) {
       throw new Error("MemoryEcho 创建记忆库响应缺少 id");
+    }
+
+    if (this.isStopping || discoverySignal.aborted) {
+      return null;
     }
 
     this.repo.setRuntimeSetting(settingKey, {
@@ -569,6 +853,7 @@ export class MemoryEchoStore implements MemoryStore {
       baseUrl: string;
       timeoutMs: number;
       signal?: AbortSignal;
+      abortOnShutdown?: boolean;
     },
   ): Promise<{
     ok: boolean;
@@ -576,6 +861,15 @@ export class MemoryEchoStore implements MemoryStore {
     data: (T & MemoryEchoErrorPayload) | null;
     errorMessage?: string;
   }> {
+    if (this.isStopping || opts.signal?.aborted) {
+      return {
+        ok: false,
+        statusCode: 0,
+        data: null,
+        errorMessage: this.isStopping ? "MemoryEcho 已关闭" : "请求已取消",
+      };
+    }
+
     const url = `${opts.baseUrl}${path}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${opts.apiKey}`,
@@ -585,8 +879,17 @@ export class MemoryEchoStore implements MemoryStore {
     }
 
     try {
-      const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
-      const signal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
+      const signals: AbortSignal[] = [
+        AbortSignal.timeout(opts.timeoutMs),
+        this.closeController.signal,
+      ];
+      if (opts.abortOnShutdown) {
+        signals.push(this.discoveryCloseController.signal);
+      }
+      if (opts.signal) {
+        signals.push(opts.signal);
+      }
+      const signal = AbortSignal.any(signals);
       const response = await this.proxyRouter.runWithScope(MEMORYECHO_PROXY_SCOPE, () =>
         this.proxyRouter.scopedFetch(
           url,

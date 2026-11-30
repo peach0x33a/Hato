@@ -15,7 +15,11 @@ import { computeContextToken, getProcessContextSecret } from "../dispatch/contex
 import type { WorkerMandate, WorkerResult } from "../dispatch/schema.js";
 import { selectWorkerSkills } from "../skills/loader.js";
 import { logInfo, logWarn, summarizeError } from "../utils/logger.js";
-import { AcpSessionConnection } from "./acp/client.js";
+import {
+  AcpSessionConnection,
+  abortAllActiveAcpProbes,
+  type AcpCloseOutcome,
+} from "./acp/client.js";
 import { evaluateAcpPermissionRequest } from "./acp/permission-policy.js";
 import type { WorkerExecutionMode } from "./acp/types.js";
 import { workerActivityHub } from "./activity-stream.js";
@@ -26,10 +30,12 @@ import {
   type ContextMcpSpec,
 } from "./overlay.js";
 import { normalizeExternalCliResult, snapshotWorkspaceFiles } from "./result-normalizer.js";
-import type {
-  ExecutionProgressCallback,
-  ExecutionRunner,
-  TicketExecutionHandle,
+import {
+  mergeWorkerAbortOutcomes,
+  type ExecutionProgressCallback,
+  type ExecutionRunner,
+  type TicketExecutionHandle,
+  type WorkerAbortOutcome,
 } from "./backend.js";
 
 const SENSITIVE_KEY_RE =
@@ -275,6 +281,9 @@ export interface ExternalCliRunnerDeps {
   getMcpConfig: () => McpConfig;
   proxyRouter: ScopedProxyRouter;
   spawnProcess?: typeof spawn;
+  cancelGraceMs?: number;
+  killGraceMs?: number;
+  postKillWaitMs?: number;
   verifyBackendCapabilities?: (
     backend: ExternalCliBackend,
     command: string,
@@ -331,14 +340,64 @@ const SESSION_POOL_TTL_MS = 15 * 60 * 1000;
  * Uses Agent Client Protocol (JSON-RPC 2.0 over stdio) for session lifecycle,
  * MCP injection, permission mediation, live activity streaming, and cancellation.
  */
+function summarizeAcpCloseOutcomes(outcomes: readonly AcpCloseOutcome[]): WorkerAbortOutcome {
+  const uniqueOutcomes = new Set(outcomes);
+  let processExitUnconfirmed = false;
+  const unconfirmedPids = new Set<number>();
+  const unconfirmedPgids = new Set<number>();
+
+  for (const outcome of uniqueOutcomes) {
+    if (!outcome.confirmed) {
+      processExitUnconfirmed = true;
+      if (outcome.pid !== undefined) {
+        unconfirmedPids.add(outcome.pid);
+      }
+      if (outcome.pgid !== undefined) {
+        unconfirmedPgids.add(outcome.pgid);
+      }
+    }
+  }
+
+  if (!processExitUnconfirmed) {
+    return { processExitUnconfirmed: false };
+  }
+  return {
+    processExitUnconfirmed: true,
+    unconfirmedPids: [...unconfirmedPids],
+    ...(unconfirmedPgids.size > 0 ? { unconfirmedPgids: [...unconfirmedPgids] } : {}),
+  };
+}
+
 export class ExternalCliRunner implements ExecutionRunner {
   private readonly activeExecutions = new Map<string, ActiveAcpExecution>();
   private readonly pooledSessions = new Map<string, PooledAcpSession>();
   private readonly abortingTickets = new Map<string, number>();
   private readonly pendingConfirmKeyByTicket = new Map<string, string>();
   private readonly approvedConfirmKeysByTicket = new Map<string, Set<string>>();
+  private readonly inFlightCloses = new Map<
+    AcpSessionConnection,
+    { ticketId: string; promise: Promise<AcpCloseOutcome> }
+  >();
 
   constructor(private readonly deps: ExternalCliRunnerDeps) {}
+
+  private closeTrackedConnection(
+    ticketId: string,
+    conn: AcpSessionConnection,
+  ): Promise<AcpCloseOutcome> {
+    const existing = this.inFlightCloses.get(conn);
+    if (existing) {
+      return existing.promise;
+    }
+    const promise = conn
+      .closeDetailed()
+      .catch((): AcpCloseOutcome => ({ confirmed: false }))
+      .finally(() => {
+        this.inFlightCloses.delete(conn);
+      });
+    this.inFlightCloses.set(conn, { ticketId, promise });
+    return promise;
+  }
 
   async execute(
     ticket: TicketExecutionHandle,
@@ -394,9 +453,11 @@ export class ExternalCliRunner implements ExecutionRunner {
     return signal.aborted || this.abortingTickets.has(ticketId);
   }
 
-  async abort(ticketId: string): Promise<void> {
+  async abort(ticketId: string): Promise<WorkerAbortOutcome> {
     const prevCount = this.abortingTickets.get(ticketId) ?? 0;
     this.abortingTickets.set(ticketId, prevCount + 1);
+    // Keep the event loop alive until all ACP cancel() + closeDetailed() promises finish.
+    const keepaliveTimer = setInterval(() => undefined, 1000);
     try {
       // Abort active execution and detach pooled session synchronously before any await
       // so a concurrent resume() cannot slip in and start prompting.
@@ -409,14 +470,32 @@ export class ExternalCliRunner implements ExecutionRunner {
         clearTimeout(pooled.timer);
         this.pooledSessions.delete(ticketId);
       }
+
+      const closePromises = new Set<Promise<AcpCloseOutcome>>();
+      for (const entry of this.inFlightCloses.values()) {
+        if (entry.ticketId === ticketId) {
+          closePromises.add(entry.promise);
+        }
+      }
+
       if (pooled) {
-        await pooled.conn.close().catch(() => undefined);
+        closePromises.add(this.closeTrackedConnection(ticketId, pooled.conn));
       }
       if (execution?.conn) {
         await execution.conn.cancel().catch(() => undefined);
-        await execution.conn.close().catch(() => undefined);
+        closePromises.add(this.closeTrackedConnection(ticketId, execution.conn));
       }
+
+      for (const entry of this.inFlightCloses.values()) {
+        if (entry.ticketId === ticketId) {
+          closePromises.add(entry.promise);
+        }
+      }
+
+      const outcomes = closePromises.size > 0 ? await Promise.all([...closePromises]) : [];
+      return summarizeAcpCloseOutcomes(outcomes);
     } finally {
+      clearInterval(keepaliveTimer);
       const cur = this.abortingTickets.get(ticketId) ?? 1;
       if (cur <= 1) {
         this.abortingTickets.delete(ticketId);
@@ -426,12 +505,28 @@ export class ExternalCliRunner implements ExecutionRunner {
     }
   }
 
-  async abortAll(): Promise<void> {
-    const ids = new Set<string>([
-      ...this.activeExecutions.keys(),
-      ...this.pooledSessions.keys(),
-    ]);
-    await Promise.all([...ids].map((id) => this.abort(id)));
+  async abortAll(): Promise<WorkerAbortOutcome> {
+    const keepaliveTimer = setInterval(() => undefined, 1000);
+    try {
+      const ids = new Set<string>([
+        ...this.activeExecutions.keys(),
+        ...this.pooledSessions.keys(),
+        ...[...this.inFlightCloses.values()].map((entry) => entry.ticketId),
+      ]);
+      const ticketOutcomes = await Promise.all([...ids].map((id) => this.abort(id)));
+      const remainingCloseOutcomes =
+        this.inFlightCloses.size > 0
+          ? await Promise.all([...this.inFlightCloses.values()].map((entry) => entry.promise))
+          : [];
+      const probeOutcomes = await abortAllActiveAcpProbes();
+      return mergeWorkerAbortOutcomes([
+        ...ticketOutcomes,
+        summarizeAcpCloseOutcomes(remainingCloseOutcomes),
+        summarizeAcpCloseOutcomes(probeOutcomes),
+      ]);
+    } finally {
+      clearInterval(keepaliveTimer);
+    }
   }
 
   private buildAbortedResult(ticketId: string, activityPersistDir: string): WorkerResult {
@@ -464,7 +559,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     clearTimeout(entry.timer);
     this.pooledSessions.delete(ticketId);
     if (entry.backend !== backend || !entry.conn.isAlive) {
-      void entry.conn.close().catch(() => undefined);
+      void this.closeTrackedConnection(ticketId, entry.conn);
       return null;
     }
     return entry;
@@ -479,13 +574,13 @@ export class ExternalCliRunner implements ExecutionRunner {
     const existing = this.pooledSessions.get(ticketId);
     if (existing) {
       clearTimeout(existing.timer);
-      void existing.conn.close().catch(() => undefined);
+      void this.closeTrackedConnection(ticketId, existing.conn);
     }
     const timer = setTimeout(() => {
       const cur = this.pooledSessions.get(ticketId);
       if (cur && cur.conn === conn) {
         this.pooledSessions.delete(ticketId);
-        void conn.close().catch(() => undefined);
+        void this.closeTrackedConnection(ticketId, conn);
       }
     }, SESSION_POOL_TTL_MS);
     timer.unref();
@@ -720,7 +815,7 @@ export class ExternalCliRunner implements ExecutionRunner {
 
     if (this.isTicketAborted(ticket.ticketId, signal)) {
       if (pooled) {
-        await pooled.conn.close().catch(() => undefined);
+        await this.closeTrackedConnection(ticket.ticketId, pooled.conn);
       }
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
@@ -739,6 +834,9 @@ export class ExternalCliRunner implements ExecutionRunner {
         cwd: mandate.workspace_dir,
         env: overlay.env,
         spawnProcess: this.deps.spawnProcess,
+        cancelGraceMs: this.deps.cancelGraceMs,
+        killGraceMs: this.deps.killGraceMs,
+        postKillWaitMs: this.deps.postKillWaitMs,
         callbacks: turnCallbacks,
       });
       promptText = "";
@@ -746,7 +844,7 @@ export class ExternalCliRunner implements ExecutionRunner {
 
     execution.conn = conn;
     if (this.isTicketAborted(ticket.ticketId, signal)) {
-      await conn.close().catch(() => undefined);
+      await this.closeTrackedConnection(ticket.ticketId, conn);
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
 
@@ -810,7 +908,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     }
 
     if (this.isTicketAborted(ticket.ticketId, signal) && !promptResult.timedOut) {
-      await conn.close().catch(() => undefined);
+      await this.closeTrackedConnection(ticket.ticketId, conn);
       return this.buildAbortedResult(ticket.ticketId, activityPersistDir);
     }
 
@@ -855,7 +953,7 @@ export class ExternalCliRunner implements ExecutionRunner {
     } else {
       this.pendingConfirmKeyByTicket.delete(ticket.ticketId);
       this.approvedConfirmKeysByTicket.delete(ticket.ticketId);
-      await conn.close().catch(() => undefined);
+      await this.closeTrackedConnection(ticket.ticketId, conn);
     }
 
     workerActivityHub.upsert(

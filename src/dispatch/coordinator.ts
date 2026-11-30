@@ -10,14 +10,19 @@ import {
 } from "../config/app.js";
 import type { ModelRegistry } from "../config/models.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
-import type { HatoRepository } from "../db/repo.js";
+import {
+  ACTIVE_TICKET_STATUSES,
+  type ActiveTicketsCursor,
+  type HatoRepository,
+} from "../db/repo.js";
 import type { ChannelName, InboundBatch } from "../gateway/types.js";
 import {
   buildTicketSummaryView,
   EXPIRED_CONFIRM_MESSAGE,
-  formatFailedConfirmTransition,
   resolveConfirmActionOptions,
+  resolveFailedConfirmTransition,
   validateConfirmToken,
+  type ConfirmActionDetailedResult,
   type ConfirmActionOptions,
   type GenericConfirmAbortResult,
 } from "../gateway/confirmation.js";
@@ -37,6 +42,7 @@ import {
 
 export type TicketAbortOutcome =
   | "stopped"
+  | "process_exit_unconfirmed"
   | "non_cancellable"
   | "already_finished"
   | "not_found";
@@ -50,11 +56,13 @@ export interface TicketAbortResult {
 export interface BulkTicketAbortResult {
   stopped: Array<{ id: string; briefTitle: string }>;
   nonCancellable: Array<{ id: string; briefTitle: string; message: string }>;
+  exitUnconfirmed?: Array<{ id: string; briefTitle: string; message: string }>;
 }
 
 export function formatBulkStopMessage(
   stopped: ReadonlyArray<{ id: string; briefTitle: string }>,
   nonCancellable: ReadonlyArray<{ id: string; briefTitle: string }>,
+  exitUnconfirmed: ReadonlyArray<{ id: string; briefTitle: string }> = [],
 ): string {
   if (stopped.length === 0 && nonCancellable.length === 0) {
     return "当前没有运行中的后台任务。";
@@ -64,6 +72,10 @@ export function formatBulkStopMessage(
     parts.push(
       `已停止 ${stopped.length} 个后台任务：${stopped.map((t) => `${t.id} (${t.briefTitle})`).join("、")}`,
     );
+  }
+  if (exitUnconfirmed.length > 0) {
+    const label = exitUnconfirmed.map((t) => `${t.id} (${t.briefTitle})`).join("、");
+    parts.push(`其中 ${exitUnconfirmed.length} 个任务后台进程退出尚未确认（${label}），请留意残留进程`);
   }
   if (nonCancellable.length > 0) {
     const label = nonCancellable.map((t) => `${t.id} (${t.briefTitle})`).join("、");
@@ -92,13 +104,6 @@ export interface TicketCoordinatorDeps {
 }
 
 const DEFAULT_MAX_CONCURRENT_TICKETS = 5;
-const ACTIVE_TICKET_STATUSES = [
-  "routing",
-  "pending",
-  "running",
-  "needs_input",
-  "awaiting_confirm",
-] as const;
 
 /**
  * Coordinates fast `delegate()` queueing, asynchronous Neutral Router boundary setting,
@@ -172,10 +177,22 @@ export class TicketCoordinator {
       };
     }
     this.emitTicketLiveMeta(ticketId);
+    let processExitUnconfirmed = false;
     try {
-      await this.deps.dispatcher.abort(ticketId);
+      const abortRes = await this.deps.dispatcher.abort(ticketId);
+      if (abortRes && abortRes.processExitUnconfirmed === true) {
+        processExitUnconfirmed = true;
+      }
     } catch (err) {
       logError("DISPATCH", `abort backend cleanup failed for ${ticketId}`, err);
+      processExitUnconfirmed = true;
+    }
+    if (processExitUnconfirmed) {
+      return {
+        ticketId,
+        outcome: "process_exit_unconfirmed",
+        message: `已中止工单 ${ticketId}，但后台进程退出尚未确认，请留意残留进程。`,
+      };
     }
     return {
       ticketId,
@@ -189,20 +206,47 @@ export class TicketCoordinator {
   }
 
   async abortActiveForUserDetailed(canonicalUserId: string): Promise<BulkTicketAbortResult> {
-    const rows = this.deps.repo.listTickets(canonicalUserId, 50);
-    const active = rows.filter(
-      (r) =>
-        r.status === "routing" ||
-        r.status === "running" ||
-        r.status === "awaiting_confirm" ||
-        r.status === "needs_input",
-    );
+    const snapshot: Array<{ id: string; briefTitle: string }> = [];
+    const seenIds = new Set<string>();
+
+    if (typeof this.deps.repo.listAllActiveTickets === "function") {
+      for (const row of this.deps.repo.listAllActiveTickets(canonicalUserId)) {
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+        snapshot.push({ id: row.id, briefTitle: row.briefTitle });
+      }
+    } else {
+      const pageSize = 50;
+      let cursor: ActiveTicketsCursor | undefined;
+      while (true) {
+        const page = this.deps.repo.listActiveTickets(canonicalUserId, pageSize, cursor);
+        if (page.length === 0) break;
+        for (const row of page) {
+          if (seenIds.has(row.id)) continue;
+          seenIds.add(row.id);
+          snapshot.push({ id: row.id, briefTitle: row.briefTitle });
+        }
+        if (page.length < pageSize) break;
+        const last = page[page.length - 1]!;
+        cursor = { updatedAt: last.updatedAt, id: last.id };
+      }
+    }
+
     const stopped: Array<{ id: string; briefTitle: string }> = [];
     const nonCancellable: Array<{ id: string; briefTitle: string; message: string }> = [];
-    for (const row of active) {
+    const exitUnconfirmed: Array<{ id: string; briefTitle: string; message: string }> = [];
+
+    for (const row of snapshot) {
       const res = await this.abortTicketDetailed(row.id);
       if (res.outcome === "stopped") {
         stopped.push({ id: row.id, briefTitle: row.briefTitle });
+      } else if (res.outcome === "process_exit_unconfirmed") {
+        stopped.push({ id: row.id, briefTitle: row.briefTitle });
+        exitUnconfirmed.push({
+          id: row.id,
+          briefTitle: row.briefTitle,
+          message: res.message,
+        });
       } else if (res.outcome === "non_cancellable") {
         nonCancellable.push({
           id: row.id,
@@ -211,7 +255,8 @@ export class TicketCoordinator {
         });
       }
     }
-    return { stopped, nonCancellable };
+
+    return { stopped, nonCancellable, exitUnconfirmed };
   }
 
   async abortActiveForUser(
@@ -412,21 +457,30 @@ export class TicketCoordinator {
     return { handledByTicket: true, ticketId: target.id };
   }
 
-  async handleConfirmAction(
+  async handleConfirmActionDetailed(
     ticketId: string,
     approved: boolean,
     tokenOrOptions?: string | ConfirmActionOptions,
-  ): Promise<string> {
+  ): Promise<ConfirmActionDetailedResult> {
     const options = resolveConfirmActionOptions(tokenOrOptions);
     const current = this.deps.repo.getTicket(ticketId);
     if (!current) {
-      return `未找到工单 ${ticketId}`;
+      return {
+        outcome: "not_found",
+        message: `未找到工单 ${ticketId}`,
+      };
     }
     if (current.status !== "awaiting_confirm") {
-      return `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`;
+      return {
+        outcome: "already_finished",
+        message: `工单 ${ticketId} 当前状态为 ${current.status}，无需确认。`,
+      };
     }
     if (!validateConfirmToken(current.resultJson, options)) {
-      return EXPIRED_CONFIRM_MESSAGE;
+      return {
+        outcome: "expired",
+        message: EXPIRED_CONFIRM_MESSAGE,
+      };
     }
 
     if (!approved) {
@@ -439,10 +493,13 @@ export class TicketCoordinator {
         },
       });
       if (!cancelled) {
-        return formatFailedConfirmTransition(this.deps.repo, ticketId);
+        return resolveFailedConfirmTransition(this.deps.repo, ticketId);
       }
       this.emitTicketLiveMeta(ticketId);
-      return `已取消工单 ${ticketId}`;
+      return {
+        outcome: "cancelled",
+        message: `已取消工单 ${ticketId}`,
+      };
     }
 
     const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
@@ -454,7 +511,7 @@ export class TicketCoordinator {
       },
     });
     if (!claimed) {
-      return formatFailedConfirmTransition(this.deps.repo, ticketId);
+      return resolveFailedConfirmTransition(this.deps.repo, ticketId);
     }
 
     const cfg = this.deps.getHatoConfig();
@@ -482,7 +539,18 @@ export class TicketCoordinator {
     );
     this.trackPending(job);
 
-    return `已确认执行工单 ${ticketId}`;
+    return {
+      outcome: "approved",
+      message: `已确认执行工单 ${ticketId}`,
+    };
+  }
+
+  async handleConfirmAction(
+    ticketId: string,
+    approved: boolean,
+    tokenOrOptions?: string | ConfirmActionOptions,
+  ): Promise<string> {
+    return (await this.handleConfirmActionDetailed(ticketId, approved, tokenOrOptions)).message;
   }
 
   async waitForIdle(): Promise<void> {

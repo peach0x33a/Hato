@@ -46,3 +46,70 @@ jobs:
         run: |
           bash -n scripts/install.sh
           bash -n scripts/pack-release.sh
+
+      - name: Verify release archive packaging and sidecar backfill
+        run: |
+          TAG="v0.0.0-ci"
+          HATO_PACK_SKIP_CHECKS=1 bash scripts/pack-release.sh "$TAG"
+          ARCHIVE="${PWD}/release/hato-${TAG}.tar.gz"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR" "${PWD}/release/hato-${TAG}.tar.gz" "${PWD}/release/SHA256SUMS"; rmdir "${PWD}/release" 2>/dev/null || true' EXIT
+          tar -xzf "$ARCHIVE" -C "$VERIFY_DIR"
+          PKG_DIR="${VERIFY_DIR}/hato-${TAG}"
+          TMP_DB="${VERIFY_DIR}/legacy-test.db"
+
+          bun -e '
+            import { Database } from "bun:sqlite";
+            const db = new Database(process.argv[1]);
+            db.exec(`
+              CREATE TABLE memory_sync_records (
+                id TEXT PRIMARY KEY,
+                canonical_user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                bank TEXT NOT NULL,
+                vault_id TEXT,
+                source_msg_ids_json TEXT NOT NULL,
+                content TEXT NOT NULL,
+                external_memory_id TEXT,
+                status TEXT NOT NULL,
+                error_code TEXT,
+                error_message TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+              );
+              CREATE TABLE runtime_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+              );
+              INSERT INTO memory_sync_records (
+                id, canonical_user_id, provider, bank, vault_id,
+                source_msg_ids_json, content, external_memory_id, status,
+                created_at, updated_at
+              ) VALUES (
+                "mem_legacy_1", "owner", "memoryecho", "persona", "v-1",
+                "[]", "legacy fact", "ext_legacy_1", "degraded", 1000, 1000
+              );
+            `);
+            db.close();
+          ' "$TMP_DB"
+
+          (
+            cd "$PKG_DIR"
+            bun scripts/backfill-memory-endpoints.ts --help >/dev/null
+            OUT="$(bun scripts/backfill-memory-endpoints.ts --db "$TMP_DB" --provider memoryecho --endpoint https://mem-a.example.com --dry-run)"
+            echo "$OUT"
+            bun -e '
+              import assert from "node:assert/strict";
+              import { Database } from "bun:sqlite";
+              const res = JSON.parse(process.argv[1]);
+              assert.equal(res.dryRun, true);
+              assert.equal(res.backfilled, 1);
+              assert.equal(res.skippedExisting, 0);
+              assert.equal(res.records?.length, 1);
+              const db = new Database(process.argv[2], { readonly: true });
+              const rows = db.query("SELECT * FROM runtime_settings").all();
+              assert.equal(rows.length, 0);
+              db.close();
+            ' "$OUT" "$TMP_DB"
+          )

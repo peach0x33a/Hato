@@ -12,6 +12,7 @@ import { supportsCustomFetchOption, type ModelRegistry } from "../config/models.
 import { aggregateAssistantTraceMetrics, formatLlmTelemetryLog } from "../stats/metrics.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
 import { streamSimpleWithRetry, type StreamAttemptDeltaEvent } from "../utils/llm-retry.js";
+import { logWarn } from "../utils/logger.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import { expandEarlierContext, readTaskContext } from "../dispatch/context-slice.js";
@@ -35,6 +36,7 @@ import type {
   ExecutionProgressCallback,
   ExecutionRunner,
   TicketExecutionHandle,
+  WorkerAbortOutcome,
 } from "./backend.js";
 
 const execFileAsync = promisify(execFile);
@@ -351,17 +353,35 @@ export function foldStaleWorkerToolOutputs(
   return changed ? next : [...messages];
 }
 
+export interface ProcessCleanupOutcome {
+  confirmed: boolean;
+  pgid?: number;
+  pid?: number;
+  forceKilled: boolean;
+}
+
+export interface BuiltinAbortAllResult {
+  confirmedCount: number;
+  unconfirmedPgs: number[];
+  unconfirmedPids: number[];
+}
+
 export class BuiltinPiRunner implements ExecutionRunner {
   private readonly sessions = new Map<string, BuiltinSessionState>();
   private readonly activeAborts = new Set<string>();
   private readonly activeChildren = new Map<string, Set<ChildProcess>>();
   private readonly activeGroupCleanups = new Map<
     number,
-    { done: Promise<void>; cleanup: () => void; child: ChildProcess }
+    {
+      done: Promise<ProcessCleanupOutcome>;
+      cleanup: () => void;
+      child: ChildProcess;
+      ticketId?: string;
+    }
   >();
   private readonly activeChildCleanups = new Map<
     ChildProcess,
-    { done: Promise<void>; cleanup: () => void }
+    { done: Promise<ProcessCleanupOutcome>; cleanup: () => void; ticketId?: string }
   >();
 
   constructor(
@@ -908,11 +928,18 @@ export class BuiltinPiRunner implements ExecutionRunner {
    * Terminates a child process and its POSIX process group (`-pgid`) with SIGTERM
    * followed by SIGKILL after `graceMs`. Idempotent per `pgid`/`child` so repeated
    * calls (e.g. `/stop` followed by `abortAll()`) share and await the same `done` promise.
+   * Keeps at least one ref'd timer alive until the process tree exits or the bounded
+   * post-SIGKILL wait expires so Bun's event loop does not exit prematurely during shutdown.
    */
   private terminateChildProcess(
     child: ChildProcess,
-    options?: { graceMs?: number; postKillWaitMs?: number; onForceKill?: () => void },
-  ): { cleanup: () => void; done: Promise<void> } {
+    options?: {
+      graceMs?: number;
+      postKillWaitMs?: number;
+      onForceKill?: () => void;
+      ticketId?: string;
+    },
+  ): { cleanup: () => void; done: Promise<ProcessCleanupOutcome> } {
     const isPosixGroup =
       process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0;
     const pgid = isPosixGroup ? child.pid! : 0;
@@ -920,16 +947,31 @@ export class BuiltinPiRunner implements ExecutionRunner {
     if (isPosixGroup) {
       const existing = this.activeGroupCleanups.get(pgid);
       if (existing) {
+        if (options?.ticketId && !existing.ticketId) {
+          existing.ticketId = options.ticketId;
+        }
         return { cleanup: existing.cleanup, done: existing.done };
       }
     } else {
       const existing = this.activeChildCleanups.get(child);
       if (existing) {
+        if (options?.ticketId && !existing.ticketId) {
+          existing.ticketId = options.ticketId;
+        }
         return existing;
       }
     }
 
     let exited = child.exitCode !== null || child.signalCode !== null;
+    let forceKilled = false;
+    const pid = typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+    const buildOutcome = (confirmed: boolean): ProcessCleanupOutcome => ({
+      confirmed,
+      ...(isPosixGroup ? { pgid } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+      forceKilled,
+    });
+
     const isTreeGone = (): boolean => {
       if (!exited && (child.exitCode !== null || child.signalCode !== null)) {
         exited = true;
@@ -941,13 +983,13 @@ export class BuiltinPiRunner implements ExecutionRunner {
     };
 
     if (isTreeGone()) {
-      return { cleanup: () => undefined, done: Promise.resolve() };
+      return { cleanup: () => undefined, done: Promise.resolve(buildOutcome(true)) };
     }
 
     let settled = false;
     let checkAndFinish: () => void = () => undefined;
 
-    const done = new Promise<void>((resolve) => {
+    const done = new Promise<ProcessCleanupOutcome>((resolve) => {
       let graceTimer: ReturnType<typeof setTimeout> | null = null;
       let pollTimer: ReturnType<typeof setInterval> | null = null;
       let postKillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -972,7 +1014,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
         }
       };
 
-      const finish = () => {
+      const finish = (confirmed: boolean) => {
         if (settled) return;
         settled = true;
         child.removeListener("exit", onExit);
@@ -982,12 +1024,12 @@ export class BuiltinPiRunner implements ExecutionRunner {
         } else {
           this.activeChildCleanups.delete(child);
         }
-        resolve();
+        resolve(buildOutcome(confirmed));
       };
 
       checkAndFinish = () => {
         if (isTreeGone()) {
-          finish();
+          finish(true);
         }
       };
 
@@ -999,7 +1041,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
       if (!exited) {
         child.once("exit", onExit);
         if (isTreeGone()) {
-          finish();
+          finish(true);
           return;
         }
       }
@@ -1014,6 +1056,8 @@ export class BuiltinPiRunner implements ExecutionRunner {
       const graceMs = options?.graceMs ?? 1500;
       const postKillWaitMs = options?.postKillWaitMs ?? 500;
 
+      // Keep graceTimer and postKillTimer ref'd until finish() clears them so Bun does not
+      // exit with code 0 when stdio pipes close before child/process-group termination settles.
       graceTimer = setTimeout(() => {
         graceTimer = null;
         if (pollTimer) {
@@ -1041,6 +1085,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
         } else if (!exited && child.exitCode === null && child.signalCode === null) {
           this.signalChildProcessTree(child, "SIGKILL");
         }
+        forceKilled = true;
         options?.onForceKill?.();
 
         checkAndFinish();
@@ -1049,11 +1094,18 @@ export class BuiltinPiRunner implements ExecutionRunner {
         postKillPoll = setInterval(checkAndFinish, 25);
         postKillPoll.unref();
         postKillTimer = setTimeout(() => {
-          finish();
+          postKillTimer = null;
+          if (isTreeGone()) {
+            finish(true);
+            return;
+          }
+          logWarn(
+            "WORKER",
+            `进程清理超时：SIGKILL 后仍未确认进程树退出 (pgid=${isPosixGroup ? pgid : "-"}, pid=${pid ?? "-"})`,
+          );
+          finish(false);
         }, postKillWaitMs);
-        postKillTimer.unref();
       }, graceMs);
-      graceTimer.unref();
     });
 
     const cleanup = () => {
@@ -1062,44 +1114,147 @@ export class BuiltinPiRunner implements ExecutionRunner {
 
     if (!settled) {
       if (isPosixGroup) {
-        this.activeGroupCleanups.set(pgid, { done, cleanup, child });
+        this.activeGroupCleanups.set(pgid, {
+          done,
+          cleanup,
+          child,
+          ...(options?.ticketId ? { ticketId: options.ticketId } : {}),
+        });
       } else {
-        this.activeChildCleanups.set(child, { done, cleanup });
+        this.activeChildCleanups.set(child, {
+          done,
+          cleanup,
+          ...(options?.ticketId ? { ticketId: options.ticketId } : {}),
+        });
       }
     }
 
     return { cleanup, done };
   }
 
-  async abort(ticketId: string): Promise<void> {
+  async abortDetailed(ticketId: string): Promise<ProcessCleanupOutcome[]> {
     this.activeAborts.add(ticketId);
     const session = this.sessions.get(ticketId);
     session?.agent.abort();
-    const terminationPromises: Promise<void>[] = [];
+    const terminationPromises = new Set<Promise<ProcessCleanupOutcome>>();
+    for (const entry of this.activeGroupCleanups.values()) {
+      if (entry.ticketId === ticketId) {
+        terminationPromises.add(entry.done);
+      }
+    }
+    for (const entry of this.activeChildCleanups.values()) {
+      if (entry.ticketId === ticketId) {
+        terminationPromises.add(entry.done);
+      }
+    }
     const children = this.activeChildren.get(ticketId);
     if (children) {
       for (const child of children) {
-        terminationPromises.push(this.terminateChildProcess(child, { graceMs: 1500 }).done);
+        terminationPromises.add(this.terminateChildProcess(child, { graceMs: 1500, ticketId }).done);
       }
     }
-    if (terminationPromises.length > 0) {
-      await Promise.allSettled(terminationPromises);
+    if (terminationPromises.size === 0) {
+      return [];
     }
+    const settled = await Promise.allSettled([...terminationPromises]);
+    return settled
+      .filter((r): r is PromiseFulfilledResult<ProcessCleanupOutcome> => r.status === "fulfilled")
+      .map((r) => r.value);
   }
 
-  async abortAll(): Promise<void> {
+  async abort(ticketId: string): Promise<WorkerAbortOutcome> {
+    const outcomes = await this.abortDetailed(ticketId);
+    let processExitUnconfirmed = false;
+    const unconfirmedPidSet = new Set<number>();
+    const unconfirmedPgSet = new Set<number>();
+    for (const outcome of outcomes) {
+      if (!outcome.confirmed) {
+        processExitUnconfirmed = true;
+        if (outcome.pid !== undefined) unconfirmedPidSet.add(outcome.pid);
+        if (outcome.pgid !== undefined) unconfirmedPgSet.add(outcome.pgid);
+      }
+    }
+    if (!processExitUnconfirmed) {
+      return { processExitUnconfirmed: false };
+    }
+    return {
+      processExitUnconfirmed: true,
+      unconfirmedPids: [...unconfirmedPidSet],
+      ...(unconfirmedPgSet.size > 0 ? { unconfirmedPgids: [...unconfirmedPgSet] } : {}),
+    };
+  }
+
+  async abortAllDetailed(): Promise<BuiltinAbortAllResult> {
     const ticketIds = new Set<string>([
       ...this.sessions.keys(),
       ...this.activeChildren.keys(),
     ]);
-    await Promise.all([...ticketIds].map((id) => this.abort(id)));
-    const remainingCleanups = [
-      ...[...this.activeGroupCleanups.values()].map((entry) => entry.done),
-      ...[...this.activeChildCleanups.values()].map((entry) => entry.done),
-    ];
-    if (remainingCleanups.length > 0) {
-      await Promise.allSettled(remainingCleanups);
+    const trackedPromises = new Set<Promise<ProcessCleanupOutcome>>();
+    for (const entry of this.activeGroupCleanups.values()) {
+      trackedPromises.add(entry.done);
     }
+    for (const entry of this.activeChildCleanups.values()) {
+      trackedPromises.add(entry.done);
+    }
+
+    const ticketOutcomes = (
+      await Promise.all([...ticketIds].map((id) => this.abortDetailed(id)))
+    ).flat();
+
+    for (const entry of this.activeGroupCleanups.values()) {
+      trackedPromises.add(entry.done);
+    }
+    for (const entry of this.activeChildCleanups.values()) {
+      trackedPromises.add(entry.done);
+    }
+
+    const remainingSettled =
+      trackedPromises.size > 0 ? await Promise.allSettled([...trackedPromises]) : [];
+    const remainingOutcomes = remainingSettled
+      .filter((r): r is PromiseFulfilledResult<ProcessCleanupOutcome> => r.status === "fulfilled")
+      .map((r) => r.value);
+
+    const allOutcomes = [...ticketOutcomes, ...remainingOutcomes];
+    const seenKeys = new Set<string>();
+    let confirmedCount = 0;
+    const unconfirmedPgSet = new Set<number>();
+    const unconfirmedPidSet = new Set<number>();
+
+    for (const outcome of allOutcomes) {
+      const key =
+        outcome.pgid !== undefined
+          ? `pg:${outcome.pgid}`
+          : outcome.pid !== undefined
+            ? `pid:${outcome.pid}`
+            : `obj:${seenKeys.size}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      if (outcome.confirmed) {
+        confirmedCount += 1;
+      } else {
+        if (outcome.pgid !== undefined) unconfirmedPgSet.add(outcome.pgid);
+        if (outcome.pid !== undefined) unconfirmedPidSet.add(outcome.pid);
+      }
+    }
+
+    return {
+      confirmedCount,
+      unconfirmedPgs: [...unconfirmedPgSet],
+      unconfirmedPids: [...unconfirmedPidSet],
+    };
+  }
+
+  async abortAll(): Promise<WorkerAbortOutcome> {
+    const res = await this.abortAllDetailed();
+    if (res.unconfirmedPids.length === 0 && res.unconfirmedPgs.length === 0) {
+      return { processExitUnconfirmed: false };
+    }
+    return {
+      processExitUnconfirmed: true,
+      unconfirmedPids: res.unconfirmedPids,
+      ...(res.unconfirmedPgs.length > 0 ? { unconfirmedPgids: res.unconfirmedPgs } : {}),
+    };
   }
 
   private finalizeOutcome(
@@ -1523,6 +1678,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
               killedByTimeout = true;
               cancelTermination = this.terminateChildProcess(child, {
                 graceMs: 2000,
+                ticketId: params.ticket.ticketId,
                 onForceKill: () => {
                   child.stdout?.destroy();
                   child.stderr?.destroy();

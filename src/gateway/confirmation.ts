@@ -27,6 +27,19 @@ export interface ConfirmActionOptions {
   requireConfirmToken?: boolean;
 }
 
+export type ConfirmActionOutcome =
+  | "approved"
+  | "cancelled"
+  | "expired"
+  | "already_finished"
+  | "not_found"
+  | "failed";
+
+export interface ConfirmActionDetailedResult {
+  outcome: ConfirmActionOutcome;
+  message: string;
+}
+
 export interface PendingConfirmView {
   confirmToken?: string;
   confirmPrompt?: string;
@@ -42,6 +55,7 @@ export interface TicketSummaryRowLike {
   resultJson?: string | null;
   createdAt: number;
   updatedAt: number;
+  revision?: number;
 }
 
 export interface TicketSummaryView {
@@ -56,6 +70,7 @@ export interface TicketSummaryView {
   confirmPrompt?: string;
   createdAt: number;
   updatedAt: number;
+  revision?: number;
 }
 
 export interface ConfirmationServiceDeps {
@@ -67,6 +82,12 @@ export interface ConfirmationServiceDeps {
     approved: boolean,
     tokenOrOptions?: string | ConfirmActionOptions,
   ) => Promise<string>;
+  /** Detailed fallback handler returning structured outcome for worker-originated `awaiting_confirm` tickets. */
+  onFallbackConfirmDetailed?: (
+    ticketId: string,
+    approved: boolean,
+    tokenOrOptions?: string | ConfirmActionOptions,
+  ) => Promise<ConfirmActionDetailedResult>;
 }
 
 interface RegisteredHandler {
@@ -106,15 +127,53 @@ export function validateConfirmToken(
   return true;
 }
 
-export function formatFailedConfirmTransition(repo: HatoRepository, ticketId: string): string {
+export function resolveFailedConfirmTransition(
+  repo: HatoRepository,
+  ticketId: string,
+): ConfirmActionDetailedResult {
   const latest = repo.getTicket(ticketId);
   if (!latest) {
-    return `未找到工单 ${ticketId}`;
+    return {
+      outcome: "not_found",
+      message: `未找到工单 ${ticketId}`,
+    };
   }
   if (latest.status === "awaiting_confirm") {
-    return EXPIRED_CONFIRM_MESSAGE;
+    return {
+      outcome: "expired",
+      message: EXPIRED_CONFIRM_MESSAGE,
+    };
   }
-  return `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`;
+  return {
+    outcome: "already_finished",
+    message: `工单 ${ticketId} 当前状态为 ${latest.status}，无需确认。`,
+  };
+}
+
+export function formatFailedConfirmTransition(repo: HatoRepository, ticketId: string): string {
+  return resolveFailedConfirmTransition(repo, ticketId).message;
+}
+
+/**
+ * Infer structured confirm outcome from legacy string-only confirmation callbacks.
+ */
+export function inferConfirmActionOutcome(
+  message: string,
+  approved: boolean,
+): ConfirmActionOutcome {
+  if (message === EXPIRED_CONFIRM_MESSAGE || message.includes("已过期")) {
+    return "expired";
+  }
+  if (message.includes("未找到工单")) {
+    return "not_found";
+  }
+  if (message.includes("无需确认") || message.includes("当前状态为")) {
+    return "already_finished";
+  }
+  if (message.includes("缺少确认") || message.includes("执行失败")) {
+    return "failed";
+  }
+  return approved ? "approved" : "cancelled";
 }
 
 /**
@@ -297,27 +356,43 @@ export class ConfirmationService {
     return { handled: false, cancelled: false, message: "" };
   }
 
-  async handleConfirmAction(
+  async handleConfirmActionDetailed(
     ticketId: string,
     approved: boolean,
     tokenOrOptions?: string | ConfirmActionOptions,
-  ): Promise<string> {
+  ): Promise<ConfirmActionDetailedResult> {
     const options = resolveConfirmActionOptions(tokenOrOptions);
     const ticket = this.deps.repo.getTicket(ticketId);
     if (!ticket) {
-      return `未找到工单 ${ticketId}`;
+      return {
+        outcome: "not_found",
+        message: `未找到工单 ${ticketId}`,
+      };
     }
     if (ticket.status !== "awaiting_confirm") {
-      return `工单 ${ticketId} 当前状态为 ${ticket.status}，无需确认。`;
+      return {
+        outcome: "already_finished",
+        message: `工单 ${ticketId} 当前状态为 ${ticket.status}，无需确认。`,
+      };
     }
 
     const parsed = parseGenericConfirmPayload(ticket.resultJson);
     if (!parsed) {
+      if (this.deps.onFallbackConfirmDetailed) {
+        return this.deps.onFallbackConfirmDetailed(ticketId, approved, options);
+      }
       if (this.deps.onFallbackConfirm) {
-        return this.deps.onFallbackConfirm(ticketId, approved, options);
+        const message = await this.deps.onFallbackConfirm(ticketId, approved, options);
+        return {
+          outcome: inferConfirmActionOutcome(message, approved),
+          message,
+        };
       }
       if (!validateConfirmToken(ticket.resultJson, options)) {
-        return EXPIRED_CONFIRM_MESSAGE;
+        return {
+          outcome: "expired",
+          message: EXPIRED_CONFIRM_MESSAGE,
+        };
       }
       if (!approved) {
         const cancelled = this.deps.repo.transitionTicketStatus(ticketId, {
@@ -327,15 +402,24 @@ export class ConfirmationService {
           patch: { progressNote: "用户已取消执行" },
         });
         if (!cancelled) {
-          return formatFailedConfirmTransition(this.deps.repo, ticketId);
+          return resolveFailedConfirmTransition(this.deps.repo, ticketId);
         }
-        return `已取消工单 ${ticketId}`;
+        return {
+          outcome: "cancelled",
+          message: `已取消工单 ${ticketId}`,
+        };
       }
-      return `工单 ${ticketId} 缺少确认处理器。`;
+      return {
+        outcome: "failed",
+        message: `工单 ${ticketId} 缺少确认处理器。`,
+      };
     }
 
     if (!validateConfirmToken(ticket.resultJson, options)) {
-      return EXPIRED_CONFIRM_MESSAGE;
+      return {
+        outcome: "expired",
+        message: EXPIRED_CONFIRM_MESSAGE,
+      };
     }
 
     if (!approved) {
@@ -346,9 +430,12 @@ export class ConfirmationService {
         patch: { progressNote: "用户已取消执行" },
       });
       if (!cancelled) {
-        return formatFailedConfirmTransition(this.deps.repo, ticketId);
+        return resolveFailedConfirmTransition(this.deps.repo, ticketId);
       }
-      return `已取消工单 ${ticketId}`;
+      return {
+        outcome: "cancelled",
+        message: `已取消工单 ${ticketId}`,
+      };
     }
 
     const registered = this.handlers.get(parsed.kind);
@@ -360,9 +447,12 @@ export class ConfirmationService {
         patch: { progressNote: `缺少确认执行器 (${parsed.kind})` },
       });
       if (!failed) {
-        return formatFailedConfirmTransition(this.deps.repo, ticketId);
+        return resolveFailedConfirmTransition(this.deps.repo, ticketId);
       }
-      return `工单 ${ticketId} 执行失败：未接入 ${parsed.kind} 执行器。`;
+      return {
+        outcome: "failed",
+        message: `工单 ${ticketId} 执行失败：未接入 ${parsed.kind} 执行器。`,
+      };
     }
 
     const claimed = this.deps.repo.transitionTicketStatus(ticketId, {
@@ -372,7 +462,7 @@ export class ConfirmationService {
       patch: { progressNote: "主人已确认，正在执行" },
     });
     if (!claimed) {
-      return formatFailedConfirmTransition(this.deps.repo, ticketId);
+      return resolveFailedConfirmTransition(this.deps.repo, ticketId);
     }
 
     const controller = new AbortController();
@@ -399,7 +489,10 @@ export class ConfirmationService {
           toStatus: "cancelled",
           patch: { progressNote: "用户已中止执行" },
         });
-        return `已取消工单 ${ticketId}`;
+        return {
+          outcome: "cancelled",
+          message: `已取消工单 ${ticketId}`,
+        };
       }
       execution.state = "completed";
       this.deps.repo.transitionTicketStatus(ticketId, {
@@ -407,7 +500,15 @@ export class ConfirmationService {
         toStatus: res.ok ? "done" : "failed",
         patch: { progressNote: res.message.slice(0, 120) },
       });
-      return res.ok ? `已确认并执行：${res.message}` : `执行失败：${res.message}`;
+      return res.ok
+        ? {
+            outcome: "approved",
+            message: `已确认并执行：${res.message}`,
+          }
+        : {
+            outcome: "failed",
+            message: `执行失败：${res.message}`,
+          };
     } catch (err) {
       if (registered.cancellable && controller.signal.aborted) {
         execution.state = "aborted";
@@ -416,7 +517,10 @@ export class ConfirmationService {
           toStatus: "cancelled",
           patch: { progressNote: "用户已中止执行" },
         });
-        return `已取消工单 ${ticketId}`;
+        return {
+          outcome: "cancelled",
+          message: `已取消工单 ${ticketId}`,
+        };
       }
       execution.state = "completed";
       const msg = summarizeError(err);
@@ -425,11 +529,22 @@ export class ConfirmationService {
         toStatus: "failed",
         patch: { progressNote: msg.slice(0, 120) },
       });
-      return `执行失败：${msg}`;
+      return {
+        outcome: "failed",
+        message: `执行失败：${msg}`,
+      };
     } finally {
       this.activeExecutions.delete(ticketId);
       resolveExecution();
     }
+  }
+
+  async handleConfirmAction(
+    ticketId: string,
+    approved: boolean,
+    tokenOrOptions?: string | ConfirmActionOptions,
+  ): Promise<string> {
+    return (await this.handleConfirmActionDetailed(ticketId, approved, tokenOrOptions)).message;
   }
 }
 
@@ -477,6 +592,7 @@ export function buildTicketSummaryView(
     ...pending,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    ...(typeof row.revision === "number" ? { revision: row.revision } : {}),
   };
 }
 

@@ -23,16 +23,24 @@ trap cleanup EXIT
 
 echo "[release] 目标版本: ${TAG}"
 
-echo "[release] 1/4 类型检查..."
-bun run typecheck
+if [[ "${HATO_PACK_SKIP_CHECKS:-0}" == "1" ]]; then
+  echo "[release] 1/4~3/4 跳过检查与构建（HATO_PACK_SKIP_CHECKS=1）..."
+else
+  echo "[release] 1/4 类型检查..."
+  bun --bun run typecheck
 
-echo "[release] 2/4 运行自动化测试..."
-bun test --timeout 20000 tests/
+  echo "[release] 2/4 运行自动化测试..."
+  bun test --timeout 20000 tests/
 
-echo "[release] 3/4 构建 Web Console..."
-bun run build:web
+  echo "[release] 3/4 构建 Web Console..."
+  bun --bun run build:web
+fi
 
 echo "[release] 4/4 组装发行版文件并生成校验..."
+if [[ ! -d "${ROOT_DIR}/web/dist" ]]; then
+  echo "[release] 错误: 缺少 web/dist 构建产物，请先运行 bun run build:web 或取消 HATO_PACK_SKIP_CHECKS=1" >&2
+  exit 1
+fi
 PKG_DIR="${STAGE_DIR}/hato-${TAG}"
 mkdir -p "${PKG_DIR}/config" "${PKG_DIR}/scripts" "${PKG_DIR}/web"
 
@@ -53,6 +61,10 @@ chmod +x "${PKG_DIR}/scripts/install.sh"
 if [[ -f "${ROOT_DIR}/scripts/migrate-bubble-delimiter.ts" ]]; then
   cp "${ROOT_DIR}/scripts/migrate-bubble-delimiter.ts" "${PKG_DIR}/scripts/migrate-bubble-delimiter.ts"
   chmod +x "${PKG_DIR}/scripts/migrate-bubble-delimiter.ts"
+fi
+if [[ -f "${ROOT_DIR}/scripts/backfill-memory-endpoints.ts" ]]; then
+  cp "${ROOT_DIR}/scripts/backfill-memory-endpoints.ts" "${PKG_DIR}/scripts/backfill-memory-endpoints.ts"
+  chmod +x "${PKG_DIR}/scripts/backfill-memory-endpoints.ts"
 fi
 chmod +x "${PKG_DIR}/src/cli/hato.ts"
 

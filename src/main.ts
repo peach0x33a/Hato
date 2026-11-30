@@ -240,6 +240,8 @@ async function main(): Promise<void> {
     bus,
     onFallbackConfirm: (ticketId, approved, tokenOrOptions) =>
       ticketCoordinator.handleConfirmAction(ticketId, approved, tokenOrOptions),
+    onFallbackConfirmDetailed: (ticketId, approved, tokenOrOptions) =>
+      ticketCoordinator.handleConfirmActionDetailed(ticketId, approved, tokenOrOptions),
   });
   confirmationService.registerHandler<{
     kind: "self_config";
@@ -1108,9 +1110,11 @@ async function main(): Promise<void> {
       return;
     }
 
-    await actorLock.run(uid, async () => {
-      try {
-      const drained = queuedBatchesByUser.get(uid) ?? [];
+    const endTurn = compactionManager.beginTurn(uid);
+    try {
+      await actorLock.run(uid, async () => {
+        try {
+        const drained = queuedBatchesByUser.get(uid) ?? [];
       queuedBatchesByUser.delete(uid);
       if (drained.length === 0) return;
 
@@ -1247,9 +1251,12 @@ async function main(): Promise<void> {
         logError(mergedBatch.originChannel.toUpperCase(), "outbound send failed after retries", err);
       }
       } finally {
-        compactionManager.recordInteraction(uid);
+        endTurn({ completed: true });
       }
-    });
+      });
+    } finally {
+      endTurn({ completed: true });
+    }
   });
 
   const resolveTgTarget = (): string | null => {
@@ -1881,6 +1888,11 @@ async function main(): Promise<void> {
         confirmToken,
         requireConfirmToken: options?.requireConfirmToken ?? true,
       }),
+    onConfirmActionDetailed: (ticketId, approved, confirmToken, options) =>
+      confirmationService.handleConfirmActionDetailed(ticketId, approved, {
+        confirmToken,
+        requireConfirmToken: options?.requireConfirmToken ?? true,
+      }),
     configMutation,
     getLiveTraceTracker: () => liveTraceTracker,
     getActorLock: () => actorLock,
@@ -2177,6 +2189,7 @@ async function main(): Promise<void> {
     debouncer.dispose();
     compactionManager.dispose();
     memoryCurator.dispose();
+    memoryStore?.close?.();
     await ticketCoordinator.abortAll().catch(() => undefined);
     await browserRuntime.dispose();
     await markdownRenderer.dispose();

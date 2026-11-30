@@ -23,6 +23,7 @@ export async function loadArtifactImagesForModel(
   const images: ImageContent[] = [];
   for (const artifact of artifacts) {
     if (images.length >= maxImages) break;
+    if (artifact.sensitive === true) continue;
     if (!isImageArtifact(artifact)) continue;
     const resolvedPath = resolve(artifact.path);
     if (!existsSync(resolvedPath)) continue;
@@ -47,24 +48,26 @@ export interface ArtifactDeliveryPartition {
 /**
  * Splits ticket artifacts according to the per-task delivery mode (`deliver_files`):
  * - `deliverFiles === true` (and outbound supports `sendFile`): system auto-delivers
- *   all artifacts after narration, and Persona is instructed not to duplicate them.
+ *   all non-sensitive artifacts after narration, and Persona is instructed not to duplicate them.
  * - `deliverFiles === false` (default): Persona decides whether, when, and in what
- *   message order to send any artifact (including photos) via `send_file` / `send_message`.
+ *   message order to send any non-sensitive artifact (including photos) via `send_file` / `send_message`.
+ * - Entries marked `sensitive: true` are always excluded from both buckets as defense-in-depth.
  */
 export function partitionTicketArtifacts(params: {
   artifacts: readonly ResultArtifact[];
   canAutoSend: boolean;
   deliverFiles: boolean;
 }): ArtifactDeliveryPartition {
+  const nonSensitive = params.artifacts.filter((artifact) => artifact.sensitive !== true);
   if (params.canAutoSend && params.deliverFiles) {
     return {
-      autoDelivered: [...params.artifacts],
+      autoDelivered: nonSensitive,
       onDemand: [],
     };
   }
   return {
     autoDelivered: [],
-    onDemand: [...params.artifacts],
+    onDemand: nonSensitive,
   };
 }
 

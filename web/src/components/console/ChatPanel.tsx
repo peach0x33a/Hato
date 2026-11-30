@@ -18,6 +18,7 @@ import {
 import { type ChangeEvent, type ClipboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  resolveConfirmToastMeta,
   type ChatSessionRecord,
   type ChatSseEvent,
   type LiveTraceSnapshot,
@@ -28,6 +29,8 @@ import {
   type TurnTelemetry,
   type TurnTraceRecord,
 } from "@/api";
+
+export { resolveConfirmToastMeta };
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import {
   Message,
@@ -369,10 +372,11 @@ export function ChatPanel({
     setTicketActionBusy(ticketId);
     try {
       const res = await api.confirmTicket(ticketId, approved, confirmToken);
+      const toastMeta = resolveConfirmToastMeta(res, approved);
       onToast({
-        title: approved ? "已确认执行" : "已取消工单",
+        title: toastMeta.title,
         description: res.message,
-        status: "info",
+        status: toastMeta.status,
       });
       await syncTicketsAndHistory(null);
     } catch (err) {

@@ -79,7 +79,7 @@ export interface MemoryStore {
   resolveVaultId(
     canonicalUserId: string,
     bank: MemorySyncBank,
-    opts?: { createIfMissing?: boolean },
+    opts?: { createIfMissing?: boolean; signal?: AbortSignal },
   ): Promise<string | null>;
   retain(canonicalUserId: string, input: MemoryRetainInput): Promise<MemoryRetainResult>;
   recall(
@@ -92,6 +92,8 @@ export interface MemoryStore {
   ): Promise<MemoryEraseResult>;
   listVaults?(): Promise<MemoryVaultInfo[]>;
   getUsage?(): Promise<MemoryUsageSummary | null>;
+  beginShutdown?(): void;
+  close?(): void;
 }
 
 /**
