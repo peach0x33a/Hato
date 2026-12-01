@@ -4,6 +4,7 @@ import { ActorLock, EventBus } from "./bus/actor-bus.js";
 import { BrowserRuntime } from "./browser/runtime.js";
 import { tryExecuteSlashCommand } from "./commands/slash.js";
 import {
+  assertAgyPersonaCompliance,
   loadHatoConfig,
   resolveContextClearConfig,
   resolveMemoryCuratorConfig,
@@ -11,6 +12,7 @@ import {
   resolveMemoryEchoConfig,
   resolveMemoryProvider,
   resolveMemoryRecallConfig,
+  resolvePersonaLoopConfig,
   resolveTavilySearchConfig,
   resolveUpdatesConfig,
   resolveWebBrowserConfig,
@@ -75,6 +77,8 @@ import { HindsightStore } from "./memory/hindsight.js";
 import { MemoryEchoStore } from "./memory/memoryecho.js";
 import { normalizeMemoryEndpointKey, type MemoryStore } from "./memory/store.js";
 import { PersonaRuntime, isNoReplyOutput } from "./persona/agent.js";
+import { AgyPersonaRuntime } from "./persona/agy/runtime.js";
+import type { IPersonaRuntime } from "./persona/runtime-interface.js";
 import { createPersonaToolHost } from "./persona/tool-host-factory.js";
 import { NotebookService } from "./notebook/service.js";
 import { NotebookStore } from "./notebook/store.js";
@@ -137,16 +141,33 @@ async function main(): Promise<void> {
   const browserRuntime = new BrowserRuntime(hatoConfig, modelRegistry, proxyRouter, undefined, repo);
   const liveTraceTracker = new LiveTraceTracker();
   let memoryStore = buildMemoryStore(hatoConfig, proxyRouter, repo);
-  const personaRuntime = new PersonaRuntime(
-    hatoConfig,
-    modelRegistry,
-    proxyRouter,
-    repo,
-    browserRuntime,
-    memoryStore,
-    HATO_CONFIG_PATH,
-    mcpPool,
-  );
+  const personaLoopCfg = resolvePersonaLoopConfig(hatoConfig);
+  if (personaLoopCfg.loop === "agy") {
+    assertAgyPersonaCompliance(hatoConfig);
+    logInfo("PERSONA", `starting Persona with agy ACP loop (model=${personaLoopCfg.agy.model})`);
+  }
+  const personaRuntime: IPersonaRuntime =
+    personaLoopCfg.loop === "agy"
+      ? new AgyPersonaRuntime(
+          hatoConfig,
+          modelRegistry,
+          proxyRouter,
+          repo,
+          browserRuntime,
+          memoryStore,
+          HATO_CONFIG_PATH,
+          mcpPool,
+        )
+      : new PersonaRuntime(
+          hatoConfig,
+          modelRegistry,
+          proxyRouter,
+          repo,
+          browserRuntime,
+          memoryStore,
+          HATO_CONFIG_PATH,
+          mcpPool,
+        );
   personaRuntime.setLiveTraceTracker(liveTraceTracker);
   const memoryCurator = new MemoryCurator(
     hatoConfig,
@@ -1581,6 +1602,7 @@ async function main(): Promise<void> {
     memoryCurator.dispose();
     memoryStore?.close?.();
     await ticketCoordinator.abortAll().catch(() => undefined);
+    await personaRuntime.dispose?.().catch(() => undefined);
     await browserRuntime.dispose();
     await markdownRenderer.dispose();
     await mcpPool.closeAll();
@@ -1596,7 +1618,7 @@ async function main(): Promise<void> {
 function captureReloadSnapshot(
   config: HatoConfig,
   modelRegistry: ModelRegistry,
-  personaRuntime: PersonaRuntime,
+  personaRuntime: IPersonaRuntime,
 ): ReloadSnapshot {
   const hindsightApiKeyEnv = resolveHindsightConfig(config).apiKeyEnv;
   const envNames = new Set<string>([

@@ -172,6 +172,24 @@ export const HatoConfigSchema = Type.Object({
       max_hours: Type.Number({ minimum: 1 }),
     }),
   }),
+  persona: Type.Optional(
+    Type.Object({
+      loop: Type.Optional(Type.Union([Type.Literal("builtin"), Type.Literal("agy")])),
+      agy: Type.Optional(
+        Type.Object({
+          command: Type.Optional(Type.String({ minLength: 1 })),
+          model: Type.Optional(Type.String({ minLength: 1 })),
+          effort: Type.Optional(Type.String({ minLength: 1 })),
+          app_data_dir: Type.Optional(Type.String({ minLength: 1 })),
+          acp_args: Type.Optional(Type.Array(Type.String())),
+          steer_debounce_ms: Type.Optional(Type.Number({ minimum: 0, maximum: 15_000 })),
+          silent_timeout_ms: Type.Optional(Type.Number({ minimum: 5_000 })),
+          allow_builtin_tools: Type.Optional(Type.Boolean()),
+          core_tools_only: Type.Optional(Type.Boolean()),
+        }),
+      ),
+    }),
+  ),
   memory: Type.Object({
     provider: Type.Optional(
       Type.Union([Type.Literal("none"), Type.Literal("memoryecho"), Type.Literal("hindsight")]),
@@ -874,4 +892,62 @@ export function loadHatoConfig(configPath = "config/hato.toml"): HatoConfig {
   const raw = readFileSync(absPath, "utf8");
   const parsed = parseToml(raw);
   return validateHatoConfigObject(parsed, absPath);
+}
+
+export interface ResolvedPersonaLoopConfig {
+  loop: "builtin" | "agy";
+  agy: {
+    command: string;
+    model: string;
+    effort?: string;
+    appDataDir: string;
+    acpArgs: string[];
+    steerDebounceMs: number;
+    silentTimeoutMs: number;
+    allowBuiltinTools: boolean;
+    coreToolsOnly: boolean;
+  };
+}
+
+export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoopConfig {
+  const agy = config.persona?.agy;
+  return {
+    loop: config.persona?.loop ?? "builtin",
+    agy: {
+      command: agy?.command?.trim() || "agy",
+      model: agy?.model?.trim() || "gemini-4-hydrogen-low",
+      effort: agy?.effort?.trim() || undefined,
+      appDataDir: agy?.app_data_dir?.trim() || "hato-persona",
+      acpArgs: (agy?.acp_args ?? []).map((v) => v.trim()).filter(Boolean),
+      steerDebounceMs: agy?.steer_debounce_ms ?? 1500,
+      silentTimeoutMs: agy?.silent_timeout_ms ?? 120_000,
+      allowBuiltinTools: agy?.allow_builtin_tools ?? false,
+      coreToolsOnly: agy?.core_tools_only ?? true,
+    },
+  };
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Enforces Antigravity ToS local single-user compliance when `persona.loop = "agy"`.
+ */
+export function assertAgyPersonaCompliance(config: HatoConfig): void {
+  if (resolvePersonaLoopConfig(config).loop !== "agy") {
+    return;
+  }
+  const webConsole = config.web?.console;
+  if (webConsole?.enabled) {
+    const host = webConsole.host.trim().toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host)) {
+      throw new Error(
+        `Compliance error: persona.loop="agy" is restricted to local single-user use and cannot be enabled when web.console.host="${webConsole.host}" is non-loopback.`,
+      );
+    }
+  }
+  if (config.owner.channels.tg.user_ids.length > 1 || config.owner.channels.qq.open_ids.length > 1) {
+    throw new Error(
+      `Compliance error: persona.loop="agy" is restricted to single-user use and cannot be enabled with multiple owner user IDs.`,
+    );
+  }
 }

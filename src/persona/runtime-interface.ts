@@ -197,6 +197,7 @@ export interface IPersonaRuntime {
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void;
   syncThinkingLevelFromRegistry(): void;
   getToolIndexText(): string;
+  getBasePersonaPrompt(): string;
   getActiveTurnOriginChannel(): InboundBatch["originChannel"];
   sendPhotoInActiveTurn(photo: Buffer, caption?: string): Promise<boolean>;
   refreshTranscriptFromDb(options?: { force?: boolean }): void;
@@ -210,4 +211,5 @@ export interface IPersonaRuntime {
   ): Promise<PersonaTurnOutput>;
   narrateBackgroundEvent(params: PersonaNarrateBackgroundEventParams): Promise<string[]>;
   summarizeCompactionBlock(params: PersonaCompactionBlockParams): Promise<string>;
+  dispose?(): Promise<void>;
 }
