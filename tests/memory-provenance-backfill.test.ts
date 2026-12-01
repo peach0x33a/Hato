@@ -56,6 +56,7 @@ worker = "faux-provider/faux-model-1"
   baseCfg.memory.curator.enabled = true;
   writeHatoConfig(hatoTomlPath, baseCfg);
   writeFileSync(modelsTomlPath, modelsToml, "utf8");
+  const prevFauxKey = process.env.FAUX_KEY;
   process.env.FAUX_KEY = "test-key";
 
   const dbPath = opts?.fileDbName ? join(dir, opts.fileDbName) : ":memory:";
@@ -76,6 +77,11 @@ worker = "faux-provider/faux-model-1"
     registry,
     proxyRouter,
     cleanup() {
+      if (prevFauxKey === undefined) {
+        delete process.env.FAUX_KEY;
+      } else {
+        process.env.FAUX_KEY = prevFauxKey;
+      }
       dbHandle.close();
       rmSync(dir, { recursive: true, force: true });
     },

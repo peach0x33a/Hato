@@ -254,10 +254,14 @@ export function streamSimpleWithRetry(
       try {
         const inner = await raceWithAbort(Promise.resolve(createStream()), options.signal);
         const iter = inner[Symbol.asyncIterator]();
+        let streamDone = false;
         try {
           while (true) {
             const step = await raceWithAbort(iter.next(), options.signal);
-            if (step.done) break;
+            if (step.done) {
+              streamDone = true;
+              break;
+            }
             const event = step.value;
             if (event.type === "error") {
               lastErrorMessage = event.error;
@@ -301,7 +305,7 @@ export function streamSimpleWithRetry(
             buffered.push(event);
           }
         } finally {
-          if (options.signal?.aborted) {
+          if (!streamDone) {
             void iter.return?.().catch(() => undefined);
           }
         }

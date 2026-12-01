@@ -65,7 +65,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.2"
 
       - name: Install dependencies
         run: |
@@ -73,7 +73,9 @@ jobs:
           bun install --cwd web --frozen-lockfile
 
       - name: Pack formal release
-        run: bash scripts/pack-release.sh "${{ steps.meta.outputs.tag }}"
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: bash scripts/pack-release.sh "$TAG"
 
       - name: Verify extracted release archive and sidecar backfill script
         env:
@@ -190,8 +192,8 @@ jobs:
       - name: Upload assets to curated GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           ARCHIVE="release/hato-${TAG}.tar.gz"
 
           if gh release view "$TAG" >/dev/null 2>&1; then

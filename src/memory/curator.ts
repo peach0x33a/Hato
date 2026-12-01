@@ -88,7 +88,7 @@ export class MemoryCurator {
   private readonly userLocks = new Map<string, Promise<unknown>>();
   private readonly inflightTasks = new Set<Promise<unknown>>();
   private readonly providerStores = new Map<string, MemoryStore>();
-  private readonly transientStores = new Set<MemoryStore>();
+  private readonly fallbackStores = new Map<string, MemoryStore>();
   private readonly closedStores = new Set<MemoryStore>();
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
@@ -184,13 +184,19 @@ export class MemoryCurator {
       if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
         const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
         if (normalizeMemoryEndpointKey(meCfg.baseUrl) === expectedKey) {
+          const cacheKey = this.storeRegistrationKey(normalized, expectedKey);
+          const cached = this.fallbackStores.get(cacheKey);
+          if (cached && this.isStoreUsable(cached, normalized)) {
+            if (this.disposed) return null;
+            return cached;
+          }
           const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
           if (fallback.isConfigured()) {
             if (this.disposed) {
               fallback.close();
               return null;
             }
-            this.transientStores.add(fallback);
+            this.fallbackStores.set(cacheKey, fallback);
             return fallback;
           }
           return null;
@@ -200,9 +206,18 @@ export class MemoryCurator {
       if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
         const hsCfg = resolveHindsightConfig(this.hatoConfig);
         if (normalizeMemoryEndpointKey(hsCfg.baseUrl) === expectedKey) {
+          const cacheKey = this.storeRegistrationKey(normalized, expectedKey);
+          const cached = this.fallbackStores.get(cacheKey);
+          if (cached && this.isStoreUsable(cached, normalized)) {
+            if (this.disposed) return null;
+            return cached;
+          }
           const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
           if (fallback.isConfigured()) {
-            this.transientStores.add(fallback);
+            if (this.disposed) {
+              return null;
+            }
+            this.fallbackStores.set(cacheKey, fallback);
             return fallback;
           }
           return null;
@@ -224,13 +239,22 @@ export class MemoryCurator {
 
     if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
       const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
+      const cacheKey = this.storeRegistrationKey(
+        normalized,
+        normalizeMemoryEndpointKey(meCfg.baseUrl),
+      );
+      const cached = this.fallbackStores.get(cacheKey);
+      if (cached && this.isStoreUsable(cached, normalized)) {
+        if (this.disposed) return null;
+        return cached;
+      }
       const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
       if (fallback.isConfigured()) {
         if (this.disposed) {
           fallback.close();
           return null;
         }
-        this.transientStores.add(fallback);
+        this.fallbackStores.set(cacheKey, fallback);
         return fallback;
       }
       return null;
@@ -238,9 +262,21 @@ export class MemoryCurator {
 
     if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
       const hsCfg = resolveHindsightConfig(this.hatoConfig);
+      const cacheKey = this.storeRegistrationKey(
+        normalized,
+        normalizeMemoryEndpointKey(hsCfg.baseUrl),
+      );
+      const cached = this.fallbackStores.get(cacheKey);
+      if (cached && this.isStoreUsable(cached, normalized)) {
+        if (this.disposed) return null;
+        return cached;
+      }
       const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
       if (fallback.isConfigured()) {
-        this.transientStores.add(fallback);
+        if (this.disposed) {
+          return null;
+        }
+        this.fallbackStores.set(cacheKey, fallback);
         return fallback;
       }
       return null;
@@ -511,7 +547,10 @@ export class MemoryCurator {
         const extId = ref.externalMemoryId.trim();
         if (!extId) continue;
         const endpointKey = normalizeMemoryEndpointKey(ref.endpointKey) ?? null;
-        const vaultId = ref.vaultId?.trim() || rec.vaultId?.trim() || null;
+        const vaultId =
+          ref.vaultId?.trim() ||
+          (extId === rec.externalMemoryId ? rec.vaultId?.trim() : undefined) ||
+          null;
         const groupKey = `${provider}\0${endpointKey ?? ""}\0${rec.bank}\0${vaultId ?? ""}`;
         let group = groups.get(groupKey);
         if (!group) {
@@ -664,7 +703,6 @@ export class MemoryCurator {
     for (const { rec, refs } of recordRemoteRefs.values()) {
       const confirmedRefs: MemoryRemoteRef[] = [];
       const remainingUnconfirmedRefs: MemoryRemoteRef[] = [];
-      let recHadDerivedCleanupFailed = false;
 
       for (const tracked of refs) {
         const outcome = groupOutcomes.get(tracked.groupKey);
@@ -673,7 +711,6 @@ export class MemoryCurator {
           continue;
         }
         if (outcome.derivedCleanupFailed) {
-          recHadDerivedCleanupFailed = true;
           remainingUnconfirmedRefs.push(tracked.rawRef);
           continue;
         }
@@ -693,7 +730,7 @@ export class MemoryCurator {
         localIdsToErase.push(rec.id);
       } else {
         summary.failedCount++;
-        if (confirmedRefs.length > 0 && !recHadDerivedCleanupFailed) {
+        if (confirmedRefs.length > 0) {
           this.repo.replaceMemoryRecordRemoteRefs(rec.id, remainingUnconfirmedRefs);
         }
       }
@@ -713,7 +750,7 @@ export class MemoryCurator {
     for (const store of this.providerStores.values()) {
       stores.add(store);
     }
-    for (const store of this.transientStores) {
+    for (const store of this.fallbackStores.values()) {
       stores.add(store);
     }
     return stores;
@@ -872,6 +909,7 @@ export class MemoryCurator {
           const formatted = formatDistilledMemory(item, fallbackStamp);
 
           const storeForItem = activeStore;
+          const retainEndpointKey = storeForItem.endpointKey ?? null;
           const res = await storeForItem.retain(canonicalUserId, {
             bank,
             role: "user",
@@ -896,7 +934,7 @@ export class MemoryCurator {
             status: res.status,
             errorCode: res.errorCode ?? null,
             errorMessage: res.errorMessage ?? null,
-            endpointKey: storeForItem.endpointKey ?? null,
+            endpointKey: retainEndpointKey,
           });
 
           if (res.status === "synced") summary.syncedCount++;
@@ -1035,6 +1073,7 @@ export class MemoryCurator {
         }
 
         const targetStore = selection.store;
+        const rawTargetEndpoint = targetStore.endpointKey;
         const res = await targetStore.retain(canonicalUserId, {
           bank: rec.bank,
           role: "user",
@@ -1052,7 +1091,7 @@ export class MemoryCurator {
 
         const hadExternalId = Boolean(rec.externalMemoryId?.trim());
         const expectedKey = normalizeMemoryEndpointKey(expectedEndpoint);
-        const targetEndpointKey = normalizeMemoryEndpointKey(targetStore.endpointKey);
+        const targetEndpointKey = normalizeMemoryEndpointKey(rawTargetEndpoint);
         const canUpdateRemoteBinding =
           !hadExternalId ||
           (selection.verifiedOriginalEndpoint &&
@@ -1067,7 +1106,7 @@ export class MemoryCurator {
           status: res.status,
           errorCode: res.errorCode ?? null,
           errorMessage: res.errorMessage ?? null,
-          ...(canUpdateRemoteBinding ? { endpointKey: targetStore.endpointKey ?? null } : {}),
+          ...(canUpdateRemoteBinding ? { endpointKey: rawTargetEndpoint ?? null } : {}),
         });
 
         if (res.status === "synced") out.syncedCount++;

@@ -1185,6 +1185,17 @@ export class BuiltinPiRunner implements ExecutionRunner {
   }
 
   async abortAllDetailed(): Promise<BuiltinAbortAllResult> {
+    const res = await this.abortAllDetailedInternal();
+    return {
+      confirmedCount: res.confirmedCount,
+      unconfirmedPgs: res.unconfirmedPgs,
+      unconfirmedPids: res.unconfirmedPids,
+    };
+  }
+
+  private async abortAllDetailedInternal(): Promise<
+    BuiltinAbortAllResult & { unconfirmedCount: number }
+  > {
     const ticketIds = new Set<string>([
       ...this.sessions.keys(),
       ...this.activeChildren.keys(),
@@ -1217,6 +1228,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
     const allOutcomes = [...ticketOutcomes, ...remainingOutcomes];
     const seenKeys = new Set<string>();
     let confirmedCount = 0;
+    let unconfirmedCount = 0;
     const unconfirmedPgSet = new Set<number>();
     const unconfirmedPidSet = new Set<number>();
 
@@ -1233,6 +1245,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
       if (outcome.confirmed) {
         confirmedCount += 1;
       } else {
+        unconfirmedCount += 1;
         if (outcome.pgid !== undefined) unconfirmedPgSet.add(outcome.pgid);
         if (outcome.pid !== undefined) unconfirmedPidSet.add(outcome.pid);
       }
@@ -1240,14 +1253,19 @@ export class BuiltinPiRunner implements ExecutionRunner {
 
     return {
       confirmedCount,
+      unconfirmedCount,
       unconfirmedPgs: [...unconfirmedPgSet],
       unconfirmedPids: [...unconfirmedPidSet],
     };
   }
 
   async abortAll(): Promise<WorkerAbortOutcome> {
-    const res = await this.abortAllDetailed();
-    if (res.unconfirmedPids.length === 0 && res.unconfirmedPgs.length === 0) {
+    const res = await this.abortAllDetailedInternal();
+    if (
+      res.unconfirmedCount === 0 &&
+      res.unconfirmedPids.length === 0 &&
+      res.unconfirmedPgs.length === 0
+    ) {
       return { processExitUnconfirmed: false };
     }
     return {

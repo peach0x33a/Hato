@@ -817,6 +817,7 @@ describe("P1: ExternalCliRunner ACP Process Cleanup & WorkerAbortOutcome", () =>
 
       const acpPidFile = join(tempDir, "acp.pid");
       const acpDescPidFile = join(tempDir, "acp-desc.pid");
+      const promptSeenFile = join(tempDir, "prompt-seen.txt");
       const cancelSeenFile = join(tempDir, "cancel-seen.txt");
       const markerFile = join(tempDir, "parent-after-abortAll.json");
       const acpAgentScript = join(tempDir, "stubborn-acp-agent.ts");
@@ -864,6 +865,7 @@ const app = agent({ name: "stubborn-acp-agent" })
     // Intentionally do NOT exit or resolve session_prompt on session/cancel!
   })
   .onRequest(AGENT_METHODS.session_prompt, async () => {
+    writeFileSync(${JSON.stringify(promptSeenFile)}, "1", "utf8");
     await new Promise((r) => setTimeout(r, 14_000));
     return { stopReason: "end_turn" };
   });
@@ -953,8 +955,8 @@ void runner.execute(
         expect(isProcessGroupAlive(acpPid)).toBe(true);
         expect(isPidAlive(acpDescPid)).toBe(true);
 
-        // Wait briefly so initialize + session_new + session_prompt are active
-        await new Promise((r) => setTimeout(r, 250));
+        // Wait until initialize + session_new + session_prompt are active
+        await waitForNumberFile(promptSeenFile);
         parentProc.kill("SIGTERM");
 
         const exitCode = await Promise.race([
@@ -1018,6 +1020,7 @@ void runner.execute(
     const wsDir = join(tempDir, "workspaces", "t_acp_fast");
     mkdirSync(wsDir, { recursive: true });
     const acpPidFile = join(tempDir, "fast-acp.pid");
+    const promptSeenFile = join(tempDir, "fast-prompt-seen.txt");
     const agentScript = join(tempDir, "fast-acp-agent.ts");
 
     writeFileSync(
@@ -1049,6 +1052,7 @@ const app = agent({ name: "fast-acp-agent" })
     process.exit(0);
   })
   .onRequest(AGENT_METHODS.session_prompt, async () => {
+    writeFileSync(${JSON.stringify(promptSeenFile)}, "1", "utf8");
     await new Promise((r) => setTimeout(r, 10_000));
     return { stopReason: "end_turn" };
   });
@@ -1085,7 +1089,7 @@ app.connect(stream);
       );
 
       acpPid = await waitForNumberFile(acpPidFile);
-      await new Promise((r) => setTimeout(r, 180));
+      await waitForNumberFile(promptSeenFile);
 
       const t0 = Date.now();
       const outcome = await runner.abort("t_acp_fast");

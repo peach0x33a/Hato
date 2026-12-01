@@ -2173,7 +2173,7 @@ export class HatoRepository {
           externalMemoryId: patch.externalMemoryId.trim(),
         });
       }
-      const dedupedRefs = this.dedupeMemoryRemoteRefs(mergedRefs, nextEndpoint);
+      const dedupedRefs = this.dedupeMemoryRemoteRefs(mergedRefs);
       if (nextEndpoint || dedupedRefs.length > 0) {
         this.writeMemoryRecordProvenance(id, {
           endpointKey: nextEndpoint,
@@ -2214,14 +2214,13 @@ export class HatoRepository {
 
   private dedupeMemoryRemoteRefs(
     refs: readonly MemoryRemoteRef[],
-    fallbackEndpoint: string | null,
   ): MemoryRemoteRef[] {
     const out: MemoryRemoteRef[] = [];
     const seen = new Set<string>();
     for (const ref of refs) {
       const extId = ref.externalMemoryId?.trim();
       if (!extId) continue;
-      const endpointKey = ref.endpointKey?.trim() || fallbackEndpoint || null;
+      const endpointKey = ref.endpointKey?.trim() || null;
       const vaultId = ref.vaultId?.trim() || null;
       const key = `${endpointKey ?? ""}\0${vaultId ?? ""}\0${extId}`;
       if (seen.has(key)) continue;
@@ -2238,7 +2237,7 @@ export class HatoRepository {
     const cleanId = recordId.trim();
     if (!cleanId) return;
     const cleanEndpoint = data.endpointKey?.trim() || null;
-    const dedupedRefs = this.dedupeMemoryRemoteRefs(data.remoteRefs, cleanEndpoint);
+    const dedupedRefs = this.dedupeMemoryRemoteRefs(data.remoteRefs);
     const payload: StoredMemoryRecordProvenance = {};
     if (cleanEndpoint) {
       payload.endpointKey = cleanEndpoint;
@@ -2292,9 +2291,11 @@ export class HatoRepository {
           typeof item.externalMemoryId === "string" ? item.externalMemoryId.trim() : "";
         if (!extId) continue;
         const ep =
-          typeof item.endpointKey === "string" && item.endpointKey.trim()
-            ? item.endpointKey.trim()
-            : fallbackEndpoint;
+          item.endpointKey === null
+            ? null
+            : typeof item.endpointKey === "string" && item.endpointKey.trim()
+              ? item.endpointKey.trim()
+              : fallbackEndpoint;
         const vault =
           typeof item.vaultId === "string" && item.vaultId.trim() ? item.vaultId.trim() : null;
         collected.push({ endpointKey: ep, vaultId: vault, externalMemoryId: extId });
@@ -2316,7 +2317,7 @@ export class HatoRepository {
         externalMemoryId: rowExtId,
       });
     }
-    return this.dedupeMemoryRemoteRefs(collected, fallbackEndpoint);
+    return this.dedupeMemoryRemoteRefs(collected);
   }
 
   replaceMemoryRecordRemoteRefs(
@@ -2326,15 +2327,14 @@ export class HatoRepository {
     const cleanId = recordId.trim();
     if (!cleanId) return;
     this.db.transaction(() => {
-      const existingEndpoint = this.getMemoryRecordEndpoint(cleanId);
-      const deduped = this.dedupeMemoryRemoteRefs(remainingRefs, existingEndpoint);
+      const deduped = this.dedupeMemoryRemoteRefs(remainingRefs);
       const primary = deduped[deduped.length - 1] ?? null;
-      const effectiveEndpoint = primary?.endpointKey ?? existingEndpoint ?? null;
+      const effectiveEndpoint = primary?.endpointKey ?? null;
       this.db
         .update(memorySyncRecords)
         .set({
           externalMemoryId: primary?.externalMemoryId ?? null,
-          ...(primary?.vaultId ? { vaultId: primary.vaultId } : {}),
+          vaultId: primary?.vaultId ?? null,
           updatedAt: Date.now(),
         })
         .where(eq(memorySyncRecords.id, cleanId))
@@ -2511,19 +2511,21 @@ export class HatoRepository {
 
   markMemoryRecordsErased(ids: string[]): void {
     if (ids.length === 0) return;
-    this.db
-      .update(memorySyncRecords)
-      .set({
-        status: "erased",
-        externalMemoryId: null,
-        vaultId: null,
-        errorCode: null,
-        errorMessage: null,
-        updatedAt: Date.now(),
-      })
-      .where(inArray(memorySyncRecords.id, ids))
-      .run();
-    this.deleteMemoryRecordEndpoints(ids);
+    this.db.transaction(() => {
+      this.db
+        .update(memorySyncRecords)
+        .set({
+          status: "erased",
+          externalMemoryId: null,
+          vaultId: null,
+          errorCode: null,
+          errorMessage: null,
+          updatedAt: Date.now(),
+        })
+        .where(inArray(memorySyncRecords.id, ids))
+        .run();
+      this.deleteMemoryRecordEndpoints(ids);
+    });
   }
 
   getMemorySyncStats(canonicalUserId: string): MemorySyncStats {

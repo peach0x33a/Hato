@@ -79,6 +79,7 @@ export interface SlashCommandDeps {
   ): Promise<{
     stopped: Array<{ id: string; briefTitle: string }>;
     nonCancellable?: Array<{ id: string; briefTitle: string; message?: string }>;
+    exitUnconfirmed?: Array<{ id: string; briefTitle: string; message?: string }>;
     message: string;
   }>;
 }
@@ -313,13 +314,24 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
           return res.message;
         }
         const nonCancellable = res.nonCancellable ?? [];
-        if (res.stopped.length === 0 && nonCancellable.length === 0) {
+        const exitUnconfirmed = res.exitUnconfirmed ?? [];
+        if (
+          res.stopped.length === 0 &&
+          nonCancellable.length === 0 &&
+          exitUnconfirmed.length === 0
+        ) {
           return "当前没有运行中的后台任务。";
         }
         const sections: string[] = [];
         if (res.stopped.length > 0) {
           const lines = res.stopped.map((t) => `- \`${t.id}\` ${t.briefTitle}`);
           sections.push(`已停止 ${res.stopped.length} 个后台任务：\n${lines.join("\n")}`);
+        }
+        if (exitUnconfirmed.length > 0) {
+          const lines = exitUnconfirmed.map((t) => `- \`${t.id}\` ${t.briefTitle}`);
+          sections.push(
+            `其中 ${exitUnconfirmed.length} 个任务后台进程退出尚未确认，请留意残留进程：\n${lines.join("\n")}`,
+          );
         }
         if (nonCancellable.length > 0) {
           const lines = nonCancellable.map((t) => `- \`${t.id}\` ${t.briefTitle}`);

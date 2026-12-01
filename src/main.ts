@@ -346,10 +346,15 @@ async function main(): Promise<void> {
         };
       }
       const res = await ticketCoordinator.abortTicketDetailed(ticketId);
+      const isStopped =
+        res.outcome === "stopped" || res.outcome === "process_exit_unconfirmed";
       return {
-        stopped: res.outcome === "stopped" ? [{ id: row.id, briefTitle: row.briefTitle }] : [],
+        stopped: isStopped ? [{ id: row.id, briefTitle: row.briefTitle }] : [],
         ...(res.outcome === "non_cancellable"
           ? { nonCancellable: [{ id: row.id, briefTitle: row.briefTitle, message: res.message }] }
+          : {}),
+        ...(res.outcome === "process_exit_unconfirmed"
+          ? { exitUnconfirmed: [{ id: row.id, briefTitle: row.briefTitle, message: res.message }] }
           : {}),
         message: res.message,
       };
@@ -368,10 +373,12 @@ async function main(): Promise<void> {
     }
     const stopped = [...dedup.values()];
     const nonCancellable = coordRes.nonCancellable;
-    const message = formatBulkStopMessage(stopped, nonCancellable);
+    const exitUnconfirmed = coordRes.exitUnconfirmed ?? [];
+    const message = formatBulkStopMessage(stopped, nonCancellable, exitUnconfirmed);
     return {
       stopped,
       ...(nonCancellable.length > 0 ? { nonCancellable } : {}),
+      ...(exitUnconfirmed.length > 0 ? { exitUnconfirmed } : {}),
       message,
     };
   };

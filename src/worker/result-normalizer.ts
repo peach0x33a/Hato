@@ -485,20 +485,32 @@ function inspectExplicitResultFiles(
       if (code === "ENOENT" || code === "ENOTDIR") {
         continue;
       }
+      if (!isShared || !isSharedWorkspace) {
+        corruptedManifestPaths.push(path);
+        hasUnreadableManifest = true;
+      }
       continue;
     }
 
     let st: Stats = lstat;
     let statError = false;
     if (lstat.isSymbolicLink()) {
-      try {
-        st = statSync(path);
-      } catch {
+      const authorizedPath = resolveAuthorizedWorkspacePath(path, workspaceDir);
+      if (!authorizedPath) {
         statError = true;
+      } else {
+        try {
+          st = statSync(authorizedPath);
+        } catch {
+          statError = true;
+        }
       }
     }
 
-    if (runEpoch !== undefined && st.mtimeMs < runEpoch) {
+    const freshnessMtimeMs = lstat.isSymbolicLink()
+      ? Math.max(lstat.mtimeMs, statError ? 0 : st.mtimeMs)
+      : st.mtimeMs;
+    if (runEpoch !== undefined && freshnessMtimeMs < runEpoch) {
       continue;
     }
 

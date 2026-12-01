@@ -836,8 +836,11 @@ export async function probeAcpHandshake(params: {
     };
   } finally {
     if (conn) {
-      activeProbeConnections.delete(conn);
-      await conn.closeDetailed().catch(() => undefined);
+      try {
+        await conn.closeDetailed().catch(() => undefined);
+      } finally {
+        activeProbeConnections.delete(conn);
+      }
     }
   }
 }

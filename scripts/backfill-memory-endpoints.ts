@@ -284,8 +284,23 @@ function buildProvenancePayload(
           ...obj,
           endpointKey: targetEndpointKey,
         };
-        if ("remoteRefs" in obj && !Array.isArray(obj.remoteRefs)) {
-          delete next.remoteRefs;
+        if ("remoteRefs" in obj) {
+          if (Array.isArray(obj.remoteRefs)) {
+            next.remoteRefs = obj.remoteRefs.map((item) => {
+              if (!item || typeof item !== "object" || Array.isArray(item)) {
+                return item;
+              }
+              const ref = item as Record<string, unknown>;
+              const hasRefEndpoint =
+                typeof ref.endpointKey === "string" && ref.endpointKey.trim().length > 0;
+              if (!hasRefEndpoint) {
+                return { ...ref, endpointKey: targetEndpointKey };
+              }
+              return ref;
+            });
+          } else {
+            delete next.remoteRefs;
+          }
         }
         return JSON.stringify(next);
       }

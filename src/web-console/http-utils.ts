@@ -193,8 +193,11 @@ export async function readJsonBody(
   options?: { signal?: AbortSignal },
 ): Promise<unknown> {
   const signal = options?.signal;
-  if (signal?.aborted) {
+  if (signal?.aborted || req.destroyed) {
     throw new DOMException("Aborted", "AbortError");
+  }
+  if (req.readableEnded) {
+    return {};
   }
 
   const raw = await new Promise<string>((resolve, reject) => {

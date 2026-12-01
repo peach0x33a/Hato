@@ -252,6 +252,7 @@ export class WebConsoleServer {
     { status: "completed" | "cancelled"; expiresAt: number }
   >();
   private readonly activeTurnPromises = new Set<Promise<void>>();
+  private shutdownAbortController: AbortController | null = null;
   private stopping = false;
   private stopped = false;
   private readonly webTurnContext = new AsyncLocalStorage<WebTurnEntry>();
@@ -598,15 +599,36 @@ export class WebConsoleServer {
     const turnPromise = (async () => {
       try {
         let body: { turnId?: unknown };
+        const shutdownSignal = this.shutdownAbortController?.signal;
+        const readSignal =
+          entry && shutdownSignal
+            ? AbortSignal.any([entry.abortController.signal, shutdownSignal])
+            : entry?.abortController.signal ?? shutdownSignal;
         try {
           body = (await this.readCachedJsonBody(req, {
-            signal: entry?.abortController.signal,
+            signal: readSignal,
           })) as { turnId?: unknown };
         } catch (err) {
           if (entry && (entry.cancelled || entry.abortController.signal.aborted)) {
             entry.cancelled = true;
             entry.status = "cancelled";
             this.writeEarlyAbortedSse(res, entry.turnId);
+            return;
+          }
+          if (
+            !(err instanceof HttpStatusError) &&
+            (this.stopping ||
+              shutdownSignal?.aborted ||
+              req.destroyed ||
+              (err instanceof Error && err.name === "AbortError"))
+          ) {
+            if (entry) {
+              entry.cancelled = true;
+              entry.status = "cancelled";
+            }
+            if (!res.writableEnded) {
+              res.end();
+            }
             return;
           }
           throw err;
@@ -725,6 +747,7 @@ export class WebConsoleServer {
     if (this.server) return this.getAddress();
     this.stopping = false;
     this.stopped = false;
+    this.shutdownAbortController = new AbortController();
     this.modelsDevRegistry.warmCache();
     if (!isLoopbackHost(cfg.host) && !getOptionalSecret(cfg.authTokenEnv)) {
       const msg = cfg.authTokenEnv
@@ -754,6 +777,7 @@ export class WebConsoleServer {
 
   async stop(options?: { drainTimeoutMs?: number }): Promise<{ drained: boolean }> {
     this.stopping = true;
+    this.shutdownAbortController?.abort();
     const drainTimeoutMs = options?.drainTimeoutMs ?? 10_000;
     const srv = this.server;
     this.server = null;

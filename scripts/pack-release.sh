@@ -37,8 +37,8 @@ else
 fi
 
 echo "[release] 4/4 组装发行版文件并生成校验..."
-if [[ ! -d "${ROOT_DIR}/web/dist" ]]; then
-  echo "[release] 错误: 缺少 web/dist 构建产物，请先运行 bun run build:web 或取消 HATO_PACK_SKIP_CHECKS=1" >&2
+if [[ ! -s "${ROOT_DIR}/web/dist/index.html" ]]; then
+  echo "[release] 错误: 缺少 web/dist/index.html 构建产物，请先运行 bun run build:web 或取消 HATO_PACK_SKIP_CHECKS=1" >&2
   exit 1
 fi
 PKG_DIR="${STAGE_DIR}/hato-${TAG}"
@@ -74,7 +74,7 @@ if [[ -f "${ROOT_DIR}/docs/architecture.md" ]]; then
 fi
 
 mkdir -p "$RELEASE_DIR"
-tar -czf "${RELEASE_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR" "hato-${TAG}"
+COPYFILE_DISABLE=1 tar -czf "${RELEASE_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR" "hato-${TAG}"
 
 if command -v shasum >/dev/null 2>&1; then
   (cd "$RELEASE_DIR" && shasum -a 256 "${ARCHIVE_NAME}" > SHA256SUMS)
