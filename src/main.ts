@@ -50,7 +50,8 @@ import { ScriptScheduler } from "./dispatch/script-scheduler.js";
 import { cleanupExpiredWorkspaces } from "./dispatch/workspace-gc.js";
 import { NeutralRouter } from "./dispatch/router.js";
 import { parseWorkerMandate } from "./dispatch/schema.js";
-import { MessageDebouncer, mergeInboundBatches } from "./gateway/debouncer.js";
+import { MessageDebouncer } from "./gateway/debouncer.js";
+import { TurnOrchestrator } from "./gateway/turn-orchestrator.js";
 import {
   ConfirmationService,
   parseConfirmTokenFromResultJson,
@@ -74,6 +75,7 @@ import { HindsightStore } from "./memory/hindsight.js";
 import { MemoryEchoStore } from "./memory/memoryecho.js";
 import { normalizeMemoryEndpointKey, type MemoryStore } from "./memory/store.js";
 import { PersonaRuntime, isNoReplyOutput } from "./persona/agent.js";
+import { createPersonaToolHost } from "./persona/tool-host-factory.js";
 import { NotebookService } from "./notebook/service.js";
 import { NotebookStore } from "./notebook/store.js";
 import { probeTelegramGateway, updateTelegramBotProfile } from "./setup/probe.js";
@@ -383,300 +385,6 @@ async function main(): Promise<void> {
     };
   };
 
-  personaRuntime.setDelegateHandler((input) => ticketCoordinator.enqueueDelegation(input));
-  personaRuntime.setImageGenHandler((input) => imageGenRunner.enqueue(input));
-  personaRuntime.setStopTicketsHandler(stopTickets);
-  personaRuntime.setSensitiveFileConfirmHandler(async (input) => {
-    if (input.channel === "web") {
-      return {
-        ok: false,
-        message: "Web Console 暂不支持直接发送文件附件，请在 Telegram 或 QQ 渠道触发。",
-      };
-    }
-    const strictTarget = resolveStrictOutboundTarget(input.channel);
-    if (!strictTarget) {
-      return {
-        ok: false,
-        message: `${input.channel.toUpperCase()} 网关未就绪或未绑定 owner，无法发起敏感文件发送确认。`,
-      };
-    }
-    return confirmationService.requestConfirm({
-      canonicalUserId: input.canonicalUserId,
-      channel: input.channel,
-      kind: "send_env_file",
-      briefTitle: `确认发送敏感文件: ${basename(input.path)}`,
-      progressNote: "等待主人确认外发敏感 .env 文件",
-      promptText: `请求外发敏感凭据文件：${input.path}（目标通道：${input.channel.toUpperCase()}）。请确认是否允许发送该 .env 文件。`,
-      payload: {
-        kind: "send_env_file",
-        channel: input.channel,
-        strictChannel: true,
-        targetId: strictTarget.targetId,
-        path: input.path,
-        caption: input.caption,
-        text: input.text,
-      },
-      returnMessage: `目标文件 ${basename(input.path)} 属于敏感 .env 凭据文件，已发送二次确认请求，需主人显式确认后才会发出。`,
-    });
-  });
-  personaRuntime.setSelfConfigConfirmHandler((input) =>
-    confirmationService.requestConfirm({
-      canonicalUserId: input.canonicalUserId,
-      channel: input.channel,
-      kind: "self_config",
-      briefTitle: input.summaryTitle,
-      progressNote: "等待主人确认修改设置",
-      promptText: input.promptText,
-      payload: {
-        kind: "self_config",
-        action: input.action,
-        summaryTitle: input.summaryTitle,
-      },
-      returnMessage: `已发送设置修改确认请求：${input.summaryTitle.slice(0, 48)}，需主人点击确认按钮后才会生效。`,
-    }),
-  );
-  personaRuntime.setStickerHandlers({
-    onSearch: async ({ canonicalUserId, query, emotion, limit }) => {
-      const matches = stickerStore.search(canonicalUserId, query, { emotion, limit });
-      if (matches.length === 0) {
-        return "表情包库目前还没有已就绪的表情包。";
-      }
-      return matches
-        .map(
-          (s) =>
-            `[${s.id}] 情绪:${s.emotions.join("/") || "通用"} | 描述:${s.caption} | 语境:${s.scenes.join("/") || "日常"}${s.tgFileId ? " | TG原生" : ""}`,
-        )
-        .join("\n");
-    },
-    onSend: async ({ canonicalUserId, stickerId, channel, strictChannel }) => {
-      const rec = stickerStore.getById(canonicalUserId, stickerId);
-      if (!rec) {
-        return { ok: false, message: `未找到表情包 ${stickerId}` };
-      }
-      if (channel === "web") {
-        if (existsSync(rec.localPath)) {
-          const sent = await personaRuntime
-            .sendPhotoInActiveTurn(readFileSync(rec.localPath))
-            .catch(() => false);
-          if (sent) {
-            stickerStore.recordUsed(canonicalUserId, rec.id);
-            return {
-              ok: true,
-              message: `已发送表情包 ${rec.id} 到 Web Console`,
-            };
-          }
-        }
-        return {
-          ok: false,
-          message: `Web Console 当前无活跃图片通道，本地路径为: ${rec.localPath}`,
-        };
-      }
-      const outbound = strictChannel
-        ? resolveStrictOutboundTarget(channel)
-        : resolveOutboundTarget(channel);
-      if (!outbound) {
-        return { ok: false, message: `${channel.toUpperCase()} 网关未就绪或未绑定 owner` };
-      }
-      if (outbound.adapter.sendSticker) {
-        await outbound.adapter.sendSticker(outbound.targetId, {
-          fileId: outbound.channel === "tg" ? rec.tgFileId ?? undefined : undefined,
-          localPath: rec.localPath,
-        });
-      } else if (outbound.adapter.sendFile) {
-        await outbound.adapter.sendFile(outbound.targetId, rec.localPath, basename(rec.localPath));
-      } else {
-        return { ok: false, message: `${outbound.channel.toUpperCase()} 网关不支持发送表情包` };
-      }
-      stickerStore.recordUsed(canonicalUserId, rec.id);
-      return {
-        ok: true,
-        message: `已发送表情包 ${rec.id} 到 ${outbound.channel.toUpperCase()}`,
-      };
-    },
-    onSave: async ({ canonicalUserId, path, packUrl, note, source }) => {
-      if (packUrl) {
-        const originChannel = personaRuntime.getActiveTurnOriginChannel();
-        const res = await stickerService.importTelegramPack({
-          canonicalUserId,
-          setNameOrUrl: packUrl,
-          onComplete: (summary) => {
-            const msg = `贴纸包「${summary.title}」导入完成：新增 ${summary.imported} 张，跳过重复 ${summary.skipped} 张${summary.failed > 0 ? `，失败 ${summary.failed} 张` : ""}。`;
-            if (originChannel === "web") {
-              repo.appendRawMessage({
-                canonicalUserId,
-                channel: "web",
-                role: "executed_event",
-                content: msg,
-                createdAt: Date.now(),
-              });
-              personaRuntime.refreshTranscriptFromDb();
-              webConsoleServer?.notifyChatHistoryUpdated("sticker_import");
-              return;
-            }
-            const out = resolveOutboundTarget(originChannel);
-            if (out) {
-              void out.adapter.sendText(out.targetId, msg).catch(() => undefined);
-            }
-          },
-        });
-        return {
-          ok: true,
-          message: `已开始后台导入 Telegram 贴纸包「${res.title}」(${res.setName})：共 ${res.total} 张，排队打标 ${res.queued} 张，跳过重复 ${res.skipped} 张。`,
-        };
-      }
-      if (!path) {
-        return { ok: false, message: "请提供本地图片/贴纸 path 或 TG 贴纸包 pack_url。" };
-      }
-      const saved = await stickerService.saveFromLocalFile({
-        canonicalUserId,
-        localPath: path,
-        source: source ?? "user_send",
-        note,
-        awaitTag: true,
-      });
-      return {
-        ok: true,
-        message: saved.deduplicated
-          ? `该表情包已在库中（${saved.record.id}）：${saved.record.caption}`
-          : `已保存并完成视觉标注（${saved.record.id}）：描述=${saved.record.caption}；情绪=${saved.record.emotions.join("/")}`,
-      };
-    },
-    onCollect: async ({ canonicalUserId, action }) => {
-      if (action === "start") {
-        stickerService.setCollectMode(canonicalUserId, true);
-        return {
-          ok: true,
-          message: "已开启批量收图模式：接下来用户发来的图片与贴纸都会自动入库并后台视觉打标。",
-        };
-      }
-      if (action === "stop") {
-        stickerService.setCollectMode(canonicalUserId, false);
-        const total = stickerStore.list(canonicalUserId).length;
-        return {
-          ok: true,
-          message: `已关闭批量收图模式，当前表情包库共 ${total} 张。`,
-        };
-      }
-      const active = stickerService.isCollectMode(canonicalUserId);
-      const total = stickerStore.list(canonicalUserId).length;
-      return {
-        ok: true,
-        message: `批量收图模式当前${active ? "开启中" : "未开启"}，库内共 ${total} 张。`,
-      };
-    },
-  });
-  personaRuntime.setNotebookHandlers({
-    onSave: async ({ canonicalUserId, summary, reason, title, content, imagePath, tags }) => {
-      try {
-        const saved = await notebookService.saveEntry(canonicalUserId, {
-          summary,
-          reason,
-          title,
-          content,
-          imagePath,
-          tags,
-        });
-        const kindLabel = saved.kind === "mixed" ? "图文" : saved.kind === "image" ? "图片" : "纯文本";
-        const idxLabel =
-          saved.indexStatus === "synced"
-            ? "已同步语义索引"
-            : saved.indexStatus === "local_only"
-              ? "仅本地索引"
-              : `索引状态=${saved.indexStatus}`;
-        const pathNote = saved.imagePath ? `，image_path=${saved.imagePath}` : "";
-        return {
-          ok: true,
-          entryId: saved.id,
-          message: `已存入小本本 [${saved.id}] (${kindLabel} · ${idxLabel}${pathNote})`,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          message: `存入小本本失败: ${summarizeError(err)}`,
-        };
-      }
-    },
-    onSearch: async ({ canonicalUserId, query, kind, limit }) => {
-      const res = await notebookService.searchEntries(canonicalUserId, { query, kind, limit });
-      if (res.entries.length === 0) {
-        return query?.trim()
-          ? `小本本中没有找到与「${query.trim()}」相关的条目。`
-          : "小本本目前还是空的。";
-      }
-      const header = query?.trim()
-        ? `小本本检索结果（${res.usedSemanticIndex ? "语义索引+本地" : "本地检索"}${res.degraded ? "，语义检索降级" : ""}，共 ${res.entries.length} 条）：`
-        : `小本本最近条目（共 ${res.entries.length} 条）：`;
-      const lines = res.entries.map((e) => {
-        const tagText = e.tags.length > 0 ? ` | 标签: ${e.tags.join(", ")}` : "";
-        const titleText = e.title ? ` ${e.title} |` : "";
-        return `- [${e.id}] (${e.kind})${titleText} 概要: ${e.summary} | 原因: ${e.reason}${tagText} | 更新: ${new Date(e.updatedAt).toISOString().slice(0, 10)}`;
-      });
-      return [header, ...lines].join("\n");
-    },
-    onRead: async ({ canonicalUserId, entryId }) => {
-      const entry = notebookService.readEntry(canonicalUserId, entryId);
-      if (!entry) {
-        return { ok: false, text: `未找到小本本条目: ${entryId}` };
-      }
-      const lines = [
-        `[${entry.id}] (${entry.kind})`,
-        ...(entry.title ? [`标题: ${entry.title}`] : []),
-        `概要: ${entry.summary}`,
-        `存入原因: ${entry.reason}`,
-        ...(entry.tags.length > 0 ? [`标签: ${entry.tags.join(", ")}`] : []),
-        `索引状态: ${entry.indexStatus}`,
-        ...(entry.imagePath ? [`image_path: ${entry.imagePath}`] : []),
-        ...(entry.content.trim() ? ["", "正文内容:", entry.content] : []),
-      ];
-      return {
-        ok: true,
-        text: lines.join("\n"),
-        imagePath: entry.imagePath,
-      };
-    },
-    onManage: async ({
-      canonicalUserId,
-      action,
-      entryId,
-      title,
-      summary,
-      reason,
-      content,
-      tags,
-      imagePath,
-      removeImage,
-    }) => {
-      try {
-        if (action === "delete") {
-          const ok = await notebookService.deleteEntry(canonicalUserId, entryId);
-          return ok
-            ? { ok: true, message: `已从小本本删除条目 ${entryId}（同步清理关联索引）。` }
-            : { ok: false, message: `未找到小本本条目: ${entryId}` };
-        }
-        const updated = await notebookService.updateEntry(canonicalUserId, entryId, {
-          title,
-          summary,
-          reason,
-          content,
-          tags,
-          imagePath,
-          removeImage,
-        });
-        if (!updated) {
-          return { ok: false, message: `未找到小本本条目: ${entryId}` };
-        }
-        return {
-          ok: true,
-          message: `已更新小本本条目 [${updated.id}] (${updated.kind} · 索引=${updated.indexStatus})`,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          message: `操作小本本条目失败: ${summarizeError(err)}`,
-        };
-      }
-    },
-  });
   const resolveStrictOutboundTarget = (
     channel: "tg" | "qq",
   ): { channel: "tg" | "qq"; adapter: ChannelAdapter; targetId: string } | null => {
@@ -689,168 +397,6 @@ async function main(): Promise<void> {
   };
 
   const narrationSentFilesByTarget = new Map<string, Set<string>>();
-
-  personaRuntime.setSendFileHandler(async ({ channel, strictChannel, path, caption }) => {
-    if (channel === "web") {
-      return {
-        ok: false,
-        message: `Web Console 暂不支持直接发送文件附件，本地路径为: ${path}`,
-      };
-    }
-    const outbound = strictChannel
-      ? resolveStrictOutboundTarget(channel)
-      : resolveOutboundTarget(channel);
-    if (!outbound?.adapter.sendFile) {
-      return {
-        ok: false,
-        message: `${channel.toUpperCase()} 网关未就绪或未绑定 owner，无法发送文件: ${path}`,
-      };
-    }
-    await outbound.adapter.sendFile(outbound.targetId, path, basename(path), caption);
-    narrationSentFilesByTarget.get(`${outbound.channel}:${outbound.targetId}`)?.add(resolve(path));
-    return {
-      ok: true,
-      message: `已发送文件到 ${outbound.channel.toUpperCase()}: ${basename(path)}`,
-    };
-  });
-
-  personaRuntime.setSendMessageHandler(async ({ canonicalUserId, channel, text, filePath, caption }) => {
-    const trimmedText = text?.trim();
-    if (channel === "web") {
-      if (trimmedText) {
-        repo.appendRawMessage({
-          canonicalUserId,
-          channel: "web",
-          role: "assistant",
-          content: trimmedText,
-          createdAt: Date.now(),
-        });
-        personaRuntime.refreshTranscriptFromDb();
-      }
-      if (filePath && !trimmedText) {
-        return {
-          ok: false,
-          message: `Web Console 暂不支持直接发送文件附件，本地路径为: ${filePath}`,
-        };
-      }
-      return {
-        ok: true,
-        message: filePath
-          ? `已将文本消息写入 Web 控制台（文件附件请取本地路径: ${filePath}）`
-          : "已发送消息到 Web 控制台",
-      };
-    }
-
-    const outbound = resolveStrictOutboundTarget(channel);
-    if (!outbound) {
-      return {
-        ok: false,
-        message: `${channel.toUpperCase()} 网关未就绪或未绑定 owner（可通过 /sethome 绑定），无法发送跨平台消息`,
-      };
-    }
-
-    const sentParts: string[] = [];
-    if (trimmedText) {
-      await outbound.adapter.sendText(outbound.targetId, trimmedText);
-      sentParts.push("文本消息");
-    }
-    if (filePath) {
-      if (!outbound.adapter.sendFile) {
-        return {
-          ok: false,
-          message: `${channel.toUpperCase()} 网关当前不支持发送文件: ${filePath}`,
-        };
-      }
-      await outbound.adapter.sendFile(outbound.targetId, filePath, basename(filePath), caption);
-      narrationSentFilesByTarget
-        .get(`${outbound.channel}:${outbound.targetId}`)
-        ?.add(resolve(filePath));
-      sentParts.push(`文件 ${basename(filePath)}`);
-    }
-
-    return {
-      ok: true,
-      message: `已发送到 ${outbound.channel.toUpperCase()}: ${sentParts.join(" + ")}`,
-    };
-  });
-  personaRuntime.setBotProfileHandler(async (input) => {
-    if (input.platform === "tg") {
-      const botToken = getOptionalSecret(hatoConfig.gateway.telegram.bot_token_env);
-      if (!botToken) {
-        return { ok: false, message: `未配置环境变量 ${hatoConfig.gateway.telegram.bot_token_env}` };
-      }
-      if (input.action === "inspect") {
-        const me = await probeTelegramGateway({
-          baseUrl: hatoConfig.gateway.telegram.base_url,
-          botToken,
-          proxyRouter,
-        });
-        if (!me.ok) {
-          return { ok: false, message: me.error ?? "获取 Telegram 机器人信息失败" };
-        }
-        return {
-          ok: true,
-          message: `Telegram 机器人: ${me.firstName ?? ""} (@${me.username ?? ""}), botId=${me.botId ?? ""}`,
-          details: { botId: me.botId, username: me.username, firstName: me.firstName },
-        };
-      }
-      const res = await updateTelegramBotProfile({
-        baseUrl: hatoConfig.gateway.telegram.base_url,
-        botToken,
-        proxyRouter,
-        name: input.name,
-        description: input.description,
-        shortDescription: input.shortDescription,
-        avatarPath: input.avatarPath,
-        removeAvatar: input.action === "remove_avatar",
-      });
-      if (!res.ok) {
-        return { ok: false, message: res.error ?? "修改 Telegram 机器人资料失败" };
-      }
-      webConsoleServer?.invalidateBotProfileCache("tg");
-      return {
-        ok: true,
-        message:
-          res.updated.length > 0
-            ? `已更新 Telegram 机器人资料: ${res.updated.join(", ")}`
-            : "未提供需要修改的字段",
-        details: { updated: res.updated },
-      };
-    }
-
-    // QQ Official Bot
-    const appId = hatoConfig.gateway.qq.app_id.trim();
-    const clientSecret = getOptionalSecret(hatoConfig.gateway.qq.client_secret_env);
-    if (!appId || !clientSecret) {
-      return {
-        ok: false,
-        message: `未配置 QQ app_id 或环境变量 ${hatoConfig.gateway.qq.client_secret_env}`,
-      };
-    }
-    if (input.action === "inspect") {
-      try {
-        const client = new QqOpenApiClient({
-          baseUrl: hatoConfig.gateway.qq.base_url,
-          appId,
-          clientSecret,
-          proxyRouter,
-        });
-        const me = await client.getMe();
-        return {
-          ok: true,
-          message: `QQ 机器人: ${me.username ?? ""} (id=${me.id ?? appId})`,
-          details: { id: me.id, username: me.username, avatar: me.avatar },
-        };
-      } catch (err) {
-        return { ok: false, message: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    return {
-      ok: false,
-      message:
-        "QQ 开放平台 OpenAPI v2 暂未提供修改机器人名称或头像的接口，需前往 QQ 开放平台控制台（q.qq.com）修改并提交审核。",
-    };
-  });
 
   const buildCompactionConfig = (cfg: HatoConfig) => {
     const clearCfg = resolveContextClearConfig(cfg);
@@ -867,13 +413,14 @@ async function main(): Promise<void> {
     };
   };
 
+  let turnOrchestrator: TurnOrchestrator;
+
   const archiveAndResetHotZone = async (
     uid: string,
     options?: { discardPendingInbound?: boolean },
   ) => {
     if (options?.discardPendingInbound !== false) {
-      debouncer.discardUser(uid);
-      queuedBatchesByUser.delete(uid);
+      turnOrchestrator.discardPendingUser(uid);
     }
     const res = await actorLock.run(uid, async () => {
       compactionManager.resetUser(uid);
@@ -911,10 +458,7 @@ async function main(): Promise<void> {
         return undefined;
       },
       clearHotZoneAndArchive: async (canonicalUserId) => {
-        if (
-          debouncer.hasPending(canonicalUserId) ||
-          (queuedBatchesByUser.get(canonicalUserId)?.length ?? 0) > 0
-        ) {
+        if (turnOrchestrator.hasPendingInput(canonicalUserId)) {
           return false;
         }
         const res = await archiveAndResetHotZone(canonicalUserId, { discardPendingInbound: false });
@@ -930,6 +474,20 @@ async function main(): Promise<void> {
 
   const debouncer = new MessageDebouncer(hatoConfig.gateway.debounce_ms, (batch) => {
     return bus.emit({ type: "user_batch", batch });
+  });
+
+  turnOrchestrator = new TurnOrchestrator({
+    getConfig: () => hatoConfig,
+    getPersonaRuntime: () => personaRuntime,
+    getAdapter: (channel) => (channel === "qq" ? qqAdapter : tgAdapter),
+    repo,
+    actorLock,
+    debouncer,
+    confirmationService,
+    compactionManager,
+    ticketCoordinator,
+    stickerService,
+    memoryCurator,
   });
 
   let ensureTelegramStartedRef: (() => Promise<void>) | null = null;
@@ -989,15 +547,32 @@ async function main(): Promise<void> {
     };
   };
 
-  personaRuntime.setReloadHandler(async () => {
-    await reloadAll();
-  });
-
   const markdownRenderer = new MarkdownImageRenderer({
     browserConfig: resolveWebBrowserConfig(hatoConfig),
   });
-  personaRuntime.setRenderMarkdownImageHandler((markdown, options) =>
-    markdownRenderer.render(markdown, options),
+
+  personaRuntime.attachToolHost(
+    createPersonaToolHost({
+      getConfig: () => hatoConfig,
+      getPersonaRuntime: () => personaRuntime,
+      getWebConsoleServer: () => webConsoleServer,
+      repo,
+      proxyRouter,
+      ticketCoordinator,
+      imageGenRunner,
+      stopTickets,
+      confirmationService,
+      stickerStore,
+      stickerService,
+      notebookService,
+      markdownRenderer,
+      reloadAll: async () => {
+        await reloadAll();
+      },
+      resolveStrictOutboundTarget,
+      resolveOutboundTarget: (preferred) => resolveOutboundTarget(preferred),
+      narrationSentFilesByTarget,
+    }),
   );
 
   const buildSlashDeps = (
@@ -1104,167 +679,7 @@ async function main(): Promise<void> {
       : {}),
   });
 
-  const queuedBatchesByUser = new Map<string, InboundBatch[]>();
-
-  bus.on("user_batch", async ({ batch }) => {
-    const uid = batch.canonicalUserId;
-    compactionManager.markTurnStarted(uid);
-    const queue = queuedBatchesByUser.get(uid) ?? [];
-    queue.push(batch);
-    queuedBatchesByUser.set(uid, queue);
-    if (queue.length > 1) {
-      // Another batch is already scheduled/waiting for actorLock; it will drain and merge this batch.
-      return;
-    }
-
-    const endTurn = compactionManager.beginTurn(uid);
-    try {
-      await actorLock.run(uid, async () => {
-        try {
-        const drained = queuedBatchesByUser.get(uid) ?? [];
-      queuedBatchesByUser.delete(uid);
-      if (drained.length === 0) return;
-
-      const mergedBatch = mergeInboundBatches(drained);
-      const adapter: ChannelAdapter | null =
-        mergedBatch.originChannel === "qq" ? qqAdapter : tgAdapter;
-      if (!adapter) return;
-      const targetId = mergedBatch.originPlatformUserId;
-
-      const routedToTicket = await ticketCoordinator
-        .tryRouteInboundToTicket(mergedBatch)
-        .catch(() => ({ handledByTicket: false as const }));
-      if (routedToTicket.handledByTicket) {
-        personaRuntime.refreshTranscriptFromDb();
-        return;
-      }
-
-      if (stickerService.isCollectMode(uid)) {
-        const mediaItems = mergedBatch.attachments.filter(
-          (a) => (a.kind === "image" || a.kind === "sticker") && Boolean(a.localPath),
-        );
-        if (mediaItems.length > 0) {
-          let queuedCount = 0;
-          let dupCount = 0;
-          for (const item of mediaItems) {
-            try {
-              const saved = await stickerService.saveFromLocalFile({
-                canonicalUserId: uid,
-                localPath: item.localPath!,
-                source: "user_send",
-                setName: item.setName,
-                emoji: item.emoji,
-                tgFileId: item.tgFileId,
-                tgFileUniqueId: item.tgFileUniqueId,
-                isAnimated: item.isAnimated,
-                note: mergedBatch.combinedText || undefined,
-                awaitTag: false,
-              });
-              if (saved.deduplicated) dupCount++;
-              else queuedCount++;
-            } catch (err) {
-              logWarn("STICKER", `collect mode failed: ${summarizeError(err)}`);
-            }
-          }
-          const note = `[系统：批量收图模式已处理本条消息中的 ${mediaItems.length} 张表情包（新增排队打标 ${queuedCount} 张，跳过重复 ${dupCount} 张）]`;
-          mergedBatch.combinedText = mergedBatch.combinedText
-            ? `${mergedBatch.combinedText}\n${note}`
-            : note;
-        }
-      }
-
-      await adapter.sendTyping?.(targetId).catch(() => undefined);
-
-      const hasNewerQueuedInput = () =>
-        debouncer.hasPending(uid) || (queuedBatchesByUser.get(uid)?.length ?? 0) > 0;
-
-      let bubblesToSend: string[];
-      let superseded = false;
-      let abortedByStop = false;
-      const earlySentIds: string[] = [];
-      try {
-        const output = await personaRuntime.handleUserBatch(mergedBatch, mergedBatch.images ?? [], {
-          sendPhotoToUser: adapter.sendPhoto
-            ? (photo, caption) => adapter.sendPhoto!(targetId, photo, caption)
-            : undefined,
-          shouldSuppressSend: hasNewerQueuedInput,
-          sendBubblesToUser: async (earlyBubbles) => {
-            const safeEarly = earlyBubbles.filter((b) => b.trim() && !isNoReplyOutput(b));
-            if (safeEarly.length === 0 || hasNewerQueuedInput()) return;
-            const ids = await adapter.sendBubbles(
-              targetId,
-              safeEarly,
-              hatoConfig.gateway.bubbles.delay_ms_range,
-            );
-            if (Array.isArray(ids)) {
-              earlySentIds.push(...ids);
-            }
-            await adapter.sendTyping?.(targetId).catch(() => undefined);
-          },
-          onRetryNotice: async (noticeText) => {
-            if (hasNewerQueuedInput()) return;
-            await adapter.sendText(targetId, noticeText).catch(() => undefined);
-            await adapter.sendTyping?.(targetId).catch(() => undefined);
-          },
-        });
-        bubblesToSend = output.bubbles;
-        superseded = output.superseded;
-        abortedByStop = Boolean(output.abortedByStop);
-      } catch (err) {
-        logError("PERSONA", "turn failed", err);
-        await adapter
-          .sendText(targetId, formatUserFacingTurnError(err))
-          .catch(() => undefined);
-        return;
-      }
-
-      if (superseded) {
-        logInfo("PERSONA", `superseded stale reply for ${uid}; re-thinking with newer message`);
-        return;
-      }
-
-      if (abortedByStop) {
-        if (earlySentIds.length > 0) {
-          repo.updateLatestAssistantPlatformMsgId(uid, mergedBatch.originChannel, earlySentIds);
-        }
-        logInfo("PERSONA", `aborted active turn by /stop for ${uid}`);
-        return;
-      }
-
-      try {
-        const outboundBubbles = bubblesToSend.filter((b) => b.trim() && !isNoReplyOutput(b));
-        let trailingSentIds: string[] = [];
-        if (outboundBubbles.length > 0) {
-          const sentIds = await adapter.sendBubbles(
-            targetId,
-            outboundBubbles,
-            hatoConfig.gateway.bubbles.delay_ms_range,
-          );
-          if (Array.isArray(sentIds)) {
-            trailingSentIds = sentIds;
-          }
-        }
-        const allSentIds = [...earlySentIds, ...trailingSentIds];
-        if (allSentIds.length > 0) {
-          repo.updateLatestAssistantPlatformMsgId(uid, mergedBatch.originChannel, allSentIds);
-        }
-        memoryCurator.recordInteraction(uid);
-        void actorLock.runDetached(() =>
-          compactionManager.checkHighWatermark(uid).catch((err) => {
-            logError("COMPACTION", "high-watermark check failed", err);
-          }),
-        );
-      } catch (err) {
-        logError(mergedBatch.originChannel.toUpperCase(), "outbound send failed after retries", err);
-      }
-      } finally {
-        endTurn({ completed: true });
-      }
-      });
-    } finally {
-      endTurn({ completed: true });
-    }
-  });
+  bus.on("user_batch", ({ batch }) => turnOrchestrator.enqueueUserBatch(batch));
 
   const resolveTgTarget = (): string | null => {
     const binding = resolvePlatformHomeBinding("tg", hatoConfig, repo);
@@ -1718,29 +1133,13 @@ async function main(): Promise<void> {
           }
         }
 
-        const confirmTextRes = await confirmationService.tryHandleConfirmText(
-          msg.canonicalUserId,
-          msg.text,
-        );
-        if (confirmTextRes.handled) {
-          if (confirmTextRes.reply) {
-            await tgAdapter?.sendText(msg.platformUserId, confirmTextRes.reply, msg.platformMsgId);
-          }
-          return;
-        }
-
-        const interrupt = personaRuntime.handleIncomingDuringActiveTurn(msg);
-        if (interrupt.action === "steered") {
-          if (interrupt.shouldSendAck) {
-            void tgAdapter?.sendText(msg.platformUserId, "知道了").catch((err) => {
-              logWarn("TG", `failed to send steer ack: ${summarizeError(err)}`);
-            });
-          }
-          return;
-        }
-
-        compactionManager.markTurnStarted(msg.canonicalUserId);
-        debouncer.enqueue(msg);
+        await turnOrchestrator.handleInboundMessage({
+          msg,
+          channel: "tg",
+          sendText: async (text, replyToMsgId) => {
+            await tgAdapter?.sendText(msg.platformUserId, text, replyToMsgId);
+          },
+        });
       },
     });
 
@@ -1838,29 +1237,13 @@ async function main(): Promise<void> {
           }
         }
 
-        const confirmTextRes = await confirmationService.tryHandleConfirmText(
-          msg.canonicalUserId,
-          msg.text,
-        );
-        if (confirmTextRes.handled) {
-          if (confirmTextRes.reply) {
-            await qqAdapter?.sendText(msg.platformUserId, confirmTextRes.reply, msg.platformMsgId);
-          }
-          return;
-        }
-
-        const interrupt = personaRuntime.handleIncomingDuringActiveTurn(msg);
-        if (interrupt.action === "steered") {
-          if (interrupt.shouldSendAck) {
-            void qqAdapter?.sendText(msg.platformUserId, "知道了", msg.platformMsgId).catch((err) => {
-              logWarn("QQ", `failed to send steer ack: ${summarizeError(err)}`);
-            });
-          }
-          return;
-        }
-
-        compactionManager.markTurnStarted(msg.canonicalUserId);
-        debouncer.enqueue(msg);
+        await turnOrchestrator.handleInboundMessage({
+          msg,
+          channel: "qq",
+          sendText: async (text, replyToMsgId) => {
+            await qqAdapter?.sendText(msg.platformUserId, text, replyToMsgId);
+          },
+        });
       },
     });
 

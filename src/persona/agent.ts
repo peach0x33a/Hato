@@ -77,6 +77,17 @@ import { loadLayeredPrompts, type LoadedLayeredPrompts } from "./prompts.js";
 import { createPersonaReadOnlyTools } from "./tools.js";
 import type { SelfConfigInput } from "./self-config.js";
 import { sortToolsCanonically } from "./tool-disclosure.js";
+import type { IPersonaRuntime, PersonaToolHost } from "./runtime-interface.js";
+import { summarizeCompactionWithCurator } from "./compaction-summarizer.js";
+import { loadPersonaPromptBundle } from "./prompt-loader.js";
+import { buildPersonaToolSet } from "./tool-registry.js";
+import {
+  persistInterruptedTurn,
+  persistUserInboundBatch,
+  recallAutoMemoriesForTurn,
+  recordDispatchedTaskExecutedEvent,
+  recordSentFileExecutedEvent,
+} from "./turn-persistence.js";
 
 export const NO_REPLY_SENTINEL = "[NO_REPLY]";
 const MAX_INSPECT_TICKETS_PER_TURN = 3;
@@ -113,18 +124,11 @@ export interface PersonaTurnOutput {
   tps: number | null;
 }
 
-const COMPACTION_SYSTEM_PROMPT = [
-  "You are an objective context compaction assistant responsible for compressing conversation history into a concise rolling transition summary.",
-  "- Write in the same language as the conversation, using neutral third-person phrasing (e.g., user / assistant) to record: main topics discussed, explicit user facts/preferences and timestamps, and unresolved items.",
-  "- Do NOT adopt any persona tone, do NOT fabricate unstated events, and keep the summary concise (under 350 Chinese characters or equivalent).",
-  "- Output ONLY the summary body with no greetings or meta-commentary.",
-].join("\n");
-
 /**
  * Manages the stateful Persona pi-agent-core runtime, prefix-layered context,
  * multi-protocol scoped streaming, and rolling context compaction summarization.
  */
-export class PersonaRuntime {
+export class PersonaRuntime implements IPersonaRuntime {
   private readonly agent: Agent;
   private basePersonaPrompt = "";
   private layeredPrompts: LoadedLayeredPrompts | null = null;
@@ -311,7 +315,7 @@ export class PersonaRuntime {
     this.reloadPrompt();
     const resolved = this.modelRegistry.resolveSlot("persona");
     const canonicalUserId = this.hatoConfig.owner.canonical_user_id;
-    this.allTools = sortToolsCanonically(this.buildPersonaTools());
+    this.allTools = this.buildToolSet();
     this.toolIndexText = "";
     const tools = this.allTools;
 
@@ -468,6 +472,28 @@ export class PersonaRuntime {
 
   setReloadHandler(handler: (() => Promise<void>) | null): void {
     this.reloadHandler = handler;
+  }
+
+  attachToolHost(host: Partial<PersonaToolHost>): void {
+    if ("reload" in host) this.reloadHandler = host.reload ?? null;
+    if ("delegate" in host) this.delegateHandler = host.delegate ?? null;
+    if ("imageGen" in host) this.imageGenHandler = host.imageGen ?? null;
+    if ("sendFile" in host) this.sendFileHandler = host.sendFile ?? null;
+    if ("renderMarkdownImage" in host) this.renderMarkdownImageHandler = host.renderMarkdownImage ?? null;
+    if ("sendMessage" in host) this.sendMessageHandler = host.sendMessage ?? null;
+    if ("sensitiveFileConfirm" in host) this.sensitiveFileConfirmHandler = host.sensitiveFileConfirm ?? null;
+    if ("selfConfigConfirm" in host) this.selfConfigConfirmHandler = host.selfConfigConfirm ?? null;
+    if ("stopTickets" in host) this.stopTicketsHandler = host.stopTickets ?? null;
+    if ("stickers" in host) this.stickerHandlers = host.stickers ?? null;
+    if ("notebook" in host) this.notebookHandlers = host.notebook ?? null;
+    if ("botProfile" in host) this.botProfileHandler = host.botProfile ?? null;
+
+    if (!this.activeTurn) {
+      this.syncTools();
+      if ("delegate" in host || "imageGen" in host) {
+        this.refreshTranscriptFromDb();
+      }
+    }
   }
 
   getActiveTurnOriginChannel(): InboundBatch["originChannel"] {
@@ -700,18 +726,15 @@ export class PersonaRuntime {
   }
 
   reloadPrompt(): void {
-    this.layeredPrompts = loadLayeredPrompts(
-      this.hatoConfig.paths.prompts_dir,
-      resolvePromptOrder(this.hatoConfig),
-      resolvePromptDisabled(this.hatoConfig),
-    );
-    this.basePersonaPrompt = this.layeredPrompts.combinedText;
-    this.personalSkills = loadZoneSkills(resolveSkillsDir(this.hatoConfig), "personal");
-    this.personalSkillsIndexText = formatSkillsIndexBlock(this.personalSkills);
+    const bundle = loadPersonaPromptBundle(this.hatoConfig);
+    this.layeredPrompts = bundle.layeredPrompts;
+    this.basePersonaPrompt = bundle.basePersonaPrompt;
+    this.personalSkills = bundle.personalSkills;
+    this.personalSkillsIndexText = bundle.personalSkillsIndexText;
   }
 
   syncTools(): void {
-    this.allTools = sortToolsCanonically(this.buildPersonaTools());
+    this.allTools = this.buildToolSet();
     this.toolIndexText = "";
     this.agent.state.tools = this.allTools;
   }
@@ -828,388 +851,65 @@ export class PersonaRuntime {
     }
   }
 
-  private buildPersonaTools(): AgentTool<any>[] {
-    const canonicalUserId = this.hatoConfig.owner.canonical_user_id;
-    return createPersonaReadOnlyTools({
+  private buildToolSet(): AgentTool<any>[] {
+    return buildPersonaToolSet({
       repo: this.repo,
-      canonicalUserId,
-      getTimezone: () => this.getEffectiveTimezone(canonicalUserId),
-      getHatoConfig: () => this.hatoConfig,
+      modelRegistry: this.modelRegistry,
       proxyRouter: this.proxyRouter,
       browserRuntime: this.browserRuntime,
+      mcpPool: this.mcpPool,
+      hatoConfigPath: this.hatoConfigPath,
+      getHatoConfig: () => this.hatoConfig,
       getMemoryStore: () => this.memoryStore,
-      enableReadSkillTool: this.personalSkills.length > 0,
-      extraTools: [...(this.mcpPool?.getToolsForZone("personal") ?? [])],
-      onBeforeWebTool: (toolName) => {
-        const limits = resolveWebToolLimitsConfig(this.hatoConfig);
-        if (this.turnConsecutiveWebFailures >= limits.maxConsecutiveFailures) {
-          return `Web tool (${toolName}) has failed ${this.turnConsecutiveWebFailures} consecutive times this turn (circuit breaker triggered). Stop searching/fetching and answer directly from existing context or inform the user that external lookup is temporarily unavailable.`;
-        }
-        if (this.turnWebToolCallCount >= limits.maxToolCallsPerTurn) {
-          return `Per-turn web search/fetch limit reached (${limits.maxToolCallsPerTurn} calls). Stop calling ${toolName} and answer now based on already gathered information.`;
-        }
-        this.turnWebToolCallCount += 1;
-        return null;
-      },
-      onAfterWebTool: (_toolName, ok) => {
-        if (ok) {
+      getPersonalSkills: () => this.personalSkills,
+      getEffectiveTimezone: (uid) => this.getEffectiveTimezone(uid),
+      getActiveTurnOriginChannel: () => this.activeTurnOriginChannel,
+      getActivePhotoSender: () => this.activePhotoSender,
+      getToolHost: () => ({
+        delegate: this.delegateHandler,
+        imageGen: this.imageGenHandler,
+        stopTickets: this.stopTicketsHandler,
+        sensitiveFileConfirm: this.sensitiveFileConfirmHandler,
+        selfConfigConfirm: this.selfConfigConfirmHandler,
+        stickers: this.stickerHandlers,
+        notebook: this.notebookHandlers,
+        sendFile: this.sendFileHandler,
+        sendMessage: this.sendMessageHandler,
+        botProfile: this.botProfileHandler,
+        reload: this.reloadHandler,
+        renderMarkdownImage: this.renderMarkdownImageHandler,
+      }),
+      turnGuards: {
+        getWebToolCallCount: () => this.turnWebToolCallCount,
+        incrementWebToolCallCount: () => {
+          this.turnWebToolCallCount += 1;
+        },
+        getConsecutiveWebFailures: () => this.turnConsecutiveWebFailures,
+        resetConsecutiveWebFailures: () => {
           this.turnConsecutiveWebFailures = 0;
-        } else {
+        },
+        incrementConsecutiveWebFailures: () => {
           this.turnConsecutiveWebFailures += 1;
-        }
-      },
-      onBeforeInspectTickets: (input) => {
-        const targetId = input.ticketId?.trim();
-        if (
-          this.turnDispatchedTicketIds.size > 0 &&
-          (!targetId || this.turnDispatchedTicketIds.has(targetId))
-        ) {
-          return `Task (${[...this.turnDispatchedTicketIds].join(", ")}) was just dispatched asynchronously in this turn; the system will notify you automatically upon completion. Do NOT poll with inspect_tickets. Reply briefly to the user and end this turn.`;
-        }
-        this.turnInspectTicketsCount += 1;
-        if (this.turnInspectTicketsCount > MAX_INSPECT_TICKETS_PER_TURN) {
-          return `Per-turn inspect_tickets limit reached (${MAX_INSPECT_TICKETS_PER_TURN} calls). Background tasks are still running asynchronously and will notify you upon completion. Stop polling and reply to the user directly.`;
-        }
-        return null;
-      },
-      ...(this.stopTicketsHandler
-        ? {
-            onCancelTicket: async (input: { ticketId?: string }) =>
-              this.stopTicketsHandler!(canonicalUserId, input.ticketId),
-          }
-        : {}),
-      ...(this.delegateHandler
-        ? {
-            onDelegate: (input: { hint: string; urgency?: "normal" | "high"; deliverFiles?: boolean }) => {
-              const targetChannel = this.activeTurnOriginChannel;
-              const res = this.delegateHandler!({
-                canonicalUserId,
-                originChannel: targetChannel,
-                hint: input.hint,
-                urgency: input.urgency,
-                deliverFiles: input.deliverFiles,
-              });
-              if (res.ticketId) {
-                this.turnDispatchedTicketIds.add(res.ticketId);
-                this.recordDispatchedTaskEvent({
-                  canonicalUserId,
-                  channel: targetChannel,
-                  toolName: "delegate",
-                  ticketId: res.ticketId,
-                  status: res.status,
-                  summary: input.hint,
-                });
-              }
-              return res;
-            },
-          }
-        : {}),
-      ...(this.imageGenHandler
-        ? {
-            onImageGen: (input: {
-              prompt: string;
-              model?: string;
-              size?: string;
-              quality?: string;
-              n?: number;
-              filename?: string;
-              referenceImagePaths?: string[];
-              deliverFiles?: boolean;
-            }) => {
-              const targetChannel = this.activeTurnOriginChannel;
-              const res = this.imageGenHandler!({
-                canonicalUserId,
-                originChannel: targetChannel,
-                prompt: input.prompt,
-                model: input.model,
-                size: input.size,
-                quality: input.quality,
-                n: input.n,
-                filename: input.filename,
-                referenceImagePaths: input.referenceImagePaths,
-                deliverFiles: input.deliverFiles,
-              });
-              if (res.ticketId) {
-                this.turnDispatchedTicketIds.add(res.ticketId);
-                this.recordDispatchedTaskEvent({
-                  canonicalUserId,
-                  channel: targetChannel,
-                  toolName: "image_gen",
-                  ticketId: res.ticketId,
-                  status: res.status,
-                  summary: input.prompt,
-                });
-              }
-              return res;
-            },
-          }
-        : {}),
-      ...(this.sendFileHandler
-        ? {
-            onSendFile: async (input: {
-              path: string;
-              caption?: string;
-              channel?: "current" | "tg" | "qq";
-            }) => {
-              const explicit = input.channel && input.channel !== "current" ? input.channel : undefined;
-              const targetChannel = explicit ?? this.activeTurnOriginChannel;
-              const res = await this.sendFileHandler!({
-                channel: targetChannel,
-                strictChannel: Boolean(explicit),
-                path: input.path,
-                caption: input.caption,
-              });
-              if (res.ok) {
-                this.recordSentFileEvent({
-                  canonicalUserId,
-                  channel: targetChannel,
-                  toolName: "send_file",
-                  filePath: input.path,
-                  caption: input.caption,
-                });
-              }
-              return res;
-            },
-          }
-        : {}),
-      ...(this.sendMessageHandler
-        ? {
-            onSendMessage: async (input: {
-              channel: InboundBatch["originChannel"];
-              text?: string;
-              filePath?: string;
-              caption?: string;
-            }) => {
-              const res = await this.sendMessageHandler!({
-                canonicalUserId,
-                channel: input.channel,
-                text: input.text,
-                filePath: input.filePath,
-                caption: input.caption,
-              });
-              if (res.ok && input.filePath && input.channel !== "web") {
-                this.recordSentFileEvent({
-                  canonicalUserId,
-                  channel: input.channel,
-                  toolName: "send_message",
-                  filePath: input.filePath,
-                  caption: input.caption,
-                });
-              }
-              return res;
-            },
-          }
-        : {}),
-      ...(this.sensitiveFileConfirmHandler
-        ? {
-            onRequestSensitiveFileConfirm: (input: {
-              channel: "current" | "tg" | "qq" | "web";
-              path: string;
-              caption?: string;
-              text?: string;
-            }) => {
-              const explicit = input.channel !== "current" ? input.channel : undefined;
-              return this.sensitiveFileConfirmHandler!({
-                canonicalUserId,
-                channel: explicit ?? this.activeTurnOriginChannel,
-                strictChannel: Boolean(explicit),
-                path: input.path,
-                caption: input.caption,
-                text: input.text,
-              });
-            },
-          }
-        : {}),
-      ...(this.selfConfigConfirmHandler
-        ? {
-            onRequestSelfConfigConfirm: (input: {
-              action: SelfConfigInput;
-              summaryTitle: string;
-              promptText: string;
-            }) =>
-              this.selfConfigConfirmHandler!({
-                canonicalUserId,
-                channel: this.activeTurnOriginChannel,
-                action: input.action,
-                summaryTitle: input.summaryTitle,
-                promptText: input.promptText,
-              }),
-          }
-        : {}),
-      ...(this.botProfileHandler ? { onBotProfile: this.botProfileHandler } : {}),
-      ...(this.renderMarkdownImageHandler
-        ? {
-            onRenderMarkdownImage: async (input: {
-              markdown: string;
-              theme?: "light" | "dark";
-              caption?: string;
-            }) => {
-              if (!this.activePhotoSender) {
-                return { ok: false, message: "当前对话渠道暂不支持直接发送图片。" };
-              }
-              try {
-                const buffer = await this.renderMarkdownImageHandler!(input.markdown, {
-                  theme: input.theme ?? "light",
-                });
-                await this.activePhotoSender(buffer, input.caption);
-                return {
-                  ok: true,
-                  message: "已将 Markdown 渲染为图片并发送给用户。",
-                  bytes: buffer.byteLength,
-                };
-              } catch (err) {
-                return {
-                  ok: false,
-                  message: `渲染或发送图片失败：${err instanceof Error ? err.message : String(err)}`,
-                };
-              }
-            },
-          }
-        : {}),
-      ...(this.stickerHandlers
-        ? {
-            onStickerSearch: (input: { query: string; emotion?: string; limit?: number }) =>
-              this.stickerHandlers!.onSearch({
-                canonicalUserId,
-                query: input.query,
-                emotion: input.emotion,
-                limit: input.limit,
-              }),
-            onSendSticker: (input: { stickerId: string; channel?: "current" | "tg" | "qq" }) => {
-              const explicit = input.channel && input.channel !== "current" ? input.channel : undefined;
-              return this.stickerHandlers!.onSend({
-                canonicalUserId,
-                stickerId: input.stickerId,
-                channel: explicit ?? this.activeTurnOriginChannel,
-                strictChannel: Boolean(explicit),
-              });
-            },
-            onStickerSave: (input: {
-              path?: string;
-              packUrl?: string;
-              note?: string;
-              source?: "user_send" | "auto_save";
-            }) =>
-              this.stickerHandlers!.onSave({
-                canonicalUserId,
-                path: input.path,
-                packUrl: input.packUrl,
-                note: input.note,
-                source: input.source,
-              }),
-            onStickerCollect: (input: { action: "start" | "stop" | "status" }) =>
-              this.stickerHandlers!.onCollect({
-                canonicalUserId,
-                action: input.action,
-              }),
-          }
-        : {}),
-      ...(this.notebookHandlers
-        ? {
-            onNotebookSave: (input: {
-              summary: string;
-              reason: string;
-              title?: string;
-              content?: string;
-              imagePath?: string;
-              tags?: string[];
-            }) =>
-              this.notebookHandlers!.onSave({
-                canonicalUserId,
-                ...input,
-              }),
-            onNotebookSearch: (input: {
-              query?: string;
-              kind?: "all" | "text" | "image" | "mixed";
-              limit?: number;
-            }) =>
-              this.notebookHandlers!.onSearch({
-                canonicalUserId,
-                ...input,
-              }),
-            onNotebookRead: (input: { entryId: string }) =>
-              this.notebookHandlers!.onRead({
-                canonicalUserId,
-                entryId: input.entryId,
-              }),
-            onNotebookManage: (input: {
-              action: "update" | "delete";
-              entryId: string;
-              title?: string;
-              summary?: string;
-              reason?: string;
-              content?: string;
-              tags?: string[];
-              imagePath?: string;
-              removeImage?: boolean;
-            }) =>
-              this.notebookHandlers!.onManage({
-                canonicalUserId,
-                ...input,
-              }),
-          }
-        : {}),
-      selfConfigDeps: {
-        hatoConfigPath: this.hatoConfigPath,
-        getHatoConfig: () => this.hatoConfig,
-        getModelRegistry: () => this.modelRegistry,
-        repo: this.repo,
-        onThinkingUpdated: (slot, effectiveLevel) => {
-          if (slot === "persona") {
-            this.agent.state.thinkingLevel = effectiveLevel as ModelThinkingLevel;
-          }
         },
-        onReloadRuntime: async () => {
-          if (this.activeTurn) {
-            this.pendingTranscriptRefresh = true;
-          }
-          if (this.reloadHandler) {
-            await this.reloadHandler();
-          } else {
-            this.reloadPrompt();
-            if (!this.activeTurn) {
-              this.syncTools();
-              this.refreshTranscriptFromDb();
-            }
-          }
-        },
+        getDispatchedTicketIds: () => this.turnDispatchedTicketIds,
+        getInspectTicketsCount: () => this.turnInspectTicketsCount,
+        incrementInspectTicketsCount: () => ++this.turnInspectTicketsCount,
       },
-      onSetThinkingLevel: (input) => {
-        const targetSlot = input.slot ?? "persona";
-        const requestedScope = input.scope ?? "turn";
-        const scope: "persist" | "turn" =
-          requestedScope === "turn" && targetSlot === "persona" ? "turn" : "persist";
-        if (scope === "turn") {
-          const resolved = this.modelRegistry.resolveSlot("persona");
-          const effective = this.modelRegistry.resolveSlotThinkingLevel(
-            "persona",
-            input.level === "auto" ? undefined : (input.level as ModelThinkingLevel),
-          );
-          this.agent.state.thinkingLevel = effective;
-          return {
-            ok: true,
-            slot: "persona",
-            requested: input.level,
-            effective,
-            scope: "turn",
-            reasoningSupported: Boolean(resolved.model.reasoning),
-          };
+      onDispatchedTask: (params) => this.recordDispatchedTaskEvent(params),
+      onSentFile: (params) => this.recordSentFileEvent(params),
+      onPersonaThinkingLevelChanged: (level) => {
+        this.agent.state.thinkingLevel = level;
+      },
+      onReloadRuntimeFallback: () => {
+        this.reloadPrompt();
+        if (!this.activeTurn) {
+          this.syncTools();
+          this.refreshTranscriptFromDb();
         }
-        const updated = this.modelRegistry.setSlotThinkingOverride(
-          targetSlot,
-          input.level === "auto" ? null : input.level,
-        );
-        if (updated.slot === "persona") {
-          this.agent.state.thinkingLevel = updated.effective;
-        }
-        return {
-          ok: true,
-          slot: updated.slot,
-          requested: input.level,
-          effective: updated.effective,
-          scope: "persist",
-          reasoningSupported: updated.reasoningSupported,
-        };
+      },
+      isTurnActive: () => Boolean(this.activeTurn),
+      markPendingTranscriptRefresh: () => {
+        this.pendingTranscriptRefresh = true;
       },
       onMemoryRecalled: (ids) => {
         for (const id of ids) this.activeTurnRecalledIds.add(id);
@@ -1332,37 +1032,7 @@ export class PersonaRuntime {
     this.turnDispatchedTicketIds.clear();
     this.resetTurnCounters();
 
-    const wmState = this.repo.getWorkingMemory(canonicalUserId);
-    const userCreatedAt = Math.max(
-      batch.lastTimestampMs,
-      Date.now(),
-      wmState.compactedUntilTs + 1,
-    );
-
-    let persistedContent = batch.combinedText;
-    if (batch.replyToText?.trim()) {
-      const hasDbMatch = batch.replyToPlatformMsgId
-        ? Boolean(this.repo.findMessageByPlatformId(batch.originChannel, batch.replyToPlatformMsgId))
-        : false;
-      if (!hasDbMatch) {
-        const quotedPreview = batch.replyToText.replace(/\s+/g, " ").trim().slice(0, 140);
-        if (quotedPreview) {
-          persistedContent = `[Reply to quoted message: "${quotedPreview}"]\n${persistedContent}`;
-        }
-      }
-    }
-
-    const savedUserMsg = this.repo.appendRawMessage({
-      canonicalUserId,
-      channel: batch.originChannel,
-      platformMsgId: batch.latestPlatformMsgId,
-      replyToId: batch.replyToPlatformMsgId ?? null,
-      role: "user",
-      content: persistedContent,
-      attachments: batch.attachments,
-      createdAt: userCreatedAt,
-    });
-    this.repo.resolveFiredOpenLoopsOnUserReply(canonicalUserId);
+    const { savedUserMsg, wmState } = persistUserInboundBatch(this.repo, batch);
 
     const priorImages = this.pendingSupersededImages.get(canonicalUserId) ?? [];
     const effectiveImages = [...priorImages, ...loadedImages].slice(0, 4);
@@ -1521,68 +1191,30 @@ export class PersonaRuntime {
         }
       : null;
 
-    const recallCfg = resolveMemoryRecallConfig(this.hatoConfig);
     if (
       !turnState.abortedForSupersede &&
       !options?.signal?.aborted &&
-      !options?.shouldSuppressSend?.() &&
-      (recallCfg.mode === "auto" || recallCfg.mode === "hybrid") &&
-      this.memoryStore?.isConfigured() &&
-      shouldAutoRecall(batch.combinedText, recallCfg.minQueryChars)
+      !options?.shouldSuppressSend?.()
     ) {
-      try {
-        const recallSignal = options?.signal;
-        const recallPromise = this.memoryStore.recall(canonicalUserId, {
-          bank: "persona",
-          query: batch.combinedText,
-          limit: recallCfg.maxResults,
-          ...(recallSignal ? { signal: recallSignal } : {}),
-        });
-        let recallRes: Awaited<typeof recallPromise> | null = null;
-        if (recallSignal) {
-          recallPromise.catch(() => undefined);
-          let onAbort: (() => void) | undefined;
-          recallRes = await Promise.race([
-            recallPromise,
-            new Promise<null>((resolve) => {
-              if (recallSignal.aborted) {
-                resolve(null);
-                return;
-              }
-              onAbort = () => resolve(null);
-              recallSignal.addEventListener("abort", onAbort, { once: true });
-            }),
-          ]).finally(() => {
-            if (onAbort) {
-              recallSignal.removeEventListener("abort", onAbort);
-            }
-          });
-        } else {
-          recallRes = await recallPromise;
-        }
-        if (recallSignal?.aborted || !recallRes) {
-          // Aborted during recall; do not mutate turn recall state.
-        } else if (!recallRes.ok && recallRes.errorCode) {
-          logWarn("MEMORY", `auto recall denied (${recallRes.errorCode}): ${recallRes.errorMessage ?? ""}`);
-        } else if (recallRes.items.length > 0) {
-          const freshItems: MemoryRecallItem[] = [];
-          for (const item of recallRes.items) {
-            const key = `${item.bank}:${item.id}`;
-            this.activeTurnRecalledIds.add(key);
-            if (!this.sessionInjectedMemoryIds.has(key)) {
-              this.sessionInjectedMemoryIds.add(key);
-              freshItems.push(item);
-            }
+      const recalledItems = await recallAutoMemoriesForTurn(
+        { hatoConfig: this.hatoConfig, memoryStore: this.memoryStore },
+        {
+          canonicalUserId,
+          queryText: batch.combinedText,
+          signal: options?.signal,
+        },
+      );
+      if (recalledItems.length > 0) {
+        const freshItems: MemoryRecallItem[] = [];
+        for (const item of recalledItems) {
+          const key = `${item.bank}:${item.id}`;
+          this.activeTurnRecalledIds.add(key);
+          if (!this.sessionInjectedMemoryIds.has(key)) {
+            this.sessionInjectedMemoryIds.add(key);
+            freshItems.push(item);
           }
-          this.activeTurnRecalledMemories = freshItems;
         }
-      } catch (err) {
-        if (!options?.signal?.aborted) {
-          logWarn(
-            "MEMORY",
-            `auto recall exception: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+        this.activeTurnRecalledMemories = freshItems;
       }
     }
 
@@ -1939,60 +1571,7 @@ export class PersonaRuntime {
     sentParts: string[];
     err: unknown;
   }): void {
-    const errorSummary = summarizeErrorForContext(params.err);
-    const createdAt = Math.max(Date.now(), params.minCreatedAt);
-    const sentParts = params.sentParts.map((p) => p.trim()).filter(Boolean);
-    const delimiter = this.hatoConfig.gateway.bubbles.enabled
-      ? this.hatoConfig.gateway.bubbles.delimiter
-      : "\n";
-
-    if (sentParts.length === 0) {
-      const resetAt = this.repo.getSessionResetAt(params.canonicalUserId);
-      const isResetBoundary =
-        params.compactedUntilMsgId === null ||
-        (resetAt !== null && params.compactedUntilTs <= resetAt);
-      const recent = this.repo.listRecentMessages(params.canonicalUserId, 8);
-      for (let i = recent.length - 1; i >= 0; i--) {
-        const msg = recent[i]!;
-        if (msg.role === "user") {
-          continue;
-        }
-        const isAfterCursor =
-          msg.createdAt > params.compactedUntilTs ||
-          (!isResetBoundary &&
-            msg.createdAt === params.compactedUntilTs &&
-            msg.id > params.compactedUntilMsgId!);
-        if (msg.role === "assistant" && isAfterCursor) {
-          const parsed = parsePureErrorInterruptionNotice(msg.content);
-          if (parsed) {
-            this.repo.updateRawMessage(msg.id, {
-              content: buildInterruptedAssistantText({
-                sentParts: [],
-                errorSummary,
-                consecutiveCount: parsed.count + 1,
-                delimiter,
-              }),
-              createdAt,
-            });
-            return;
-          }
-        }
-        break;
-      }
-    }
-
-    this.repo.appendRawMessage({
-      canonicalUserId: params.canonicalUserId,
-      channel: params.channel,
-      role: "assistant",
-      content: buildInterruptedAssistantText({
-        sentParts,
-        errorSummary,
-        consecutiveCount: 1,
-        delimiter,
-      }),
-      createdAt,
-    });
+    persistInterruptedTurn({ repo: this.repo, hatoConfig: this.hatoConfig }, params);
   }
 
   async narrateBackgroundEvent(params: {
@@ -2262,19 +1841,7 @@ export class PersonaRuntime {
     filePath: string;
     caption?: string;
   }): void {
-    const resolvedPath = resolve(params.filePath.trim());
-    const name = basename(resolvedPath);
-    const captionNote = params.caption?.trim()
-      ? `（附言：${params.caption.trim().slice(0, 60)}）`
-      : "";
-    const rec = this.repo.appendRawMessage({
-      canonicalUserId: params.canonicalUserId,
-      channel: params.channel,
-      role: "executed_event",
-      content: `已通过 ${params.toolName} 发送文件到 ${params.channel.toUpperCase()}: ${name} (${resolvedPath})${captionNote}`,
-      createdAt: Date.now(),
-    });
-    this.turnPendingExecutedEvents.push(rec);
+    this.turnPendingExecutedEvents.push(recordSentFileExecutedEvent(this.repo, params));
   }
 
   private recordDispatchedTaskEvent(params: {
@@ -2285,19 +1852,7 @@ export class PersonaRuntime {
     status: string;
     summary: string;
   }): void {
-    const clippedSummary = params.summary.replace(/\s+/g, " ").trim().slice(0, 80);
-    const actionLabel =
-      params.toolName === "delegate"
-        ? `已通过 delegate 转交后台处理 (${params.ticketId}, status=${params.status})`
-        : `已通过 image_gen 启动后台生图 (${params.ticketId}, status=${params.status})`;
-    const rec = this.repo.appendRawMessage({
-      canonicalUserId: params.canonicalUserId,
-      channel: params.channel,
-      role: "executed_event",
-      content: clippedSummary ? `${actionLabel}: ${clippedSummary}` : actionLabel,
-      createdAt: Date.now(),
-    });
-    this.turnPendingExecutedEvents.push(rec);
+    this.turnPendingExecutedEvents.push(recordDispatchedTaskExecutedEvent(this.repo, params));
   }
 
   private flushTurnPendingExecutedEvents(): void {
@@ -2443,229 +1998,22 @@ export class PersonaRuntime {
     return this.summarizeCompactionWithCurator(params);
   }
 
-  private async summarizeCompactionWithCurator(params: {
+  private summarizeCompactionWithCurator(params: {
     canonicalUserId: string;
     previousSummary: string;
     messagesToSummarize: RawMessageRecord[];
   }): Promise<string> {
-    const resolved = this.modelRegistry.resolveSlot("curator");
-    const systemPrompt = COMPACTION_SYSTEM_PROMPT;
-    const tz = this.getEffectiveTimezone(params.canonicalUserId);
-
-    const agentMessages: AgentMessage[] = [];
-    if (params.previousSummary.trim()) {
-      agentMessages.push({
-        role: "hato_compaction_summary",
-        text: params.previousSummary,
-        compactedUntilTs: params.messagesToSummarize[0]?.createdAt ?? Date.now(),
-        timestamp: params.messagesToSummarize[0]?.createdAt ?? Date.now(),
-      });
-    }
-    for (const row of params.messagesToSummarize) {
-      if (row.role === "assistant") {
-        const cleaned = stripErrorInterruptionNotices(row.content);
-        if (!cleaned && row.attachments.length === 0) {
-          continue;
-        }
-        agentMessages.push(rawRecordToAgentMessage({ ...row, content: cleaned }, this.repo));
-      } else {
-        agentMessages.push(rawRecordToAgentMessage(row, this.repo));
-      }
-    }
-
-    const llmMessages: Message[] = convertHatoMessagesToLlm(agentMessages, {
-      getTimezone: () => tz,
-      gapMarkerThresholdMinutes: this.hatoConfig.context.gap_marker_threshold_minutes,
-      modelApi: resolved.model.api,
-    });
-
-    llmMessages.push({
-      role: "user",
-      content:
-        "请基于以上历史对话（含已有前情摘要，如有）生成更新后的滚动过渡摘要，严格控制在 350 字以内。",
-      timestamp: Date.now(),
-    });
-
-    const apiKey = this.modelRegistry.resolveApiKeyForProvider(resolved.providerSlug);
-    const scopedFetch = this.proxyRouter.createScopedFetch(`llm-calling.${resolved.providerSlug}`);
-
-    const compactionThinking = this.modelRegistry.resolveSlotThinkingLevel("curator");
-
-    const callStartPerf = performance.now();
-    let firstDeltaPerf: number | null = null;
-    const prevSummaryChars = params.previousSummary.trim().length;
-    const baseCompactSnapshot = [
-      "task: context_compaction",
-      "compaction_mode: curator",
-      `compacted_messages: ${params.messagesToSummarize.length}`,
-      `timezone: ${tz}`,
-      prevSummaryChars > 0 ? `previous_summary_chars: ${prevSummaryChars}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    let result;
-    try {
-      result = await this.proxyRouter.runWithScope(`llm-calling.${resolved.providerSlug}`, async () => {
-        const stream = streamSimpleWithRetry(
-          () =>
-            this.modelRegistry.models.streamSimple(
-              resolved.model,
-              { systemPrompt, messages: llmMessages },
-              {
-                apiKey,
-                sessionId: `${params.canonicalUserId}:compaction`,
-                disableContinuation: true,
-                ...(supportsCustomFetchOption(resolved.model.api) ? { fetch: scopedFetch } : {}),
-                reasoning: compactionThinking === "off" ? undefined : compactionThinking,
-              },
-            ),
-          {
-            policy: resolveLlmRetryConfig(this.hatoConfig),
-            model: resolved.model,
-            slot: "COMPACTION",
-          },
-        );
-        for await (const ev of stream) {
-          if (
-            firstDeltaPerf === null &&
-            (ev.type === "text_delta" || ev.type === "thinking_delta" || ev.type === "toolcall_delta") &&
-            ev.delta.length > 0
-          ) {
-            firstDeltaPerf = performance.now();
-          }
-        }
-        return stream.result();
-      });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (errMsg.toLowerCase().includes("cachedcontent")) {
-        this.googleExplicitCache.invalidateForModel(resolved.providerSlug, resolved.model.id);
-      }
-      const latencyMs = Math.max(1, Math.round(performance.now() - callStartPerf));
-      try {
-        this.repo.insertTurnTrace({
-          canonicalUserId: params.canonicalUserId,
-          slot: "curator",
-          provider: resolved.providerSlug,
-          modelId: resolved.model.id,
-          api: String(resolved.model.api),
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          cacheHitRate: 0,
-          ttftMs: latencyMs,
-          tps: null,
-          userPreview: `[上下文压缩] 压缩 ${params.messagesToSummarize.length} 条历史对话`,
-          recalledIds: [],
-          timeCardText: `${baseCompactSnapshot}\n[error] ${summarizeError(err)}`,
-          toolCalls: [],
-          steps: buildFailedTraceSteps([], err),
-          latencyMs,
-        });
-      } catch {
-        // Ignore trace DB error
-      }
-      throw err;
-    }
-
-    const nowPerf = performance.now();
-    const latencyMs = Math.max(1, Math.round(nowPerf - callStartPerf));
-    const ttftMs =
-      firstDeltaPerf !== null ? Math.max(0, Math.round(firstDeltaPerf - callStartPerf)) : latencyMs;
-    const decodeMs =
-      firstDeltaPerf !== null ? Math.max(1, nowPerf - firstDeltaPerf) : undefined;
-
-    console.log(
-      formatLlmTelemetryLog({
-        slot: "curator-compact",
-        provider: result.provider,
-        modelId: result.model,
-        responseModel: result.responseModel,
-        responseId: result.responseId,
-        api: String(result.api),
-        stopReason: result.stopReason,
-        rawStopReason: result.rawStopReason,
-        errorMessage: result.errorMessage,
-        thinkingLevel: result.providerThinkingLevel ?? result.thinkingLevel,
-        inputTokens: result.usage.input,
-        outputTokens: result.usage.output,
-        reasoningTokens: result.usage.reasoning,
-        cacheReadTokens: result.usage.cacheRead,
-        cacheWriteTokens: result.usage.cacheWrite,
-        cacheWrite1hTokens: result.usage.cacheWrite1h,
-        costTotal: result.usage.cost.total,
-        ttftMs,
-        decodeMs,
-        latencyMs,
-        timeZone: this.hatoConfig.owner.timezone,
-      }),
+    return summarizeCompactionWithCurator(
+      {
+        modelRegistry: this.modelRegistry,
+        proxyRouter: this.proxyRouter,
+        hatoConfig: this.hatoConfig,
+        repo: this.repo,
+        googleExplicitCache: this.googleExplicitCache,
+        getEffectiveTimezone: (uid) => this.getEffectiveTimezone(uid),
+      },
+      params,
     );
-
-    const curatorMetrics = computeTurnMetrics({
-      inputTokens: result.usage.input,
-      outputTokens: result.usage.output,
-      cacheReadTokens: result.usage.cacheRead,
-      cacheWriteTokens: result.usage.cacheWrite,
-      latencyMs,
-      ttftMs,
-      decodeMs,
-    });
-
-    if (result.stopReason === "error" || result.stopReason === "aborted") {
-      if (result.stopReason === "error") {
-        const errMsg = result.errorMessage || "Compaction summary generation failed";
-        try {
-          this.repo.insertTurnTrace({
-            canonicalUserId: params.canonicalUserId,
-            slot: "curator",
-            provider: resolved.providerSlug,
-            modelId: result.model || resolved.model.id,
-            api: String(result.api),
-            inputTokens: result.usage.input,
-            outputTokens: result.usage.output,
-            cacheReadTokens: result.usage.cacheRead,
-            cacheWriteTokens: result.usage.cacheWrite,
-            cacheHitRate: curatorMetrics.cacheHitRate,
-            ttftMs,
-            tps: curatorMetrics.decodeTps,
-            userPreview: `[上下文压缩] 压缩 ${params.messagesToSummarize.length} 条历史对话`,
-            recalledIds: [],
-            timeCardText: `${baseCompactSnapshot}\n[error] ${summarizeError(errMsg)}`,
-            toolCalls: [],
-            steps: buildFailedTraceSteps([result], errMsg),
-            latencyMs,
-          });
-        } catch {
-          // Ignore trace DB error
-        }
-      }
-      throw new Error(result.errorMessage || "Compaction summary generation failed");
-    }
-
-    this.repo.insertTurnTrace({
-      canonicalUserId: params.canonicalUserId,
-      slot: "curator",
-      provider: resolved.providerSlug,
-      modelId: result.model || resolved.model.id,
-      api: String(result.api),
-      inputTokens: result.usage.input,
-      outputTokens: result.usage.output,
-      cacheReadTokens: result.usage.cacheRead,
-      cacheWriteTokens: result.usage.cacheWrite,
-      cacheHitRate: curatorMetrics.cacheHitRate,
-      ttftMs,
-      tps: curatorMetrics.decodeTps,
-      userPreview: `[上下文压缩] 压缩 ${params.messagesToSummarize.length} 条历史对话`,
-      recalledIds: [],
-      timeCardText: baseCompactSnapshot,
-      toolCalls: [],
-      steps: extractTraceSteps([result]),
-      latencyMs,
-    });
-
-    return extractAssistantText(result).trim();
   }
 
   /**

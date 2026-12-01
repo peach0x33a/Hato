@@ -83,7 +83,7 @@ import { formatGatewayMessageLog } from "../gateway/msg-log.js";
 import type { CompactionManager } from "../memory/compaction.js";
 import type { MemoryCurator } from "../memory/curator.js";
 import type { MemoryStore } from "../memory/store.js";
-import type { PersonaRuntime } from "../persona/agent.js";
+import type { IPersonaRuntime } from "../persona/runtime-interface.js";
 import { splitIntoBubbles } from "../persona/bubbles.js";
 import { buildSystemInjectedPromptText } from "../persona/context.js";
 import {
@@ -148,7 +148,7 @@ export interface WebConsoleServerDeps {
   getStickerService?: () => StickerService;
   getNotebookService?: () => NotebookService | null;
   getRepo: () => HatoRepository;
-  getPersonaRuntime: () => PersonaRuntime;
+  getPersonaRuntime: () => IPersonaRuntime;
   getBrowserRuntime: () => BrowserRuntime;
   getCompactionManager: () => CompactionManager;
   getMemoryCurator?: () => MemoryCurator;
