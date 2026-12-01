@@ -39,8 +39,36 @@ const SAFE_ENV_KEYS = [
   "no_proxy",
 ] as const;
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
+const LOOPBACK_NO_PROXY_HOSTS = ["127.0.0.1", "localhost", "::1"] as const;
+
+function mergeNoProxy(existing: string | undefined): string {
+  const entries = (existing ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const seen = new Set(entries.map((e) => e.toLowerCase()));
+  for (const host of LOOPBACK_NO_PROXY_HOSTS) {
+    if (!seen.has(host)) {
+      entries.push(host);
+      seen.add(host);
+    }
+  }
+  return entries.join(",");
+}
+
 export function buildCleanAgyEnv(
   baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+  proxyEnv?: Readonly<Record<string, string>>,
+  customEnv?: Readonly<Record<string, string>>,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of SAFE_ENV_KEYS) {
@@ -48,6 +76,26 @@ export function buildCleanAgyEnv(
     if (typeof val === "string" && val.length > 0) {
       env[key] = val;
     }
+  }
+  if (proxyEnv) {
+    for (const [key, val] of Object.entries(proxyEnv)) {
+      if (typeof val === "string" && val.length > 0) {
+        env[key] = val;
+      }
+    }
+  }
+  if (customEnv) {
+    for (const [key, val] of Object.entries(customEnv)) {
+      if (typeof val === "string" && val.length > 0) {
+        env[key] = val;
+      } else if (val === "") {
+        delete env[key];
+      }
+    }
+  }
+  if (PROXY_ENV_KEYS.some((key) => typeof env[key] === "string" && env[key].length > 0)) {
+    env.NO_PROXY = mergeNoProxy(env.NO_PROXY ?? env.no_proxy);
+    env.no_proxy = mergeNoProxy(env.no_proxy ?? env.NO_PROXY);
   }
   return env;
 }
@@ -105,6 +153,8 @@ export interface PersonaAcpSessionOptions {
   onSessionId?: (sessionId: string) => void;
   spawnProcess?: typeof spawn;
   extraArgs?: string[];
+  getProxyEnv?: () => Record<string, string>;
+  customEnv?: Record<string, string>;
 }
 
 function emptyUsage(): AcpUsageSnapshot {
@@ -157,22 +207,26 @@ export class PersonaAcpSession {
   private model: string;
   private effort?: string;
   private allowBuiltinTools: boolean;
+  private customEnv: Record<string, string>;
 
   constructor(private readonly options: PersonaAcpSessionOptions) {
     this.persistedSessionId = options.initialSessionId ?? null;
     this.model = options.model;
     this.effort = options.effort;
     this.allowBuiltinTools = options.allowBuiltinTools;
+    this.customEnv = { ...(options.customEnv ?? {}) };
   }
 
   updateRuntimeOptions(next: {
     model?: string;
     effort?: string;
     allowBuiltinTools?: boolean;
+    customEnv?: Record<string, string>;
   }): void {
     if (next.model !== undefined) this.model = next.model;
     if ("effort" in next) this.effort = next.effort;
     if (next.allowBuiltinTools !== undefined) this.allowBuiltinTools = next.allowBuiltinTools;
+    if (next.customEnv !== undefined) this.customEnv = { ...next.customEnv };
   }
 
   get isAlive(): boolean {
@@ -209,7 +263,7 @@ export class PersonaAcpSession {
     const spawner = this.options.spawnProcess ?? spawn;
     const child = spawner(this.options.command, args, {
       cwd: this.options.workspaceDir,
-      env: buildCleanAgyEnv(),
+      env: buildCleanAgyEnv(process.env, this.options.getProxyEnv?.(), this.customEnv),
       stdio: ["pipe", "pipe", "pipe"],
     });
 

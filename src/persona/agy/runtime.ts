@@ -162,6 +162,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       },
       spawnProcess: options?.spawnProcess,
       extraArgs: options?.extraAcpArgs,
+      getProxyEnv: () => this.proxyRouter.getWorkerProxyEnv("llm-calling"),
+      customEnv: loopCfg.agy.env,
     });
   }
 
@@ -264,6 +266,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       model: loopCfg.agy.model,
       effort: loopCfg.agy.effort,
       allowBuiltinTools: loopCfg.agy.allowBuiltinTools,
+      customEnv: loopCfg.agy.env,
     });
     this.reloadPromptAndWorkspace();
     if (!this.activeTurn) {

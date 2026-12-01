@@ -17,7 +17,12 @@ import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import type { InboundBatch, InboundMessage } from "../src/gateway/types.js";
-import { isHatoToolsPermissionRequest } from "../src/persona/agy/acp-session.js";
+import { spawn } from "node:child_process";
+import {
+  buildCleanAgyEnv,
+  isHatoToolsPermissionRequest,
+  PersonaAcpSession,
+} from "../src/persona/agy/acp-session.js";
 import { HatoToolsHttpMcpServer } from "../src/persona/agy/mcp-server.js";
 import { AgyPersonaRuntime } from "../src/persona/agy/runtime.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
@@ -496,6 +501,156 @@ hindsight_llm = "faux-provider/faux-persona-1"
       expect(summary).toBe("prev-summary-ok");
     } finally {
       delete process.env.MOCK_ACP_SEEN_PATH;
+      await runtime.dispose();
+      await browserRuntime.dispose();
+      dbHandle.close();
+    }
+  });
+
+  test("resolvePersonaLoopConfig parses persona.agy.env and defaults to {}", () => {
+    const base = createDefaultHatoConfig();
+    expect(resolvePersonaLoopConfig(base).agy.env).toEqual({});
+
+    base.persona = {
+      loop: "agy",
+      agy: {
+        env: {
+          " HTTP_PROXY ": "http://127.0.0.1:7890",
+          AGY_CUSTOM_FLAG: "1",
+          "   ": "ignored",
+        },
+      },
+    };
+    expect(resolvePersonaLoopConfig(base).agy.env).toEqual({
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      AGY_CUSTOM_FLAG: "1",
+    });
+  });
+
+  test("buildCleanAgyEnv merges baseEnv < proxyEnv < customEnv and protects loopback NO_PROXY", () => {
+    const env = buildCleanAgyEnv(
+      {
+        PATH: "/usr/bin",
+        SECRET_API_KEY: "should-strip",
+        HTTP_PROXY: "http://base-proxy:1080",
+        NO_PROXY: "internal.corp",
+      },
+      {
+        HTTP_PROXY: "http://127.0.0.1:19270",
+        HTTPS_PROXY: "http://127.0.0.1:19270",
+        ALL_PROXY: "http://127.0.0.1:19270",
+      },
+      {
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        ALL_PROXY: "",
+        CUSTOM_TOKEN: "abc",
+      },
+    );
+
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.SECRET_API_KEY).toBeUndefined();
+    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:19270");
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(env.ALL_PROXY).toBeUndefined();
+    expect(env.CUSTOM_TOKEN).toBe("abc");
+    expect(env.NO_PROXY?.split(",")).toEqual(
+      expect.arrayContaining(["internal.corp", "127.0.0.1", "localhost", "::1"]),
+    );
+    expect(env.no_proxy?.split(",")).toEqual(
+      expect.arrayContaining(["127.0.0.1", "localhost", "::1"]),
+    );
+  });
+
+  test("AgyPersonaRuntime passes llm-calling proxy env and persona.agy.env to agy acp", async () => {
+    const root = makeTempDir("hato-agy-env-");
+    const dbPath = join(root, "hato.db");
+    const dbHandle = openDatabase(dbPath);
+    const repo = new HatoRepository(dbHandle.db);
+    const modelsPath = join(root, "models.toml");
+    writeFileSync(
+      modelsPath,
+      [
+        "[slots]",
+        'persona = "faux/mock"',
+        'router = "faux/mock"',
+        'curator = "faux/mock"',
+        'worker = "faux/mock"',
+        'hindsight_llm = "faux/mock"',
+        'vision = "faux/mock"',
+        "",
+        "[providers.faux]",
+        'api = "openai-completions"',
+        'base_url = "https://example.invalid/v1"',
+        'api_key_env = "FAUX_KEY"',
+        "[[providers.faux.models]]",
+        'id = "mock"',
+        'name = "Mock"',
+      ].join("\n"),
+      "utf8",
+    );
+    const modelRegistry = new ModelRegistry(modelsPath, repo);
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.sqlite = dbPath;
+    cfg.paths.prompts_dir = join(root, "prompts");
+    cfg.paths.skills_dir = join(root, "skills");
+    cfg.network = {
+      proxies: [
+        {
+          name: "rule",
+          url: "http://127.0.0.1:19270",
+          scope: ["llm-calling"],
+        },
+      ],
+    };
+    cfg.persona = {
+      loop: "agy",
+      agy: {
+        env: {
+          HTTPS_PROXY: "http://127.0.0.1:28080",
+          AGY_EXTRA: "hello",
+        },
+      },
+    };
+    const proxyRouter = new ScopedProxyRouter(cfg.network.proxies);
+    const browserRuntime = new BrowserRuntime(cfg, modelRegistry, proxyRouter, undefined, repo);
+
+    let capturedEnv: Record<string, string | undefined> | undefined;
+    const fakeSpawn = ((command: string, args: string[], opts: any) => {
+      capturedEnv = opts?.env;
+      return spawn(process.execPath, ["-e", "process.exit(0)"], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    }) as unknown as typeof spawn;
+
+    const runtime = new AgyPersonaRuntime(
+      cfg,
+      modelRegistry,
+      proxyRouter,
+      repo,
+      browserRuntime,
+      null,
+      join(root, "hato.toml"),
+      null,
+      {
+        workspaceDir: join(root, "ws"),
+        spawnProcess: fakeSpawn,
+      },
+    );
+
+    try {
+      await runtime.handleUserBatch(makeBatch("hi", "m-env"), [], {
+        sendBubblesToUser: async () => {},
+      }).catch(() => {});
+
+      expect(capturedEnv).toBeDefined();
+      expect(capturedEnv?.HTTP_PROXY).toBe("http://127.0.0.1:19270");
+      expect(capturedEnv?.HTTPS_PROXY).toBe("http://127.0.0.1:28080");
+      expect(capturedEnv?.AGY_EXTRA).toBe("hello");
+      expect(capturedEnv?.NO_PROXY?.split(",")).toEqual(
+        expect.arrayContaining(["127.0.0.1", "localhost", "::1"]),
+      );
+      expect(PersonaAcpSession).toBeDefined();
+    } finally {
       await runtime.dispose();
       await browserRuntime.dispose();
       dbHandle.close();

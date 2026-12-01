@@ -186,6 +186,7 @@ export const HatoConfigSchema = Type.Object({
           silent_timeout_ms: Type.Optional(Type.Number({ minimum: 5_000 })),
           allow_builtin_tools: Type.Optional(Type.Boolean()),
           core_tools_only: Type.Optional(Type.Boolean()),
+          env: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.String())),
         }),
       ),
     }),
@@ -906,6 +907,7 @@ export interface ResolvedPersonaLoopConfig {
     silentTimeoutMs: number;
     allowBuiltinTools: boolean;
     coreToolsOnly: boolean;
+    env: Record<string, string>;
   };
 }
 
@@ -923,6 +925,11 @@ export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoo
       silentTimeoutMs: agy?.silent_timeout_ms ?? 120_000,
       allowBuiltinTools: agy?.allow_builtin_tools ?? false,
       coreToolsOnly: agy?.core_tools_only ?? true,
+      env: Object.fromEntries(
+        Object.entries(agy?.env ?? {})
+          .map(([k, v]) => [k.trim(), v] as const)
+          .filter(([k]) => k.length > 0),
+      ),
     },
   };
 }
