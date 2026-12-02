@@ -1,5 +1,11 @@
 # Project Agent Guidelines
 
+## Commit Co-authors
+- Every agent that contributes to a commit must be credited in the final commit message with a separate Git trailer. Keep the human Git author and all existing contributor trailers. Carry the trailers into squash commits as well.
+- For Codex (GitHub `@codex`), use `Co-authored-by: Codex <267193182+codex@users.noreply.github.com>`.
+- For Gemini (GitHub `@gemini-cli`), use `Co-authored-by: Gemini <218195315+gemini-cli@users.noreply.github.com>`.
+- Other agents should use their own verified identity. Include each contributing identity once, separated from the message body by a blank line.
+
 ## Private / Environment Rules
 - If `agents.private.md` exists in the workspace root, read and follow it as well for environment-specific and private deployment rules.
 
