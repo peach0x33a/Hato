@@ -8,6 +8,7 @@ TARGET_DIR=""
 VERSION="${HATO_VERSION:-}"
 RELEASE_BASE_URL="${HATO_RELEASE_BASE_URL:-}"
 SKIP_SETUP=0
+ALLOW_UNVERIFIED_MIRROR=0
 WITH_PLAYWRIGHT=0
 INSTALL_BIN=1
 
@@ -33,6 +34,7 @@ usage() {
   --version <tag>           指定要下载的发行版标签（如 v0.1.0 或 nightly，默认获取 latest）
   --nightly                 安装最新的 nightly 预览版（等效于 --version nightly）
   --release-url <base_url>  自定义发行版下载基础 URL（可用于镜像加速）
+  --allow-unverified-mirror 允许自定义镜像缺少校验清单（须同时指定 --release-url）
   --with-playwright         同时安装 Playwright Chromium 浏览器内核
   --skip-setup              跳过安装后的交互式配置向导 (setup)
   --no-bin                  不在 ~/.local/bin/hato 创建快捷启动脚本
@@ -85,6 +87,10 @@ while [[ $# -gt 0 ]]; do
       RELEASE_BASE_URL="$2"
       shift 2
       ;;
+    --allow-unverified-mirror)
+      ALLOW_UNVERIFIED_MIRROR=1
+      shift
+      ;;
     --with-playwright)
       WITH_PLAYWRIGHT=1
       shift
@@ -108,6 +114,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$ALLOW_UNVERIFIED_MIRROR" == "1" && -z "$RELEASE_BASE_URL" ]]; then
+  log_err "--allow-unverified-mirror 需要自定义发行版下载地址"
+  exit 1
+fi
 
 # 1. 检查 Bun 运行时
 if ! command -v bun >/dev/null 2>&1; then
@@ -152,11 +163,13 @@ if [[ "$HAS_LOCAL_SOURCE" == "0" ]]; then
 
   if [[ -z "$VERSION" ]]; then
     log_info "正在查询最新发行版本..."
-    VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -z "$VERSION" ]]; then
-      VERSION="v0.1.0"
-      log_warn "未能从 GitHub API 获取最新版本，回退至 ${VERSION}"
+    if ! VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | bun -e '
+      const data = JSON.parse(await Bun.stdin.text());
+      if (typeof data.tag_name !== "string" || !data.tag_name.trim()) process.exit(1);
+      process.stdout.write(data.tag_name);
+    ')"; then
+      log_err "无法获取最新版本。请重试或使用 --version 指定发行版。"
+      exit 1
     fi
   fi
   if [[ "$VERSION" =~ ^[0-9] ]]; then
@@ -175,23 +188,30 @@ if [[ "$HAS_LOCAL_SOURCE" == "0" ]]; then
   CHECKSUM_URL="${BASE_URL%/}/SHA256SUMS"
   if curl -fsSL "$CHECKSUM_URL" -o "${TMP_DOWNLOAD_DIR}/SHA256SUMS" 2>/dev/null; then
     EXPECTED_SHA="$(awk -v name="$ARCHIVE_NAME" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DOWNLOAD_DIR}/SHA256SUMS")"
-    if [[ -n "$EXPECTED_SHA" ]]; then
-      if command -v shasum >/dev/null 2>&1; then
-        ACTUAL_SHA="$(shasum -a 256 "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
-      elif command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL_SHA="$(sha256sum "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
-      else
-        ACTUAL_SHA=""
-      fi
-      if [[ -n "$ACTUAL_SHA" && "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-        log_err "SHA256 校验失败！期望: ${EXPECTED_SHA}，实际: ${ACTUAL_SHA}"
-        exit 1
-      elif [[ -n "$ACTUAL_SHA" ]]; then
-        log_ok "SHA256 校验通过 (${ACTUAL_SHA:0:12}...)"
-      fi
+    if [[ ! "$EXPECTED_SHA" =~ ^[[:xdigit:]]{64}$ ]]; then
+      log_err "SHA256SUMS 缺少 ${ARCHIVE_NAME} 的有效校验值"
+      exit 1
     fi
+    if command -v shasum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(shasum -a 256 "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(sha256sum "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+    elif command -v openssl >/dev/null 2>&1; then
+      ACTUAL_SHA="$(openssl dgst -sha256 "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" | awk '{print $NF}')"
+    else
+      log_err "校验发行包需要 shasum、sha256sum 或 openssl"
+      exit 1
+    fi
+    if [[ "$ACTUAL_SHA" != "$(printf '%s' "$EXPECTED_SHA" | tr A-F a-f)" ]]; then
+      log_err "发行包 SHA256 校验失败"
+      exit 1
+    fi
+    log_ok "SHA256 校验通过 (${ACTUAL_SHA:0:12}...)"
+  elif [[ "$ALLOW_UNVERIFIED_MIRROR" == "1" ]]; then
+    log_warn "已显式允许从缺少 SHA256SUMS 的镜像安装"
   else
-    log_warn "未获取到 SHA256SUMS（可能为自定义镜像源），跳过完整性校验"
+    log_err "无法读取发行包的 SHA256SUMS"
+    exit 1
   fi
 
   tar -xzf "${TMP_DOWNLOAD_DIR}/${ARCHIVE_NAME}" -C "$TMP_DOWNLOAD_DIR"
