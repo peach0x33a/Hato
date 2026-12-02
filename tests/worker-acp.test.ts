@@ -28,7 +28,7 @@ function makeRunner(scenario: string, extraEnv?: Record<string, string>) {
     ...extraEnv,
   };
 
-  const runner = new ExternalCliRunner({
+  const createRunner = () => new ExternalCliRunner({
     getHatoConfig: () => config,
     getMcpConfig: () => ({
       servers: {
@@ -72,7 +72,8 @@ function makeRunner(scenario: string, extraEnv?: Record<string, string>) {
 
   return {
     tempRoot,
-    runner,
+    runner: createRunner(),
+    createRunner,
     ticket,
     mandate,
     cleanup: () => rmSync(tempRoot, { recursive: true, force: true }),
@@ -155,6 +156,41 @@ test("ExternalCliRunner blocks confirm_before actions via ACP request_permission
     const res = await ctx.runner.execute(ctx.ticket, ctx.mandate);
     assert.equal(res.status, "awaiting_confirm");
     assert.match(res.confirm_action ?? "", /DROP TABLE/);
+  } finally {
+    await ctx.runner.abortAll();
+    ctx.cleanup();
+  }
+});
+
+test("a restarted runner requires the original confirmation key before resuming the ACP action", async () => {
+  const ctx = makeRunner("permission_confirm");
+  ctx.mandate.confirm_before = ["DROP TABLE"];
+  try {
+    const pending = await ctx.runner.execute(ctx.ticket, ctx.mandate, {
+      onSessionId: (id) => { ctx.ticket.externalSessionId = id; },
+    });
+    assert.equal(pending.status, "awaiting_confirm");
+    assert.ok(pending.confirm_key);
+    await ctx.runner.abortAll();
+
+    // Every attempt starts with a new runner and the same persisted ticket/session.
+    for (const key of [undefined, "unrelated-key", pending.confirm_key]) {
+      const fresh = ctx.createRunner();
+      try {
+        const result = await fresh.resume(ctx.ticket, ctx.mandate, "confirm", {
+          approvedConfirm: true, approvedConfirmKey: key,
+        });
+        if (key === pending.confirm_key) {
+          assert.equal(result.status, "done");
+          assert.match(result.narration_hint, /ACP_DONE/);
+        } else {
+          assert.equal(result.status, "awaiting_confirm");
+          assert.equal(result.confirm_key, pending.confirm_key);
+        }
+      } finally {
+        await fresh.abortAll();
+      }
+    }
   } finally {
     await ctx.runner.abortAll();
     ctx.cleanup();

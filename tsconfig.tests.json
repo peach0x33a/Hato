@@ -1,0 +1,33 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true
+  },
+  "include": [
+    "scripts/memory-maintenance.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "tests/browser.test.ts",
+    "tests/coordinator-web-confirm-compaction.test.ts",
+    "tests/curator.test.ts",
+    "tests/gap-fixes-20261127.test.ts",
+    "tests/image-gen.test.ts",
+    "tests/interruption.test.ts",
+    "tests/memory-compaction-regression.test.ts",
+    "tests/memory-provenance-backfill.test.ts",
+    "tests/models.test.ts",
+    "tests/persona-runtime.test.ts",
+    "tests/persona-skills-mcp.test.ts",
+    "tests/qq-adapter.test.ts",
+    "tests/review-fixes-regressions.test.ts",
+    "tests/setup-wizard.test.ts",
+    "tests/statics.test.ts",
+    "tests/ticket-flow-regressions.test.ts",
+    "tests/turn-orchestrator.test.ts",
+    "tests/web-console-client.test.ts"
+  ]
+}

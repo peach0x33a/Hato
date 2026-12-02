@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
@@ -21,9 +21,8 @@ import { normalizeExternalCliResult, snapshotWorkspaceFiles } from "../src/worke
 
 const FAKE_AGENT_PATH = resolve(process.cwd(), "tests/fixtures/fake-acp-agent.ts");
 
-function makeBaseMandate(ticketId: string, workspaceDir: string, overrides?: Partial<WorkerMandate>): WorkerMandate {
+function makeBaseMandate(workspaceDir: string, overrides?: Partial<WorkerMandate>): WorkerMandate {
   return {
-    ticket_id: ticketId,
     execution_mode: "isolated",
     workspace_mode: "isolated",
     workspace_dir: workspaceDir,
@@ -35,6 +34,25 @@ function makeBaseMandate(ticketId: string, workspaceDir: string, overrides?: Par
     confirm_before: [],
     timeout_ms: 15_000,
     ...overrides,
+  };
+}
+
+// Observe actual ACP process launches through the configured backend command.
+function configureAgent(cfg: ReturnType<typeof createDefaultHatoConfig>, tempDir: string, agent: string) {
+  const entry = join(tempDir, `launch-${basename(agent)}`);
+  const log = entry + ".log";
+  writeFileSync(entry, String.raw`
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(log)}, process.pid + "\t" + process.cwd() + "\n");
+await import(${JSON.stringify(agent)});
+`);
+  cfg.worker.external_cli.codex_cli = { enabled: true, command: process.execPath, acp_args: [entry] };
+  return () => {
+    if (!existsSync(log)) return [];
+    return readFileSync(log, "utf8").trimEnd().split("\n").map((line) => {
+      const [pid, cwd] = line.split("\t");
+      return { pid: Number(pid), cwd };
+    });
   };
 }
 
@@ -91,7 +109,6 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       const cfg = createDefaultHatoConfig();
       cfg.paths.workspaces_dir = join(tempDir, "workspaces");
 
-      let spawnCount = 0;
       let releaseProbe!: (v: { ok: boolean }) => void;
       const probePromise = new Promise<{ ok: boolean }>((r) => {
         releaseProbe = r;
@@ -99,26 +116,25 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
 
       const counterFile = join(tempDir, "acp-calls.log");
       const agentScript = makeFakeAcpCountingScript(tempDir, counterFile);
+      const starts = configureAgent(cfg, tempDir, agentScript);
 
       const runner = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => probePromise,
-        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) => {
-          spawnCount += 1;
-          return spawn("bun", [agentScript], opts);
-        }) as unknown as typeof spawn,
       });
 
       const execPromise = runner.execute(
         {
           ticketId: "t_probe_cancel",
+          canonicalUserId: "owner",
+          externalSessionId: null,
           contextId: "ctx_1",
           briefTitle: "Probe cancel test",
           backend: "codex-cli",
         },
-        makeBaseMandate("t_probe_cancel", join(tempDir, "ws_1")),
+        makeBaseMandate(join(tempDir, "ws_1")),
       );
 
       // Give execute() a tick to enter the capability probe
@@ -131,7 +147,7 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       const result = await execPromise;
       expect(result.status).toBe("failed");
       expect(result.narration_hint).toContain("手动中止");
-      expect(spawnCount).toBe(0);
+      expect(starts()).toHaveLength(0);
       expect(existsSync(counterFile)).toBe(false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -146,32 +162,30 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
 
       const counterFile = join(tempDir, "acp-calls.log");
       const agentScript = makeFakeAcpCountingScript(tempDir, counterFile);
-      let spawnedChild: ChildProcess | null = null;
+      const starts = configureAgent(cfg, tempDir, agentScript);
+      let aborted: Promise<unknown> | undefined;
 
       const runner = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => ({ ok: true }),
-        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) => {
-          const child = spawn("bun", [agentScript], opts);
-          spawnedChild = child;
-          return child;
-        }) as unknown as typeof spawn,
       });
 
       const result = await runner.execute(
         {
           ticketId: "t_preprompt_cancel",
+          canonicalUserId: "owner",
+          externalSessionId: null,
           contextId: "ctx_2",
           briefTitle: "Pre-prompt cancel test",
           backend: "codex-cli",
         },
-        makeBaseMandate("t_preprompt_cancel", join(tempDir, "ws_2")),
+        makeBaseMandate(join(tempDir, "ws_2")),
         {
           onSessionId: () => {
             // Abort immediately when session_new completes, before prompt() is sent
-            void runner.abort("t_preprompt_cancel");
+            aborted = runner.abort("t_preprompt_cancel");
           },
         },
       );
@@ -182,7 +196,9 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       expect(calls).toContain("initialize");
       expect(calls).toContain("session_new");
       expect(calls).not.toContain("session_prompt");
-      expect(spawnedChild?.exitCode !== null || spawnedChild?.signalCode !== null || spawnedChild?.killed).toBe(true);
+      await aborted;
+      expect(starts()).toHaveLength(1);
+      expect(() => process.kill(starts()[0]!.pid, 0)).toThrow();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -199,36 +215,36 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
         releaseSharedProbe = r;
       });
 
-      const spawnedTickets: string[] = [];
+      const starts = configureAgent(cfg, tempDir, FAKE_AGENT_PATH);
       const runner = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => sharedProbePromise,
-        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) => {
-          spawnedTickets.push(String(opts?.cwd ?? ""));
-          return spawn("bun", [FAKE_AGENT_PATH], opts);
-        }) as unknown as typeof spawn,
       });
 
       const execA = runner.execute(
         {
           ticketId: "t_shared_A",
+          canonicalUserId: "owner",
+          externalSessionId: null,
           contextId: "ctx_A",
           briefTitle: "Ticket A",
           backend: "codex-cli",
         },
-        makeBaseMandate("t_shared_A", join(tempDir, "ws_A")),
+        makeBaseMandate(join(tempDir, "ws_A")),
       );
 
       const execB = runner.execute(
         {
           ticketId: "t_shared_B",
+          canonicalUserId: "owner",
+          externalSessionId: null,
           contextId: "ctx_B",
           briefTitle: "Ticket B",
           backend: "codex-cli",
         },
-        makeBaseMandate("t_shared_B", join(tempDir, "ws_B")),
+        makeBaseMandate(join(tempDir, "ws_B")),
       );
 
       await new Promise((r) => setTimeout(r, 20));
@@ -241,8 +257,7 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       releaseSharedProbe({ ok: true });
       const resB = await execB;
       expect(resB.status).toBe("done");
-      expect(spawnedTickets.length).toBe(1);
-      expect(spawnedTickets[0]).toContain("ws_B");
+      expect(starts().map((p) => p.cwd)).toEqual([expect.stringContaining("ws_B")]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -254,7 +269,7 @@ describe("ACP Probe Cancellation (ExternalCliRunner)", () => {
       const cfg = createDefaultHatoConfig();
       cfg.paths.workspaces_dir = join(tempDir, "workspaces");
 
-      // Part A: Pooled session from needs_input turn, then abort() with deferred close() concurrent with resume()
+      // Part A: Resume immediately while abort() is reaping the pooled session.
       const counterFileA = join(tempDir, "acp-calls-a.log");
       const agentScriptA = join(tempDir, "pooled-race-agent.ts");
       writeFileSync(
@@ -301,54 +316,34 @@ await conn.closed;
         "utf8",
       );
 
+      const startsA = configureAgent(cfg, tempDir, agentScriptA);
       const runnerA = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => ({ ok: true }),
-        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) =>
-          spawn("bun", [agentScriptA], opts)) as unknown as typeof spawn,
       });
 
       const ticketA = {
         ticketId: "t_resume_pooled_race",
+        canonicalUserId: "owner",
+        externalSessionId: null,
         contextId: "ctx_race_a",
         briefTitle: "Pooled resume race",
         backend: "codex-cli" as const,
       };
-      const mandateA = makeBaseMandate("t_resume_pooled_race", join(tempDir, "ws_a"));
+      const mandateA = makeBaseMandate(join(tempDir, "ws_a"));
       const firstRes = await runnerA.execute(ticketA, mandateA);
       expect(firstRes.status).toBe("needs_input");
 
-      const pooledMap = (
-        runnerA as unknown as {
-          pooledSessions: Map<string, { conn: { close: () => Promise<void>; isAlive: boolean } }>;
-        }
-      ).pooledSessions;
-      const pooledEntry = pooledMap.get("t_resume_pooled_race");
-      expect(pooledEntry).toBeDefined();
-      const originalCloseDetailed = pooledEntry!.conn.closeDetailed.bind(pooledEntry!.conn);
-      let releaseClose!: () => void;
-      const closeGate = new Promise<void>((r) => {
-        releaseClose = r;
-      });
-      let closeCalled = false;
-      pooledEntry!.conn.closeDetailed = async () => {
-        closeCalled = true;
-        await closeGate;
-        return originalCloseDetailed();
-      };
-
       const abortPromiseA = runnerA.abort("t_resume_pooled_race");
       const resumePromiseA = runnerA.resume(ticketA, mandateA, "yes continue");
-      await new Promise((r) => setTimeout(r, 20));
-      releaseClose();
       const [, resumedResA] = await Promise.all([abortPromiseA, resumePromiseA]);
 
-      expect(closeCalled).toBe(true);
       expect(resumedResA.status).toBe("failed");
       expect(resumedResA.narration_hint).toContain("手动中止");
-      expect(pooledMap.has("t_resume_pooled_race")).toBe(false);
+      expect(startsA()).toHaveLength(1);
+      expect(() => process.kill(startsA()[0]!.pid, 0)).toThrow();
       const callsA = readFileSync(counterFileA, "utf8").trim().split(/\r?\n/);
       expect(callsA.filter((c) => c === "session_prompt").length).toBe(1);
 
@@ -391,28 +386,24 @@ app.connect(stream);
         "utf8",
       );
 
-      let spawnedB: ChildProcess | null = null;
+      const startsB = configureAgent(cfg, tempDir, agentScriptB);
       const runnerB = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => ({ ok: true }),
-        spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) => {
-          const child = spawn("bun", [agentScriptB], opts);
-          spawnedB = child;
-          return child;
-        }) as unknown as typeof spawn,
       });
 
       const resumePromiseB = runnerB.resume(
         {
           ticketId: "t_load_race",
+          canonicalUserId: "owner",
           contextId: "ctx_race_b",
           briefTitle: "LoadSession race",
           backend: "codex-cli",
           externalSessionId: "sess-ext-1",
         },
-        makeBaseMandate("t_load_race", join(tempDir, "ws_b")),
+        makeBaseMandate(join(tempDir, "ws_b")),
         "continue",
       );
 
@@ -431,7 +422,8 @@ app.connect(stream);
       const callsB = existsSync(counterFileB) ? readFileSync(counterFileB, "utf8") : "";
       expect(callsB).toContain("session_load");
       expect(callsB).not.toContain("session_prompt");
-      expect(spawnedB?.exitCode !== null || spawnedB?.signalCode !== null || spawnedB?.killed).toBe(true);
+      expect(startsB()).toHaveLength(1);
+      expect(() => process.kill(startsB()[0]!.pid, 0)).toThrow();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -472,7 +464,6 @@ hindsight_llm = "faux-provider/faux-worker-1"
     });
     const runner = new BuiltinPiRunner({
       getHatoConfig: () => cfg,
-      getMcpConfig: () => ({ mcpServers: {} }),
       modelRegistry,
       proxyRouter: new ScopedProxyRouter([]),
       repo,
@@ -522,8 +513,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
         fauxAssistantMessage("aborted"),
       ]);
       const p1 = runner.execute(
-        { ticketId: "t_stop_coop", contextId: "ctx1", briefTitle: "Stop coop", backend: "builtin-pi" },
-        makeBaseMandate("t_stop_coop", ws1, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
+        { ticketId: "t_stop_coop", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx1", briefTitle: "Stop coop", backend: "builtin-pi" },
+        makeBaseMandate(ws1, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
       );
       const pid1 = await waitForPidFile(pidFile1);
       await runner.abort("t_stop_coop");
@@ -554,8 +545,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
       ]);
       const tStart = Date.now();
       const p2 = runner.execute(
-        { ticketId: "t_stop_stubborn", contextId: "ctx2", briefTitle: "Stop stubborn", backend: "builtin-pi" },
-        makeBaseMandate("t_stop_stubborn", ws2, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
+        { ticketId: "t_stop_stubborn", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx2", briefTitle: "Stop stubborn", backend: "builtin-pi" },
+        makeBaseMandate(ws2, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
       );
       const pid2 = await waitForPidFile(pidFile2);
       const subPid2 = await waitForPidFile(subPidFile2);
@@ -608,8 +599,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
         ]),
       ]);
       const r1 = await runner.execute(
-        { ticketId: "t_to_coop", contextId: "ctx1", briefTitle: "Timeout coop", backend: "builtin-pi" },
-        makeBaseMandate("t_to_coop", ws1, { execution_mode: "vm_unrestricted", timeout_ms: 300 }),
+        { ticketId: "t_to_coop", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx1", briefTitle: "Timeout coop", backend: "builtin-pi" },
+        makeBaseMandate(ws1, { execution_mode: "vm_unrestricted", timeout_ms: 300 }),
       );
       expect(r1.status).toBe("failed");
       expect(existsSync(pidFile1)).toBe(true);
@@ -644,8 +635,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
       ]);
       const tStart = Date.now();
       const r2 = await runner.execute(
-        { ticketId: "t_to_stubborn", contextId: "ctx2", briefTitle: "Timeout stubborn", backend: "builtin-pi" },
-        makeBaseMandate("t_to_stubborn", ws2, { execution_mode: "vm_unrestricted", timeout_ms: 300 }),
+        { ticketId: "t_to_stubborn", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx2", briefTitle: "Timeout stubborn", backend: "builtin-pi" },
+        makeBaseMandate(ws2, { execution_mode: "vm_unrestricted", timeout_ms: 300 }),
       );
       const elapsed = Date.now() - tStart;
       expect(r2.status).toBe("failed");
@@ -715,8 +706,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
         fauxAssistantMessage("aborted"),
       ]);
       const exec1 = runner.execute(
-        { ticketId: "t_gc_stop", contextId: "ctx_gc1", briefTitle: "Grandchild stop", backend: "builtin-pi" },
-        makeBaseMandate("t_gc_stop", ws1, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
+        { ticketId: "t_gc_stop", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx_gc1", briefTitle: "Grandchild stop", backend: "builtin-pi" },
+        makeBaseMandate(ws1, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
       );
       const gcPid1 = await waitForPidFile(gcPidFile1);
       trackedGrandchildren.push(gcPid1);
@@ -752,8 +743,8 @@ hindsight_llm = "faux-provider/faux-worker-1"
         ]),
       ]);
       const exec2 = runner.execute(
-        { ticketId: "t_gc_timeout", contextId: "ctx_gc2", briefTitle: "Grandchild timeout", backend: "builtin-pi" },
-        makeBaseMandate("t_gc_timeout", ws2, { execution_mode: "vm_unrestricted", timeout_ms: 400 }),
+        { ticketId: "t_gc_timeout", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx_gc2", briefTitle: "Grandchild timeout", backend: "builtin-pi" },
+        makeBaseMandate(ws2, { execution_mode: "vm_unrestricted", timeout_ms: 400 }),
       );
       const gcPid2 = await waitForPidFile(gcPidFile2);
       trackedGrandchildren.push(gcPid2);
@@ -849,7 +840,6 @@ const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
 });
 const runner = new BuiltinPiRunner({
   getHatoConfig: () => cfg,
-  getMcpConfig: () => ({ mcpServers: {} }),
   modelRegistry,
   proxyRouter: new ScopedProxyRouter([]),
   repo,
@@ -874,9 +864,8 @@ faux.setResponses([
 ]);
 
 void runner.execute(
-  { ticketId, contextId: "ctx_parent", briefTitle: "Parent shutdown test", backend: "builtin-pi" },
+  { ticketId, canonicalUserId: "owner", externalSessionId: null, contextId: "ctx_parent", briefTitle: "Parent shutdown test", backend: "builtin-pi" },
   {
-    ticket_id: ticketId,
     execution_mode: "vm_unrestricted",
     workspace_mode: "isolated",
     workspace_dir: wsDir,

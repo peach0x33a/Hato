@@ -27,7 +27,7 @@
 - **5 角色槽位模型路由**
   支持为 `persona` / `router` / `worker` / `curator` / `vision` 等槽位独立配置 Provider 与模型，支持 `/model` 热切换、`/reload` 配置重载与自动重试。
 - **双区能力 & 外部 CLI 调度**
-  Skills 与 MCP 按 `personal` / `worker` 物理隔离；Worker 支持内置 `builtin-pi` 与外部 CLI（`codex-cli`、`claude-code`、`antigravity-cli`、`opencode-v2`、`external-pi`），通过 Overlay 隔离个人凭据，并支持过期隔离工作区自动回收（`workspace_ttl_days`）。
+  Skills 与 MCP 按 `personal` / `worker` 物理隔离；默认的 `builtin-pi` 在 `isolated` 模式下只提供受限工具，宿主 Shell 和常驻脚本注册需要显式选择 `vm_unrestricted`。Worker 支持内置 `builtin-pi` 与外部 CLI（`codex-cli`、`claude-code`、`antigravity-cli`、`opencode-v2`、`external-pi`），通过 Overlay 隔离个人凭据，并支持过期隔离工作区自动回收（`workspace_ttl_days`）。
 - **长期记忆、主动关怀 & 常驻定时脚本**
   以 **MemoryEcho** 为主力云端记忆后端（`persona` / `tech` 双 Vault 隔离）配合 `MemoryCurator` 自动提炼与 `/forget` 级联遗忘；支持 `ProactiveCareScheduler`（`open_loops` + `quiet_hours` / 聊后顺延 / 未回复退避）、`schedule_care` / `set_schedule_override` 临时时区覆盖，以及 `ScriptScheduler` 5 段 Cron 常驻脚本调度与 `job_runs` 失败自动停用保护。
 - **内置 Web Console**
@@ -85,6 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/peach0x33a/hato/main/scripts/instal
 - `--version <tag>`：指定发行版标签（如 `v0.1.0` 或 `nightly`）
 - `--nightly`：安装最新 Nightly 滚动预览版（等效于 `--version nightly`）
 - `--release-url <base_url>`：自定义发行版下载基础 URL
+- `--allow-unverified-mirror`：显式允许从缺少 SHA256SUMS 的自定义镜像安装
 - `--with-playwright`：同时安装 Playwright Chromium 内核
 - `--skip-setup`：跳过安装完成后的配置向导
 - `--no-bin`：不在 `~/.local/bin/hato` 创建快捷启动脚本
@@ -102,9 +103,17 @@ hato setup        # 运行交互式配置向导
 hato              # 启动服务
 ```
 
+> **控制台认证**：默认监听本机回环地址。监听局域网或其他非回环地址时，先在 `[web.console]` 指定 `auth_token_env`，并设置对应的非空令牌。
+
 > **配置目录**：默认位于 `~/.hato/`（可通过 `HATO_HOME` 覆盖），包含 `hato.toml`、`models.toml`、`mcp.toml`（参考 [config/mcp.example.toml](config/mcp.example.toml)）与 `.env`（参考 [.env.example](.env.example)）。Provider API Key 按 `models.toml` 中的 `slug` 自动推导为 `<UPPER_SNAKE(slug)>_API_KEY`。
 
 ---
+
+### 旧版本的记忆数据
+
+升级后，可对配置中 `paths.sqlite` 指向的数据库运行 `bun scripts/memory-maintenance.ts scrub-erased --db <数据库路径> --dry-run`，查看已遗忘台账中仍有正文或来源引用的条数。去掉 `--dry-run` 后清除这些派生数据，聊天原始记录和备份按各自的保留策略管理。
+
+对于升级前已同步的小本本条目，请先核实索引原本所在的服务，再用 `bun scripts/memory-maintenance.ts bind-notebook --db <数据库路径> --id <笔记ID> --provider <原提供商> --endpoint <原实例URL>` 绑定。若后端曾接受写入但漏回标识，可在核实后用 `--remote-id` 或 `--vault` 补全缺失字段。清理索引时须连接该实例。两个命令均可重复执行。
 
 ## ⌨️ 常用命令
 
@@ -125,8 +134,9 @@ hato              # 启动服务
 | --- | --- |
 | `bun run dev` | 监听 `src/main.ts` 热重启后端 |
 | `bun run dev:web` | 启动 Web Console Vite 开发服务器 |
-| `bun run build:web` | 构建前端产物至 `web/dist/` |
-| `bun run typecheck` | 运行 TypeScript 类型检查 |
+| `bun run build:web` | 检查前端及浏览器 SSE 客户端测试的类型，构建至 `web/dist/` |
+| `bun run typecheck` | 检查后端 TypeScript 类型 |
+| `bun run typecheck:tests` | 检查 `tests/` 下的测试和共用夹具，以及记忆维护脚本。新增测试默认纳入，暂缓纳入的旧测试见 `tsconfig.tests.json` 的 `exclude`。浏览器 SSE 客户端测试由 `build:web` 检查 |
 | `bun test` | 运行自动化测试 |
 | `bun run release:pack` | 校验、构建并打包发行版至 `release/` |
 
@@ -165,7 +175,7 @@ hato              # 启动服务
   - **三道墙隔离**：`src/persona/` 不得获得宿主机执行权限；`src/dispatch/`（Neutral Router）只圈定 `[from_msg_id .. to_msg_id]` 与签发 `context_id`，不向 Worker 泄露 `prompts/persona.md` 与情感记忆；`src/worker/` 通过 `context_id` 按需拉取原文切片。
   - **双区隔离**：Skills 与 MCP 严格区分 `personal` / `worker` 区，外部 CLI 通过 Overlay 隔离个人凭据。
 - **配置与数据路径**：运行时配置统一位于 `~/.hato/`（可由 `HATO_HOME` 覆盖），包含 `hato.toml`、`models.toml`、`mcp.toml`、`.env`；持久化使用 `bun:sqlite` + Drizzle ORM（`src/db/`）。
-- **校验命令**：修改后依次执行 `bun run typecheck`、`bun test`、`bun run build:web`。详细设计见 [docs/architecture.md](docs/architecture.md)。
+- **校验命令**：修改后依次执行 `bun run typecheck`、`bun run typecheck:tests`、`bun test`、`bun run build:web`。详细设计见 [docs/architecture.md](docs/architecture.md)。
 
 ### 自动化安装指导（供 Agent 为用户部署时参考）
 1. **前置检查**：确认 `bun -v` 已安装；若需非交互安装，传入 `--skip-setup`。

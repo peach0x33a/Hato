@@ -28,6 +28,7 @@ if [[ "${HATO_PACK_SKIP_CHECKS:-0}" == "1" ]]; then
 else
   echo "[release] 1/4 类型检查..."
   bun --bun run typecheck
+  bun --bun run typecheck:tests
 
   echo "[release] 2/4 运行自动化测试..."
   bun test --timeout 20000 tests/

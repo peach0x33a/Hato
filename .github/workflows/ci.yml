@@ -34,7 +34,9 @@ jobs:
           bun install --cwd web --frozen-lockfile
 
       - name: Typecheck
-        run: bun run typecheck
+        run: |
+          bun run typecheck
+          bun run typecheck:tests
 
       - name: Run tests
         run: bun test --timeout 20000 tests/

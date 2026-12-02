@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   EXTERNAL_DATA_STYLE_REMINDER,
-  NARRATION_STYLE_ANCHOR,
   wrapExternalFetchText,
 } from "../src/persona/context.js";
 import { WORKER_SYSTEM_PROMPT } from "../src/worker/builtin-pi.js";
@@ -19,14 +18,6 @@ describe("in-context style isolation & skill-zone boundaries", () => {
     expect(wrapped).toEndWith(EXTERNAL_DATA_STYLE_REMINDER);
     expect(EXTERNAL_DATA_STYLE_REMINDER).toContain("——");
     expect(EXTERNAL_DATA_STYLE_REMINDER).toContain("「」");
-  });
-
-  test("NARRATION_STYLE_ANCHOR targets external-doc and ticket-report contagion", () => {
-    expect(NARRATION_STYLE_ANCHOR.length).toBeGreaterThan(10);
-    expect(NARRATION_STYLE_ANCHOR).toContain("大白话");
-    expect(NARRATION_STYLE_ANCHOR).toContain("——");
-    expect(NARRATION_STYLE_ANCHOR).toContain("「」");
-    expect(NARRATION_STYLE_ANCHOR).toContain("～");
   });
 
   test("WORKER_SYSTEM_PROMPT enforces worker skill placement and neutral narration_hint", () => {

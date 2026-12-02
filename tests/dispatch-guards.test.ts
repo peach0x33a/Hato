@@ -4,7 +4,14 @@ import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { isNoReplyOutput } from "../src/persona/agent.js";
 import { splitIntoBubbles } from "../src/persona/bubbles.js";
-import { createPersonaReadOnlyTools } from "../src/persona/tools.js";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { ModelRegistry } from "../src/config/models.js";
+import { HatoRepository } from "../src/db/repo.js";
+import { openDatabase } from "../src/db/client.js";
+import { PersonaRuntime } from "../src/persona/agent.js";
 
 test("isNoReplyOutput matches [NO_REPLY] variants with whitespace or backticks", () => {
   assert.equal(isNoReplyOutput("[NO_REPLY]"), true);
@@ -14,68 +21,59 @@ test("isNoReplyOutput matches [NO_REPLY] variants with whitespace or backticks",
   assert.equal(isNoReplyOutput(""), false);
 });
 
-test("inspect_tickets respects onBeforeInspectTickets guard (Option A)", async () => {
-  let repoQueried = 0;
-  const dispatched = new Set<string>();
-  let inspectCount = 0;
-
-  const tools = createPersonaReadOnlyTools({
-    repo: {
-      listTickets: () => {
-        repoQueried += 1;
-        return [];
-      },
-      getTicket: () => {
-        repoQueried += 1;
-        return null;
-      },
-    } as any,
-    canonicalUserId: "owner",
-    getTimezone: () => "Asia/Shanghai",
-    getHatoConfig: () => createDefaultHatoConfig(),
-    proxyRouter: new ScopedProxyRouter([]),
-    onDelegate: () => {
-      dispatched.add("t_new12345");
-      return { ticketId: "t_new12345", status: "routing" };
-    },
-    onBeforeInspectTickets: (input) => {
-      const targetId = input.ticketId?.trim();
-      if (dispatched.size > 0 && (!targetId || dispatched.has(targetId))) {
-        return "禁止轮询刚刚派出的异步工单";
-      }
-      inspectCount += 1;
-      if (inspectCount > 3) {
-        return "本轮查询工单次数已达上限";
-      }
-      return null;
-    },
-  });
-
-  const delegateTool = tools.find((t) => t.name === "delegate")!;
-  const inspectTool = tools.find((t) => t.name === "inspect_tickets")!;
-  assert.ok(delegateTool);
-  assert.ok(inspectTool);
-
-  // 1) Existing tickets can be inspected up to 3 times
-  for (let i = 0; i < 3; i++) {
-    const res = await inspectTool.execute(`c_old_${i}`, {});
-    assert.equal((res.details as any).blocked, undefined);
+test("Persona limits ticket queries per turn and blocks polling a newly delegated ticket", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hato-inspect-"));
+  const db = openDatabase(":memory:");
+  try {
+    const config = createDefaultHatoConfig();
+    const faux = fauxProvider({ provider: "test", models: [{ id: "mock" }] });
+    const modelPath = join(root, "models.toml");
+    writeFileSync(modelPath, '[slots]\npersona="test/mock"\nrouter="test/mock"\nworker="test/mock"\ncurator="test/mock"\n[providers]\n');
+    const repo = new HatoRepository(db.db);
+    const registry = new ModelRegistry(modelPath, repo, { extraProviders: [faux.provider] });
+    const runtime = new PersonaRuntime(config, registry, new ScopedProxyRouter([]), repo);
+    const createTicket = (id: string, title: string) => repo.createTicket({
+      id, canonicalUserId: "owner", status: "routing", backend: "builtin-pi", briefTitle: title, originChannel: "tg",
+    });
+    createTicket("t_old", "existing ticket marker");
+    runtime.setDelegateHandler(() => {
+      createTicket("t_new", "new ticket marker");
+      return { ticketId: "t_new", status: "routing" };
+    });
+    const turn = (id: string) => runtime.handleUserBatch({
+      canonicalUserId: "owner", originChannel: "tg", originPlatformUserId: "123",
+      platformMsgIds: [id], latestPlatformMsgId: id, combinedText: id, attachments: [],
+      firstTimestampMs: Date.now(), lastTimestampMs: Date.now(),
+    });
+    const inspect = (id: string) => fauxAssistantMessage([fauxToolCall("inspect_tickets", { ticket_id: id })], { stopReason: "toolUse" });
+    const results: string[] = [];
+    const capture = (ctx: TranscriptContext) => {
+      const message = ctx.messages.at(-1);
+      assert.equal(message?.role, "toolResult");
+      results.push(message.content.map((b) => b.type === "text" ? b.text : "").join(""));
+    };
+    faux.setResponses([
+      () => inspect("t_old"),
+      ...Array.from({ length: 3 }, () => (ctx: TranscriptContext) => { capture(ctx); return inspect("t_old"); }),
+      (ctx) => { capture(ctx); return fauxAssistantMessage("done"); },
+    ]);
+    await turn("look up an existing ticket");
+    assert.deepEqual(results.map((r) => r.includes("existing ticket marker")), [true, true, true, false]);
+    assert.match(results[3]!, /limit/i);
+    faux.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("delegate", { hint: "test" })], { stopReason: "toolUse" }),
+      () => inspect("t_new"),
+      (ctx) => { capture(ctx); return inspect("t_old"); },
+      (ctx) => { capture(ctx); return fauxAssistantMessage("done"); },
+    ]);
+    await turn("delegate then check");
+    assert.match(results[4]!, /dispatched/i);
+    assert.ok(!results[4]!.includes("new ticket marker"));
+    assert.ok(results[5]!.includes("existing ticket marker"));
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(repoQueried, 3);
-
-  // 4th poll for existing tickets is blocked
-  const fourthRes = await inspectTool.execute("c_old_3", {});
-  assert.equal((fourthRes.details as any).blocked, true);
-  assert.equal(repoQueried, 3);
-
-  // 2) Newly dispatched ticket in the same turn has 0 poll allowance
-  const delRes = await delegateTool.execute("c_del", { hint: "check vps" });
-  const delText = (delRes.content[0] as { text: string }).text;
-  assert.match(delText, /asynchronous/);
-
-  const pollNewRes = await inspectTool.execute("c_poll_new", { ticket_id: "t_new12345" });
-  assert.equal((pollNewRes.details as any).blocked, true);
-  assert.equal(repoQueried, 3);
 });
 
 test("splitIntoBubbles supports maxPerTurn=0 (unlimited), 1 (single), and N (merge tail)", () => {

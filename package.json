@@ -15,6 +15,7 @@
     "build:web": "bun run --cwd web build",
     "dev:web": "bun run --cwd web dev",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck:tests": "tsc --noEmit -p tsconfig.tests.json",
     "test": "bun test --timeout 20000 tests/",
     "release:pack": "bash scripts/pack-release.sh"
   },

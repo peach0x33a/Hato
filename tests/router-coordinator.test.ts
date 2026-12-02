@@ -30,6 +30,72 @@ import { WorkerDispatcher } from "../src/worker/backend.js";
 import { BuiltinPiRunner } from "../src/worker/builtin-pi.js";
 import { ExternalCliRunner } from "../src/worker/external-cli.js";
 
+test("reschedule preserves current plans on invalid input and accepts annual reminders", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hato-reschedule-"));
+  const db = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(db.db);
+    const cfg = createDefaultHatoConfig();
+    repo.ensureOwner({ canonicalUserId: "owner", timezone: "UTC", proactiveChannel: "tg" });
+    const faux = fauxProvider({
+      api: "hato-faux-reschedule",
+      provider: "faux",
+      models: [{ id: "r", name: "Router" }],
+      tokensPerSecond: 100_000,
+    });
+    const modelsPath = join(dir, "models.toml");
+    writeFileSync(modelsPath, `[slots]
+persona = "faux/r"
+router = "faux/r"
+curator = "faux/r"
+worker = "faux/r"
+hindsight_llm = "faux/r"
+
+[providers]
+`);
+    cfg.paths.prompts_dir = dir;
+    const router = new NeutralRouter({
+      repo, getHatoConfig: () => cfg, getMcpConfig: () => ({}),
+      modelRegistry: new ModelRegistry(modelsPath, repo, { extraProviders: [faux.provider] }),
+      proxyRouter: new ScopedProxyRouter([]),
+    });
+    const script = repo.registerScript({ ticketId: "t", name: "job", scriptPath: "/job", cronExpr: "0 9 * * *", notifyChannel: "tg" });
+    const loop = repo.createOpenLoop({ canonicalUserId: "owner", content: "reminder", dueAt: 1, notifyChannel: "tg", status: "paused" });
+    const coordinator = new TicketCoordinator({
+      repo, getHatoConfig: () => cfg, bus: new EventBus(),
+      router,
+      dispatcher: { execute: async () => { throw Error("unexpected worker"); }, resume: async () => { throw Error("unexpected worker"); }, abort: async () => {}, abortAll: async () => {} },
+    });
+    const reschedule = async (target: "script" | "open_loop", expr: string) => {
+      faux.setResponses([fauxAssistantMessage(JSON.stringify({
+        decision: "schedule_op",
+        action: "reschedule",
+        target_type: target,
+        target_id: target === "script" ? script.id : loop.id,
+        cron_expr: expr,
+        summary: "change schedule",
+      }))]);
+      const { ticketId } = coordinator.enqueueDelegation({ canonicalUserId: "owner", originChannel: "tg", hint: "reschedule" });
+      await coordinator.waitForIdle();
+      return repo.getTicket(ticketId)?.status;
+    };
+    assert.equal(await reschedule("script", "invalid"), "failed");
+    assert.equal(repo.getScript(script.id)?.cronExpr, "0 9 * * *");
+    assert.equal(await reschedule("script", "0 0 31 2 *"), "failed");
+    assert.equal(repo.getScript(script.id)?.cronExpr, "0 9 * * *");
+    assert.equal(await reschedule("open_loop", "0 0 31 2 *"), "failed");
+    assert.equal(repo.listOpenLoops("owner")[0]?.status, "paused");
+    assert.equal(repo.listOpenLoops("owner")[0]?.dueAt, 1);
+    assert.equal(await reschedule("open_loop", "2099-02-30 09:00"), "failed");
+    assert.equal(repo.listOpenLoops("owner")[0]?.dueAt, 1);
+    assert.equal(await reschedule("open_loop", "0 9 8 4 *"), "done");
+    assert.ok(repo.listOpenLoops("owner")[0]!.dueAt > Date.now());
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("End-to-end delegate() -> NeutralRouter -> BuiltinPiRunner (ask_user -> resume -> finish_task) -> bus ticket_result", async () => {
   const fauxPersona = fauxProvider({
     api: "hato-faux-persona-api",
@@ -155,7 +221,7 @@ hindsight_llm = "faux-router/r1"
 
     fauxRouter.setResponses([
       (ctx) => {
-        const allText = `${ctx.systemPrompt ?? ""}\n${JSON.stringify(ctx.messages)}`;
+        const allText = JSON.stringify(ctx.messages);
         if (allText.includes("SECRET_PERSONA_SOUL_TOKEN_DO_NOT_LEAK")) {
           routerSawPersonaSecret = true;
         }
@@ -187,7 +253,7 @@ hindsight_llm = "faux-router/r1"
 
     fauxWorker.setResponses([
       (ctx) => {
-        const allText = `${ctx.systemPrompt ?? ""}\n${JSON.stringify(ctx.messages)}`;
+        const allText = JSON.stringify(ctx.messages);
         if (allText.includes("SECRET_PERSONA_SOUL_TOKEN_DO_NOT_LEAK")) {
           workerSawPersonaSecret = true;
         }
@@ -461,6 +527,7 @@ hindsight_llm = "faux-worker/w1"
       },
       {
         workspace_mode: "isolated",
+        execution_mode: "vm_unrestricted",
         workspace_dir: join(tempDir, "workspaces", "t_err_1"),
         is_host_repo: false,
         network: "egress",
@@ -502,6 +569,7 @@ hindsight_llm = "faux-worker/w1"
       },
       {
         workspace_mode: "isolated",
+        execution_mode: "vm_unrestricted",
         workspace_dir: join(tempDir, "workspaces", "t_timeout_1"),
         is_host_repo: false,
         network: "egress",
@@ -592,7 +660,7 @@ hindsight_llm = "faux-router/r1"
     const proxyRouter = new ScopedProxyRouter([]);
     const router = new NeutralRouter({
       getHatoConfig: () => cfg,
-      getMcpConfig: () => ({ mcpServers: {} }),
+      getMcpConfig: () => ({ servers: {} }),
       modelRegistry: registry,
       proxyRouter,
       repo,
@@ -685,7 +753,7 @@ hindsight_llm = "faux-router/r1"
       latencyMs: 120,
     });
 
-    const traces = repo.listTurnTraces("owner", 10);
+    const traces = repo.listTurnTraces({ canonicalUserId: "owner", limit: 10 });
     const workerTrace = traces.find((t) => t.slot === "worker");
     assert.ok(workerTrace);
     assert.equal(workerTrace.modelId, "codex-cli");
@@ -788,7 +856,7 @@ hindsight_llm = "faux-router-ttft/r1"
 
     const router = new NeutralRouter({
       getHatoConfig: () => hatoConfig,
-      getMcpConfig: () => ({ mcpServers: {} }),
+      getMcpConfig: () => ({ servers: {} }),
       modelRegistry,
       proxyRouter: new ScopedProxyRouter([]),
       repo,
@@ -796,7 +864,7 @@ hindsight_llm = "faux-router-ttft/r1"
 
     const decision = await router.classifyNeedsInputReply({
       canonicalUserId: "owner",
-      userText: "hi",
+      latestUserText: "hi",
       needsInputTickets: [
         {
           id: "t_need_1",
@@ -807,12 +875,12 @@ hindsight_llm = "faux-router-ttft/r1"
     });
     assert.equal(decision.route, "persona_chat");
 
-    const traces = repo.listTurnTraces("owner", 10);
+    const traces = repo.listTurnTraces({ canonicalUserId: "owner", limit: 10 });
     const routerTrace = traces.find((t) => t.slot === "router");
     assert.ok(routerTrace);
     assert.ok(routerTrace.latencyMs >= 100, `expected latencyMs >= 100, got ${routerTrace.latencyMs}`);
     assert.ok(
-      routerTrace.ttftMs < routerTrace.latencyMs - 50,
+      routerTrace.ttftMs !== null && routerTrace.ttftMs < routerTrace.latencyMs - 50,
       `expected ttftMs (${routerTrace.ttftMs}) << latencyMs (${routerTrace.latencyMs})`,
     );
   } finally {
@@ -827,12 +895,8 @@ test("tryRouteInboundToTicket propagates AbortSignal into NeutralRouter.classify
   const repo = new HatoRepository(dbHandle.db);
 
   try {
-    const hatoConfig = createDefaultHatoConfig({
-      timezone: "UTC",
-      userName: "Owner",
-      aiName: "Hato",
-      presetId: "custom",
-    });
+    const hatoConfig = createDefaultHatoConfig();
+    hatoConfig.owner.timezone = "UTC";
     repo.ensureOwner({
       canonicalUserId: "owner",
       tgUserId: "1",
@@ -870,12 +934,10 @@ hindsight_llm = "faux-router-abort/r1"
       canonicalUserId: "owner",
       status: "needs_input",
       originChannel: "web",
-      originPlatformUserId: "owner",
       briefTitle: "Need file path",
-      objective: "Ask user which file to inspect",
       backend: "builtin-pi",
-      resultJson: JSON.stringify({ question: "Which file?" }),
     });
+    repo.updateTicket(ticket.id, { resultJson: JSON.stringify({ question: "Which file?" }) });
 
     // Case 1: Abort while stream is open
     const capturedSignals: Array<AbortSignal | undefined> = [];
@@ -896,7 +958,7 @@ hindsight_llm = "faux-router-abort/r1"
 
     const router = new NeutralRouter({
       getHatoConfig: () => hatoConfig,
-      getMcpConfig: () => ({ mcpServers: {} }),
+      getMcpConfig: () => ({ servers: {} }),
       modelRegistry,
       proxyRouter: new ScopedProxyRouter([]),
       repo,

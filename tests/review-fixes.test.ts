@@ -382,7 +382,7 @@ test("QqAdapter.stop() resolves promptly when aborted during handshake", async (
     clientSecret: "sec",
     config: cfg,
     proxyRouter,
-    onBatch: async () => undefined,
+    onInboundMessage: async () => undefined,
   });
   (adapter as any).client.getGatewayUrl = (signal?: AbortSignal) =>
     new Promise<string>((_resolve, reject) => {
@@ -400,128 +400,72 @@ test("QqAdapter.stop() resolves promptly when aborted during handshake", async (
   assert.ok(Date.now() - stopStarted < 500);
 });
 
-test("TelegramAdapter uses rotated currentBotToken and restarts polling after 401 fix", async () => {
+test("Telegram resumes polling with a rotated token after a 401 and respects disable on rotation", async () => {
   const cfg = createDefaultHatoConfig();
   cfg.gateway.telegram.enabled = true;
   cfg.gateway.telegram.bot_token_env = "TEST_TG_ROTATE_TOKEN";
-  const prevToken = process.env.TEST_TG_ROTATE_TOKEN;
-  process.env.TEST_TG_ROTATE_TOKEN = "token_old";
-  try {
-    const adapter = new TelegramAdapter(
-      {
-        botToken: "token_old",
-        config: cfg,
-        proxyRouter: new ScopedProxyRouter([]),
-      },
-      async () => undefined,
-    );
-
-    let startCalls = 0;
-    (adapter as any).start = async () => {
-      startCalls += 1;
-      (adapter as any).running = true;
-      (adapter as any).stoppedDueToAuthError = false;
-    };
-    (adapter as any).stoppedDueToAuthError = true;
-    (adapter as any).running = false;
-
-    process.env.TEST_TG_ROTATE_TOKEN = "token_new";
-    adapter.updateConfig(cfg);
-    await (adapter as any).rebuildChain;
-    assert.equal((adapter as any).currentBotToken, "token_new");
-    assert.equal(startCalls, 1);
-
-    // Disabling Telegram while rotating token must NOT call start()
-    const disabledCfg = createDefaultHatoConfig();
-    disabledCfg.gateway.telegram.enabled = false;
-    disabledCfg.gateway.telegram.bot_token_env = "TEST_TG_ROTATE_TOKEN";
-    process.env.TEST_TG_ROTATE_TOKEN = "token_disabled";
-    adapter.updateConfig(disabledCfg);
-    await (adapter as any).rebuildChain;
-    assert.equal(startCalls, 1);
-
-    // Rotating token while running when stop() rejects still rebuilds and restarts
-    const reenabledCfg = createDefaultHatoConfig();
-    reenabledCfg.gateway.telegram.enabled = true;
-    reenabledCfg.gateway.telegram.bot_token_env = "TEST_TG_ROTATE_TOKEN";
-    (adapter as any).running = true;
-    (adapter as any).stop = async () => {
-      throw new Error("401 on stop");
-    };
-    process.env.TEST_TG_ROTATE_TOKEN = "token_recovered";
-    adapter.updateConfig(reenabledCfg);
-    await (adapter as any).rebuildChain;
-    assert.equal(startCalls, 2);
-  } finally {
-    if (prevToken === undefined) delete process.env.TEST_TG_ROTATE_TOKEN;
-    else process.env.TEST_TG_ROTATE_TOKEN = prevToken;
-  }
-});
-
-test("ExternalCliRunner.resume only approves explicit approvedConfirmKey after restart", async () => {
-  const runner = new ExternalCliRunner({
-    getHatoConfig: () => createDefaultHatoConfig(),
-    getMcpConfig: () => ({ mcpServers: {} }),
-    proxyRouter: new ScopedProxyRouter([]),
+  cfg.owner.channels.tg.user_ids = [42];
+  const oldValue = process.env.TEST_TG_ROTATE_TOKEN;
+  const calls: string[] = [];
+  let delivered = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      calls.push(path);
+      if (path.startsWith("/bot123:old/")) {
+        return Response.json({ ok: false, error_code: 401, description: "Unauthorized" }, { status: 401 });
+      }
+      if (path.endsWith("/getMe")) {
+        return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: "Bot", username: "test_bot" } });
+      }
+      if (path.endsWith("/getUpdates")) {
+        if (delivered) {
+          await Bun.sleep(10);
+          return Response.json({ ok: true, result: [] });
+        }
+        delivered = true;
+        const message = { message_id: 1, date: 1234, chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Owner" }, text: "rotated" };
+        return Response.json({ ok: true, result: [{ update_id: 1, message }] });
+      }
+      return Response.json({ ok: true, result: true });
+    },
   });
-
-  let capturedApproved: ReadonlySet<string> | undefined;
-  (runner as any).runAcp = async (params: any) => {
-    capturedApproved = (runner as any).approvedConfirmKeysByTicket.get(params.ticket.ticketId);
-    return {
-      ticket_id: params.ticket.ticketId,
-      status: "done",
-      narration_hint: "ok",
-      verbatim_blocks: [],
-      artifacts: [],
-      required_secrets: [],
-      caveats: [],
-    };
+  cfg.gateway.telegram.base_url = server.url.origin;
+  const messages: string[] = [];
+  const adapter = new TelegramAdapter({ config: cfg, botToken: "123:old", proxyRouter: new ScopedProxyRouter([]),
+    onInboundMessage: (msg) => { messages.push(msg.text); },
+  });
+  const waitUntil = async (condition: () => boolean) => {
+    const deadline = Date.now() + 3000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, "Timed out waiting for Telegram polling");
+      await Bun.sleep(5);
+    }
   };
+  try {
+    await adapter.start();
+    await waitUntil(() => calls.some((p) => p === "/bot123:old/getMe") && !adapter.getStatus().running);
+    process.env.TEST_TG_ROTATE_TOKEN = "123:new";
+    adapter.updateConfig(cfg);
+    await waitUntil(() => messages.length > 0);
+    assert.deepEqual(messages, ["rotated"]);
+    assert.ok(calls.includes("/bot123:new/getUpdates"));
 
-  const mandate = {
-    workspace_mode: "isolated" as const,
-    workspace_dir: tmpdir(),
-    is_host_repo: false,
-    network: "egress" as const,
-    timeout_ms: 10000,
-    skills: [],
-    allowed_mcp_servers: [],
-    confirm_before: ["git_push", "delete_files"],
-  };
-
-  await runner.resume(
-    {
-      ticketId: "t_ext_1",
-      canonicalUserId: "owner",
-      backend: "codex-cli",
-      briefTitle: "test",
-      contextId: "ctx_1",
-      externalSessionId: null,
-    },
-    mandate,
-    "确认",
-    { approvedConfirm: true, approvedConfirmKey: "rule:git_push" },
-  );
-
-  assert.equal(capturedApproved?.has("rule:git_push"), true);
-  assert.equal(capturedApproved?.has("rule:delete_files"), false);
-
-  await runner.resume(
-    {
-      ticketId: "t_ext_2",
-      canonicalUserId: "owner",
-      backend: "codex-cli",
-      briefTitle: "test2",
-      contextId: "ctx_2",
-      externalSessionId: null,
-    },
-    mandate,
-    "确认",
-    { approvedConfirm: true },
-  );
-
-  assert.equal(capturedApproved?.size ?? 0, 0);
+    const disabled = structuredClone(cfg);
+    disabled.gateway.telegram.enabled = false;
+    process.env.TEST_TG_ROTATE_TOKEN = "123:disabled";
+    adapter.updateConfig(disabled);
+    await waitUntil(() => !adapter.getStatus().running);
+    await adapter.stop();
+    assert.ok(!calls.some((p) => p.startsWith("/bot123:disabled/")));
+  } finally {
+    await adapter.stop();
+    await server.stop(true);
+    if (oldValue === undefined) delete process.env.TEST_TG_ROTATE_TOKEN;
+    else process.env.TEST_TG_ROTATE_TOKEN = oldValue;
+  }
 });
 
 test("host confirmRequired takes precedence and Worker JSON cannot forge confirm_key", () => {
@@ -712,8 +656,8 @@ test("TelegramAdapter.stop() invalidates queued rebuild so disabled gateway does
         botToken: "token_1",
         config: cfg,
         proxyRouter: new ScopedProxyRouter([]),
+        onInboundMessage: async () => undefined,
       },
-      async () => undefined,
     );
 
     let startCalls = 0;
@@ -917,8 +861,8 @@ test("TelegramAdapter ignores delayed 401 from replaced Bot instance and waits f
         botToken: "tok_1",
         config: cfg,
         proxyRouter: new ScopedProxyRouter([]),
+        onInboundMessage: async () => undefined,
       },
-      async () => undefined,
     );
 
     const oldBot = (adapter as any).bot;
@@ -1716,7 +1660,7 @@ test("AcpSessionConnection.loadSession preserves replayed toolCall metadata for 
     command: process.execPath,
     args: [agentScript],
     cwd: root,
-    env: { ...process.env },
+    env: {},
     callbacks: {
       onPermissionRequest: (req) => {
         seenToolCall = req.toolCall as unknown as Record<string, unknown>;

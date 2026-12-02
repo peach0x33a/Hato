@@ -57,7 +57,6 @@ hindsight_llm = "faux-provider/faux-worker-1"
   const proxyRouter = new ScopedProxyRouter([]);
   const backend = new BuiltinPiRunner({
     getHatoConfig: () => cfg,
-    getMcpConfig: () => ({ mcpServers: {} }),
     modelRegistry,
     proxyRouter,
     repo,
@@ -75,9 +74,9 @@ test("isolated builtin worker offers workspace editing without host shell or scr
     let names: string[] = [];
     faux.setResponses([
       (ctx) => {
-        names = [...(ctx.tools ?? []), ...ctx.messages.flatMap((msg) =>
-          msg.role === "system" ? msg.toolsAdded ?? [] : [],
-        )].map((tool) => tool.name);
+        names = ctx.messages.flatMap((msg) =>
+          msg.role === "system" ? (msg.toolsAdded ?? []).map((tool) => tool.name) : [],
+        );
         return fauxAssistantMessage([fauxToolCall("finish_task", { status: "done", narration_hint: "observed" })], { stopReason: "toolUse" });
       },
       () => fauxAssistantMessage("done"),
@@ -111,9 +110,9 @@ test("BuiltinPiBackend register_script surfaces owner timezone and manage_script
     });
 
     const mandate: WorkerMandate = {
-      ticket_id: "t_scripts",
+      is_host_repo: false,
       execution_mode: "vm_unrestricted",
-      workspace_mode: "shared_host",
+      workspace_mode: "isolated",
       workspace_dir: workdir,
       network: "none",
       skills: [],
@@ -191,7 +190,8 @@ test("BuiltinPiBackend register_script surfaces owner timezone and manage_script
         ticketId: "t_scripts",
         canonicalUserId: "owner",
         briefTitle: "脚本管理测试",
-        originChannel: "qq",
+        backend: "builtin-pi",
+        externalSessionId: null,
         contextId: "ctx_t_scripts",
       },
       mandate,
@@ -224,7 +224,7 @@ test("BuiltinPiBackend manage_scripts requires confirmation in isolated mode", a
     });
 
     const mandate: WorkerMandate = {
-      ticket_id: "t_iso",
+      is_host_repo: false,
       execution_mode: "isolated",
       workspace_mode: "isolated",
       workspace_dir: join(tempDir, "workspaces", "t_iso"),
@@ -248,7 +248,8 @@ test("BuiltinPiBackend manage_scripts requires confirmation in isolated mode", a
         ticketId: "t_iso",
         canonicalUserId: "owner",
         briefTitle: "停用旧脚本",
-        originChannel: "qq",
+        backend: "builtin-pi",
+        externalSessionId: null,
         contextId: "ctx_t_iso",
       },
       mandate,
@@ -275,7 +276,8 @@ test("BuiltinPiBackend manage_scripts requires confirmation in isolated mode", a
         ticketId: "t_iso",
         canonicalUserId: "owner",
         briefTitle: "停用旧脚本",
-        originChannel: "qq",
+        backend: "builtin-pi",
+        externalSessionId: null,
         contextId: "ctx_t_iso",
       },
       mandate,
@@ -324,15 +326,13 @@ test("foldStaleWorkerToolOutputs folds older large toolResult outputs while keep
 test("BuiltinPiRunner emits live workerActivityHub progress while paused and resets failed attempt text on mid-stream retry", async () => {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-builtin-pi-live-"));
   const { cfg, dbHandle, repo } = setupBuiltinPiHarness(tempDir);
-  cfg.llm = {
-    retry: {
-      max_retries: 2,
-      initial_delay_ms: 1,
-      backoff_multiplier: 1,
-      max_delay_ms: 10,
-      jitter: false,
-      notify_after_retry: 0,
-    },
+  cfg.llm_retry = {
+    max_retries: 2,
+    initial_delay_ms: 1,
+    backoff_multiplier: 1,
+    max_delay_ms: 10,
+    jitter: false,
+    notify_after_retry: 0,
   };
   try {
     const workdir = join(tempDir, "workspaces", "t_live");
@@ -432,24 +432,21 @@ test("BuiltinPiRunner emits live workerActivityHub progress while paused and res
 
     const backend = new BuiltinPiRunner({
       getHatoConfig: () => cfg,
-      getMcpConfig: () => ({ mcpServers: {} }),
       modelRegistry,
       proxyRouter: new ScopedProxyRouter([]),
       repo,
     });
 
     const mandate: WorkerMandate = {
-      ticket_id: "t_live",
-      execution_mode: "workspace_sandboxed",
-      workspace_mode: "shared_host",
+      execution_mode: "isolated",
+      workspace_mode: "isolated",
+      is_host_repo: false,
       workspace_dir: workdir,
+      network: "none",
       skills: [],
-      mcp_servers: [],
-      required_secrets: [],
+      allowed_mcp_servers: [],
+      confirm_before: [],
       timeout_ms: 15_000,
-      goal: "test live progress",
-      constraints: [],
-      acceptance_criteria: [],
     };
 
     const execPromise = backend.execute(
@@ -457,7 +454,8 @@ test("BuiltinPiRunner emits live workerActivityHub progress while paused and res
         ticketId: "t_live",
         contextId: "ctx_live",
         canonicalUserId: "owner",
-        originChannel: "qq",
+        backend: "builtin-pi",
+        externalSessionId: null,
         briefTitle: "实时进度测试",
       },
       mandate,

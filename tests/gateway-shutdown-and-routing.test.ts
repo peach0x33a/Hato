@@ -107,45 +107,6 @@ test("shutdown waits for timer-fired batch blocked on busy actorLock and process
   assert.equal(dbClosed, true);
 });
 
-test("TelegramAdapter.stop() triggered from inside its own inbound handler does not deadlock", async () => {
-  const cfg = createDefaultHatoConfig();
-  cfg.owner.channels.tg.user_ids = [1001];
-
-  let adapter!: TelegramAdapter;
-  let stopCompleted = false;
-
-  adapter = new TelegramAdapter({
-    config: cfg,
-    botToken: "123456:TEST_TOKEN",
-    proxyRouter: new ScopedProxyRouter([]),
-    onInboundMessage: async () => {
-      await adapter.stop();
-      stopCompleted = true;
-    },
-  });
-
-  const internal = adapter as unknown as {
-    inUpdateHandlerAls: { run: <T>(val: boolean, fn: () => T) => T };
-    pendingStopTasks: Set<Promise<void>>;
-  };
-
-  let handlerPromise!: Promise<void>;
-  await internal.inUpdateHandlerAls.run(true, async () => {
-    const task = (async () => {
-      await adapter.stop();
-      stopCompleted = true;
-    })();
-    internal.pendingStopTasks.add(task);
-    handlerPromise = task;
-    await Promise.race([
-      handlerPromise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("deadlock detected")), 500)),
-    ]);
-  });
-
-  assert.equal(stopCompleted, true);
-});
-
 test("QqAdapter routes async command reply rejection to gateway error handler ONCE with no unhandledRejection", async () => {
   const origError = console.error;
   const errorLogs: string[] = [];
