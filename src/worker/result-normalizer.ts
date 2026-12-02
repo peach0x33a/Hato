@@ -37,6 +37,8 @@ const IGNORED_ARTIFACT_NAMES = new Set([
   "_hato_stream.jsonl",
 ]);
 const IGNORED_ARTIFACT_EXTENSIONS = new Set([".jsonl", ".log", ".tmp", ".bak"]);
+// Linux kernels assign inode mtimes from CLOCK_REALTIME_COARSE (typically 1-10ms behind Date.now()).
+const FS_MTIME_COARSE_SLOP_MS = 25;
 
 /**
  * Snapshot regular files in an isolated workspace before worker execution
@@ -452,20 +454,23 @@ function inspectExplicitResultFiles(
   timedOut = false,
 ): ExplicitResultInspection {
   const safeTicketId = ticketId.replace(/[^A-Za-z0-9._-]+/g, "_");
-  const candidates: Array<{ path: string; isShared: boolean }> = [];
+  const candidates: Array<{ path: string; isShared: boolean; isEpochScoped: boolean }> = [];
   if (runEpoch !== undefined) {
     candidates.push({
       path: join(workspaceDir, `_hato_result.${safeTicketId}.${runEpoch}.json`),
       isShared: false,
+      isEpochScoped: true,
     });
   }
   candidates.push({
     path: join(workspaceDir, `_hato_result.${safeTicketId}.json`),
     isShared: false,
+    isEpochScoped: false,
   });
   candidates.push({
     path: join(workspaceDir, "_hato_result.json"),
     isShared: true,
+    isEpochScoped: false,
   });
 
   let parsedResult: ParsedStructuredWorkerResult | null = null;
@@ -476,7 +481,7 @@ function inspectExplicitResultFiles(
   const partialSensitiveArtifacts: WorkerResult["artifacts"] = [];
   const partialTruncatedArtifacts: WorkerResult["artifacts"] = [];
 
-  for (const { path, isShared } of candidates) {
+  for (const { path, isShared, isEpochScoped } of candidates) {
     let lstat: Stats;
     try {
       lstat = lstatSync(path);
@@ -507,11 +512,13 @@ function inspectExplicitResultFiles(
       }
     }
 
-    const freshnessMtimeMs = lstat.isSymbolicLink()
-      ? Math.max(lstat.mtimeMs, statError ? 0 : st.mtimeMs)
-      : st.mtimeMs;
-    if (runEpoch !== undefined && freshnessMtimeMs < runEpoch) {
-      continue;
+    if (!isEpochScoped && runEpoch !== undefined) {
+      const freshnessMtimeMs = lstat.isSymbolicLink()
+        ? Math.max(lstat.mtimeMs, statError ? 0 : st.mtimeMs)
+        : st.mtimeMs;
+      if (freshnessMtimeMs + FS_MTIME_COARSE_SLOP_MS < runEpoch) {
+        continue;
+      }
     }
 
     let rawText = "";

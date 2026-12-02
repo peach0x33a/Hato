@@ -140,6 +140,106 @@ describe("review fixes regressions", () => {
     }
   });
 
+  test("result-normalizer tolerates coarse FS mtime skew while ignoring stale manifests and honoring epoch-scoped manifests", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "hato-manifest-coarse-mtime-"));
+    const wsDir = join(tempDir, "ws");
+    mkdirSync(wsDir, { recursive: true });
+    const runEpoch = Date.now();
+
+    try {
+      // 1. Ticket-scoped manifest 4ms older than runEpoch (simulating Linux CLOCK_REALTIME_COARSE skew)
+      const artifact1 = join(wsDir, "out1.txt");
+      writeFileSync(artifact1, "ok1", "utf8");
+      const skewedManifest = join(wsDir, "_hato_result.t_skew.json");
+      writeFileSync(
+        skewedManifest,
+        JSON.stringify({
+          ticket_id: "t_skew",
+          status: "done",
+          narration_hint: "skewed ok",
+          artifacts: [{ path: "out1.txt" }],
+        }),
+        "utf8",
+      );
+      const slightlyOlder = new Date(runEpoch - 4);
+      utimesSync(skewedManifest, slightlyOlder, slightlyOlder);
+
+      const resSkew = normalizeExternalCliResult({
+        ticketId: "t_skew",
+        workspaceDir: wsDir,
+        isHostRepo: false,
+        runEpoch,
+        beforeFilesSnapshot: new Set<string>(["out1.txt"]),
+        finalText: "",
+        stderrText: "",
+        exitCode: 0,
+        signal: null,
+      });
+      expect(resSkew.status).toBe("done");
+      expect(resSkew.artifacts.map((a) => a.filename)).toEqual(["out1.txt"]);
+
+      // 2. Truly stale ticket-scoped manifest (10s older) is still ignored
+      const staleManifest = join(wsDir, "_hato_result.t_stale.json");
+      writeFileSync(
+        staleManifest,
+        JSON.stringify({
+          ticket_id: "t_stale",
+          status: "done",
+          narration_hint: "stale ok",
+          artifacts: [{ path: "out1.txt" }],
+        }),
+        "utf8",
+      );
+      const staleTime = new Date(runEpoch - 10_000);
+      utimesSync(staleManifest, staleTime, staleTime);
+
+      const resStale = normalizeExternalCliResult({
+        ticketId: "t_stale",
+        workspaceDir: wsDir,
+        isHostRepo: false,
+        runEpoch,
+        beforeFilesSnapshot: new Set<string>(["out1.txt"]),
+        finalText: "",
+        stderrText: "boom",
+        exitCode: 1,
+        signal: null,
+      });
+      expect(resStale.status).toBe("failed");
+      expect(resStale.artifacts).toHaveLength(0);
+
+      // 3. Epoch-scoped manifest is still inspected even when its mtime is 5s older than runEpoch
+      const epochManifest = join(wsDir, `_hato_result.t_epoch.${runEpoch}.json`);
+      writeFileSync(
+        epochManifest,
+        JSON.stringify({
+          ticket_id: "t_epoch",
+          status: "done",
+          narration_hint: "epoch ok",
+          artifacts: [{ path: "out1.txt" }],
+        }),
+        "utf8",
+      );
+      const olderEpochTime = new Date(runEpoch - 5_000);
+      utimesSync(epochManifest, olderEpochTime, olderEpochTime);
+
+      const resEpoch = normalizeExternalCliResult({
+        ticketId: "t_epoch",
+        workspaceDir: wsDir,
+        isHostRepo: false,
+        runEpoch,
+        beforeFilesSnapshot: new Set<string>(["out1.txt"]),
+        finalText: "",
+        stderrText: "",
+        exitCode: 0,
+        signal: null,
+      });
+      expect(resEpoch.status).toBe("done");
+      expect(resEpoch.artifacts.map((a) => a.filename)).toEqual(["out1.txt"]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   test("repo.replaceMemoryRecordRemoteRefs preserves endpointKey: null on legacy refs and clears stale vaultId", () => {
     const dbHandle = openDatabase(":memory:");
     const repo = new HatoRepository(dbHandle.db);

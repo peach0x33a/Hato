@@ -239,6 +239,7 @@ test("result-normalizer enforces workspace boundary and ignores stale _hato_resu
     assert.equal(res.ticket_id, "t_curr");
     assert.equal(res.status, "failed");
 
+    const currRunEpoch = Date.now();
     const currPath = join(workspace, "_hato_result.t_curr.json");
     writeFileSync(
       currPath,
@@ -252,7 +253,7 @@ test("result-normalizer enforces workspace boundary and ignores stale _hato_resu
     );
     const resCurr = normalizeExternalCliResult({
       ticketId: "t_curr",
-      runEpoch: Date.now(),
+      runEpoch: currRunEpoch,
       workspaceDir: workspace,
       isHostRepo: false,
       exitCode: 0,
