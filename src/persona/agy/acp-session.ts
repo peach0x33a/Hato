@@ -331,6 +331,7 @@ export class PersonaAcpSession {
   private async applySessionPreferences(
     sessionId: string,
     configOptions: SessionConfigOption[] | undefined,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!this.connection) return;
     const opts = configOptions ?? [];
@@ -344,8 +345,9 @@ export class PersonaAcpSession {
             sessionId,
             configId: modelOpt.id,
             value: this.model,
-          });
+          }, { cancellationSignal: signal, stopWaitingOnCancel: true });
         } catch (err) {
+          signal?.throwIfAborted();
           logWarn("PERSONA", `ACP set model failed: ${summarizeError(err)}`);
         }
       }
@@ -363,15 +365,18 @@ export class PersonaAcpSession {
             sessionId,
             configId: effortOpt.id,
             value: this.effort,
-          });
+          }, { cancellationSignal: signal, stopWaitingOnCancel: true });
         } catch (err) {
+          signal?.throwIfAborted();
           logWarn("PERSONA", `ACP set effort failed: ${summarizeError(err)}`);
         }
       }
     }
   }
 
-  async ensureSession(mcpServers: McpServer[]): Promise<string> {
+  async ensureSession(mcpServers: McpServer[], signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    const cancel = { cancellationSignal: signal, stopWaitingOnCancel: true };
     if (!this.isAlive) {
       this.spawnAndConnect();
     }
@@ -389,7 +394,10 @@ export class PersonaAcpSession {
             clientInfo: { name: "hato-persona", version: "0.1.10" },
             clientCapabilities: {},
           },
-          { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
+          {
+            cancellationSignal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+            stopWaitingOnCancel: true,
+          },
         );
         this.initialized = true;
       } finally {
@@ -407,15 +415,19 @@ export class PersonaAcpSession {
           sessionId: this.persistedSessionId,
           cwd: this.options.workspaceDir,
           mcpServers,
-        });
-        this.activeSessionId = this.persistedSessionId;
+        }, cancel);
+        const sessionId = this.persistedSessionId;
         await this.applySessionPreferences(
-          this.activeSessionId,
+          sessionId,
           loaded.configOptions ?? undefined,
+          signal,
         );
+        signal?.throwIfAborted();
+        this.activeSessionId = sessionId;
         this.options.onSessionId?.(this.activeSessionId);
         return this.activeSessionId;
       } catch (err) {
+        signal?.throwIfAborted();
         logWarn(
           "PERSONA",
           `ACP session/load failed for ${this.persistedSessionId}, creating new session: ${summarizeError(err)}`,
@@ -427,13 +439,15 @@ export class PersonaAcpSession {
     const created = await conn.agent.request(AGENT_METHODS.session_new, {
       cwd: this.options.workspaceDir,
       mcpServers,
-    });
-    this.activeSessionId = created.sessionId;
+    }, cancel);
     this.persistedSessionId = created.sessionId;
     await this.applySessionPreferences(
-      this.activeSessionId,
+      created.sessionId,
       created.configOptions ?? undefined,
+      signal,
     );
+    signal?.throwIfAborted();
+    this.activeSessionId = created.sessionId;
     this.options.onSessionId?.(this.activeSessionId);
     return this.activeSessionId;
   }

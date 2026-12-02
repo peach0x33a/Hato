@@ -448,6 +448,7 @@ export function ChatPanel({
     try {
       let replyText = "";
       let handledAsChat = false;
+      let cancelled = false;
       const localUserId = `local-slash-user-${Date.now()}`;
       const localAssistantId = `local-slash-assistant-${Date.now()}`;
       const ensureChatBubblesInserted = () => {
@@ -508,10 +509,17 @@ export function ChatPanel({
                 : m,
             ),
           );
+        } else if (evt.type === "aborted") {
+          cancelled = true;
         } else if (evt.type === "error") {
           throw new Error(evt.message);
         }
       });
+
+      if (cancelled) {
+        onToast({ title: "指令已取消", status: "info" });
+        return;
+      }
 
       const lower = cmd.toLowerCase();
       if (handledAsChat) {

@@ -1557,7 +1557,8 @@ export const api = {
     if (payload.turnId) {
       extraHeaders["X-Hato-Turn-Id"] = payload.turnId;
     }
-    await consumeSseStream(
+    let terminal = false;
+    await consumeSseStream<ChatSseEvent>(
       "/api/chat/send",
       {
         method: "POST",
@@ -1565,8 +1566,14 @@ export const api = {
         body: JSON.stringify(payload),
         signal,
       },
-      onEvent,
+      (event) => {
+        if (event.type === "done" || event.type === "error" || event.type === "aborted") {
+          terminal = true;
+        }
+        onEvent(event);
+      },
     );
+    if (!terminal) throw new Error("聊天连接提前关闭，回复可能未完成。");
   },
   async stopChatTurn(
     turnId: string,
@@ -1817,25 +1824,34 @@ async function consumeSseStream<T>(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf("\n\n")) >= 0) {
-      const chunk = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      for (const line of chunk.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr) continue;
-        try {
-          onEvent(JSON.parse(jsonStr) as T);
-        } catch {
-          // ignore malformed event chunk
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const chunk = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        for (const line of chunk.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr) continue;
+          let event: T;
+          try {
+            event = JSON.parse(jsonStr) as T;
+          } catch {
+            continue;
+          }
+          onEvent(event);
         }
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
 }

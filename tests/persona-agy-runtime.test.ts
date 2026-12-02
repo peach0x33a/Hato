@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -50,24 +50,23 @@ afterEach(() => {
 function makeBatch(text: string, id = "m1"): InboundBatch {
   const msg: InboundMessage = {
     canonicalUserId: "owner",
-    originChannel: "tg",
-    originPlatformUserId: "12345",
+    channel: "tg",
+    platformUserId: "12345",
     platformMsgId: id,
     text,
     attachments: [],
-    receivedAt: Date.now(),
+    timestampMs: Date.now(),
   };
   return {
     canonicalUserId: "owner",
     originChannel: "tg",
     originPlatformUserId: "12345",
     platformMsgIds: [id],
-    messages: [msg],
+    firstTimestampMs: msg.timestampMs,
     combinedText: text,
     attachments: [],
-    receivedAt: Date.now(),
     latestPlatformMsgId: id,
-    lastTimestampMs: msg.receivedAt,
+    lastTimestampMs: msg.timestampMs,
   };
 }
 
@@ -79,7 +78,7 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
     base.owner.channels.qq.open_ids = [];
     base.web = {
       ...base.web,
-      console: { enabled: true, host: "127.0.0.1", port: 3210, auth: "token", token_env: "HATO_WEB_TOKEN" },
+      console: { enabled: true, host: "127.0.0.1", port: 3210, auth_token_env: "HATO_WEB_TOKEN" },
     };
     expect(() => assertAgyPersonaCompliance(base)).not.toThrow();
 
@@ -200,7 +199,7 @@ describe("AgyPersonaRuntime end-to-end with mock ACP agent", () => {
       scriptPath,
       `
 import { createInterface } from "node:readline";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { Client } from ${JSON.stringify(sdkClientPath)};
 import { StreamableHTTPClientTransport } from ${JSON.stringify(sdkHttpPath)};
 
@@ -244,6 +243,10 @@ rl.on("line", async (line) => {
     return;
   }
   if (msg.method === "session/new") {
+    if (existsSync(seenPromptsPath + ".hold-init")) {
+      writeFileSync(seenPromptsPath + ".in-init", "");
+      while (existsSync(seenPromptsPath + ".hold-init")) await Bun.sleep(5);
+    }
     mcpSpec = msg.params?.mcpServers?.[0] ?? null;
     const sid = "mock_sess_" + (++sessionCounter);
     send({
@@ -316,6 +319,12 @@ rl.on("line", async (line) => {
       return;
     }
 
+    if (text.includes("WAIT_FOR_STEER")) {
+      writeFileSync(seenPromptsPath + ".in-prompt", "");
+      while (!existsSync(seenPromptsPath + ".finish-prompt")) await Bun.sleep(5);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (text.includes("STEER_FIRST")) {
       await new Promise((r) => setTimeout(r, 120));
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -346,7 +355,7 @@ rl.on("line", async (line) => {
     return scriptPath;
   }
 
-  test("handles multi-bubble reply, no_reply, steer, cancel+#1916 backfill, resetSession, and compaction fallback", async () => {
+  function makeRuntime(steerDebounceMs?: number) {
     const tempDir = makeTempDir();
     const hatoTomlPath = join(tempDir, "hato.toml");
     const modelsTomlPath = join(tempDir, "models.toml");
@@ -360,7 +369,7 @@ rl.on("line", async (line) => {
       agy: {
         command: "bun",
         model: "gemini-4-hydrogen-low",
-        steer_debounce_ms: 0,
+        steer_debounce_ms: steerDebounceMs,
       },
     };
     writeHatoConfig(hatoTomlPath, cfg, { backup: false });
@@ -410,6 +419,71 @@ hindsight_llm = "faux-provider/faux-persona-1"
       },
     );
 
+    return {
+      runtime, repo, seenPromptsPath,
+      async close() {
+        await runtime.dispose();
+        await browserRuntime.dispose();
+        dbHandle.close();
+      },
+    };
+  }
+
+  async function waitForFile(path: string): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for mock ACP handshake");
+      await Bun.sleep(5);
+    }
+  }
+
+  test("AgyPersonaRuntime delivers and persists a steer queued just before the active prompt finishes", async () => {
+    const { runtime, repo, seenPromptsPath, close } = makeRuntime();
+    try {
+      const turn = runtime.handleUserBatch(makeBatch("WAIT_FOR_STEER", "first"));
+      await waitForFile(seenPromptsPath + ".in-prompt");
+      const message: InboundMessage = {
+        canonicalUserId: "owner", channel: "tg", platformUserId: "12345", platformMsgId: "follow-up",
+        text: "STEER_SECOND", attachments: [], timestampMs: Date.now(),
+      };
+      // Media is handed back to the gateway for a full, multimodal turn.
+      const imageMessage: InboundMessage = {
+        ...message, platformMsgId: "image", text: "see image", attachments: [{ kind: "image", filename: "photo.png" }],
+      };
+      expect(runtime.handleIncomingDuringActiveTurn(imageMessage).action).toBe("none");
+      expect(runtime.handleIncomingDuringActiveTurn(message).action).toBe("steered");
+      writeFileSync(seenPromptsPath + ".finish-prompt", "");
+      expect((await turn).bubbles).toEqual(["收到插话"]);
+      const seen: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      expect(seen.filter((entry) => entry === message.text)).toHaveLength(1);
+      expect(repo.listRecentMessages("owner").filter((entry) => entry.platformMsgId === message.platformMsgId)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("AgyPersonaRuntime sends zero prompts when stopped during session initialization", async () => {
+    const { runtime, seenPromptsPath, close } = makeRuntime();
+    const controller = new AbortController();
+    try {
+      writeFileSync(seenPromptsPath + ".hold-init", "");
+      const turn = runtime.handleUserBatch(makeBatch("cancel before ready"), [], { signal: controller.signal });
+      await waitForFile(seenPromptsPath + ".in-init");
+      controller.abort();
+      expect((await turn).abortedByStop).toBe(true);
+      rmSync(seenPromptsPath + ".hold-init");
+      const next = await runtime.handleUserBatch(makeBatch("next turn", "next"));
+      expect(next.bubbles).toEqual(["第一条", "第二条"]);
+      const seen: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toStartWith("next turn");
+    } finally {
+      await close();
+    }
+  });
+
+  test("handles multi-bubble reply, no_reply, steer, cancel+#1916 backfill, resetSession, and compaction fallback", async () => {
+    const { runtime, repo, seenPromptsPath, close } = makeRuntime(0);
     try {
       // 1. Multi-bubble reply & raw text NOT proxied
       const streamed1: string[] = [];
@@ -446,12 +520,12 @@ hindsight_llm = "faux-provider/faux-persona-1"
       await new Promise((r) => setTimeout(r, 40));
       const interruptRes = runtime.handleIncomingDuringActiveTurn({
         canonicalUserId: "owner",
-        originChannel: "tg",
-        originPlatformUserId: "12345",
+        channel: "tg",
+        platformUserId: "12345",
         platformMsgId: "m3b",
         text: "STEER_SECOND",
         attachments: [],
-        receivedAt: Date.now(),
+        timestampMs: Date.now(),
       });
       expect(interruptRes.action).toBe("steered");
       await turn3Promise;
@@ -467,12 +541,12 @@ hindsight_llm = "faux-provider/faux-persona-1"
       await new Promise((r) => setTimeout(r, 100));
       const stopRes = runtime.handleIncomingDuringActiveTurn({
         canonicalUserId: "owner",
-        originChannel: "tg",
-        originPlatformUserId: "12345",
+        channel: "tg",
+        platformUserId: "12345",
         platformMsgId: "m4b",
         text: "停下",
         attachments: [],
-        receivedAt: Date.now(),
+        timestampMs: Date.now(),
       });
       expect(stopRes.action).toBe("aborted");
       const out4 = await turn4Promise;
@@ -500,10 +574,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
       });
       expect(summary).toBe("prev-summary-ok");
     } finally {
-      delete process.env.MOCK_ACP_SEEN_PATH;
-      await runtime.dispose();
-      await browserRuntime.dispose();
-      dbHandle.close();
+      await close();
     }
   });
 

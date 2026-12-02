@@ -48,6 +48,8 @@ interface ActiveAgyTurn {
   sentBubbles: string[];
   noReplyCalled: boolean;
   toolCalls: string[];
+  initialization: AbortController;
+  promptStarted: boolean;
   steerDebounceTimer: ReturnType<typeof setTimeout> | null;
   pendingSteerMessages: InboundMessage[];
   inFlightSteerPromises: Promise<AcpPromptOutcome>[];
@@ -322,33 +324,41 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       return { action: "aborted" };
     }
 
-    // Native steer: debounce and send a concurrent session/prompt
-    turn.pendingSteerMessages.push(msg);
-    if (turn.steerDebounceTimer) {
-      clearTimeout(turn.steerDebounceTimer);
+    if (turn.abortedByStop || !msg.text.trim() || msg.attachments.length || msg.images?.length) {
+      // Let the gateway queue a full turn for media, or when this turn is closing.
+      return { action: "none" };
     }
-    const debounceMs = resolvePersonaLoopConfig(this.hatoConfig).agy.steerDebounceMs;
-    const flushSteer = () => {
-      turn.steerDebounceTimer = null;
-      const queued = turn.pendingSteerMessages.splice(0);
-      if (queued.length === 0 || turn.abortedByStop) return;
-      const combined = queued.map((m) => m.text).filter(Boolean).join("\n");
-      if (!combined.trim()) return;
-      const loopCfg = resolvePersonaLoopConfig(this.hatoConfig);
-      const steerPromise = this.acpSession.sendPrompt([{ type: "text", text: combined }], {
-        silentTimeoutMs: loopCfg.agy.silentTimeoutMs,
-      });
-      turn.inFlightSteerPromises.push(steerPromise);
-    };
 
+    turn.lastUserCreatedAt = Math.max(msg.timestampMs, Date.now(), turn.lastUserCreatedAt + 1);
+    this.repo.appendRawMessage({
+      canonicalUserId: msg.canonicalUserId,
+      channel: msg.channel,
+      platformMsgId: msg.platformMsgId,
+      replyToId: msg.replyToPlatformMsgId ?? null,
+      role: "user",
+      content: msg.text,
+      attachments: msg.attachments,
+      createdAt: turn.lastUserCreatedAt,
+    });
+    turn.pendingSteerMessages.push(msg);
+    if (turn.steerDebounceTimer) clearTimeout(turn.steerDebounceTimer);
+    const debounceMs = resolvePersonaLoopConfig(this.hatoConfig).agy.steerDebounceMs;
     if (debounceMs <= 0) {
-      flushSteer();
+      this.flushSteer(turn);
     } else {
-      turn.steerDebounceTimer = setTimeout(flushSteer, debounceMs);
+      turn.steerDebounceTimer = setTimeout(() => this.flushSteer(turn), debounceMs);
       turn.steerDebounceTimer.unref();
     }
-
     return { action: "steered", shouldSendAck: false };
+  }
+
+  private flushSteer(turn: ActiveAgyTurn): void {
+    if (turn.steerDebounceTimer) clearTimeout(turn.steerDebounceTimer);
+    turn.steerDebounceTimer = null;
+    if (!turn.promptStarted || turn.abortedByStop || !turn.pendingSteerMessages.length) return;
+    const text = turn.pendingSteerMessages.splice(0).map((msg) => msg.text).join("\n");
+    const { silentTimeoutMs } = resolvePersonaLoopConfig(this.hatoConfig).agy;
+    turn.inFlightSteerPromises.push(this.acpSession.sendPrompt([{ type: "text", text }], { silentTimeoutMs }));
   }
 
   abortActiveTurn(canonicalUserId?: string): boolean {
@@ -358,6 +368,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       return false;
     }
     turn.abortedByStop = true;
+    turn.initialization.abort();
     if (turn.steerDebounceTimer) {
       clearTimeout(turn.steerDebounceTimer);
       turn.steerDebounceTimer = null;
@@ -433,6 +444,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       sentBubbles: [],
       noReplyCalled: false,
       toolCalls: [],
+      initialization: new AbortController(),
+      promptStarted: false,
       steerDebounceTimer: null,
       pendingSteerMessages: [],
       inFlightSteerPromises: [],
@@ -449,7 +462,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     };
     if (options?.signal) {
       if (options.signal.aborted) {
-        turnState.abortedByStop = true;
+        this.abortActiveTurn(canonicalUserId);
       } else {
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
@@ -483,16 +496,27 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       },
     });
 
-    let outcome: AcpPromptOutcome;
+    let outcome: AcpPromptOutcome | undefined;
     try {
-      await this.acpSession.ensureSession([this.mcpServer.getAcpMcpServerSpec()]);
-      outcome = await this.acpSession.sendPrompt(blocks, {
-        silentTimeoutMs: loopCfg.agy.silentTimeoutMs,
-      });
-      while (turnState.inFlightSteerPromises.length > 0) {
-        const nextSteer = turnState.inFlightSteerPromises.shift()!;
-        outcome = await nextSteer;
+      const signal = turnState.initialization.signal;
+      if (!signal.aborted) {
+        await this.acpSession.ensureSession([this.mcpServer.getAcpMcpServerSpec()], signal);
       }
+      if (!signal.aborted) {
+        turnState.promptStarted = true;
+        const first = this.acpSession.sendPrompt(blocks, { silentTimeoutMs: loopCfg.agy.silentTimeoutMs });
+        if (!turnState.steerDebounceTimer) this.flushSteer(turnState);
+        outcome = await first;
+        // A reply can finish inside the debounce window. Drain all accepted input
+        // before releasing the turn, including input arriving during a prior steer.
+        this.flushSteer(turnState);
+        while (turnState.inFlightSteerPromises.length) {
+          outcome = await turnState.inFlightSteerPromises.shift()!;
+          this.flushSteer(turnState);
+        }
+      }
+    } catch (err) {
+      if (!turnState.abortedByStop) throw err;
     } finally {
       if (turnState.steerDebounceTimer) {
         clearTimeout(turnState.steerDebounceTimer);
@@ -509,14 +533,14 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     const latencyMs = Math.max(1, Math.round(performance.now() - turnStartPerf));
     const usage: Usage = {
       ...emptyPiUsage(),
-      input: outcome.usage.inputTokens,
-      output: outcome.usage.outputTokens,
-      cacheRead: outcome.usage.cachedReadTokens,
-      cacheWrite: outcome.usage.cachedWriteTokens,
-      totalTokens: outcome.usage.totalTokens,
+      input: outcome?.usage.inputTokens ?? 0,
+      output: outcome?.usage.outputTokens ?? 0,
+      cacheRead: outcome?.usage.cachedReadTokens ?? 0,
+      cacheWrite: outcome?.usage.cachedWriteTokens ?? 0,
+      totalTokens: outcome?.usage.totalTokens ?? 0,
     };
 
-    if (outcome.timedOut || outcome.error) {
+    if (outcome && (outcome.timedOut || outcome.error)) {
       persistInterruptedTurn(
         { repo: this.repo, hatoConfig: this.hatoConfig },
         {
@@ -535,7 +559,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       throw new Error(outcome.error ?? "agy acp silent timeout");
     }
 
-    if (turnState.abortedByStop || outcome.stopReason === "cancelled") {
+    if (!outcome || turnState.abortedByStop || outcome.stopReason === "cancelled") {
       return {
         rawText: "",
         bubbles: [],
