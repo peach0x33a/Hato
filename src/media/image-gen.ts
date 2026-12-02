@@ -13,6 +13,7 @@ export interface OpenAiImageGenParams {
   filename?: string;
   referenceImagePaths?: string[];
   workspaceDir: string;
+  resolveOutputPath?: (path: string) => string;
   providerSlug: string;
   baseUrl: string;
   apiKey: string;
@@ -320,7 +321,8 @@ export async function generateOpenAiImage(
         items.length === 1
           ? baseRel
           : baseRel.replace(/(\.[a-zA-Z0-9]+)?$/, (_m, ext) => `_${i + 1}${ext || ".png"}`);
-      const absPath = resolveWorkspaceImagePath(params.workspaceDir, relName);
+      const candidate = resolveWorkspaceImagePath(params.workspaceDir, relName);
+      const absPath = params.resolveOutputPath ? params.resolveOutputPath(candidate) : candidate;
       mkdirSync(dirname(absPath), { recursive: true });
       writeFileSync(absPath, buf);
 

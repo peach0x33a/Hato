@@ -4,6 +4,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { Type } from "@sinclair/typebox";
+import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
 import { convertBufferToModelImage } from "../gateway/media.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import {
@@ -18,7 +19,7 @@ import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import { parseWorkerMandate } from "../dispatch/schema.js";
 import type { MemoryRecallItem, MemoryStore } from "../memory/store.js";
-import { resolveAuthorizedWorkspacePath } from "../worker/result-normalizer.js";
+import { resolveAuthorizedWorkspacePath } from "../utils/workspace-path.js";
 import { loadZoneSkills, readSkillContent } from "../skills/loader.js";
 import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
 import {
@@ -39,26 +40,9 @@ import { wrapExternalFetchText } from "./context.js";
 import { runWebFetch } from "./web-fetch.js";
 import { runTavilySearch } from "./web-search.js";
 
-const MAX_ARTIFACT_READ_BYTES = 20 * 1024 * 1024;
+export { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
 
-/**
- * Returns true if the target path (or its resolved symlink target) refers to a `.env` / `.env.*` file.
- */
-export function isSensitiveEnvFilePath(filePath: string): boolean {
-  const normalized = resolve(filePath);
-  const candidates = [normalized];
-  try {
-    if (existsSync(normalized)) {
-      candidates.push(realpathSync(normalized));
-    }
-  } catch {
-    // ignore realpath errors
-  }
-  return candidates.some((candidate) => {
-    const name = basename(candidate).toLowerCase();
-    return name === ".env" || name.startsWith(".env.");
-  });
-}
+const MAX_ARTIFACT_READ_BYTES = 20 * 1024 * 1024;
 
 const CalcParams = obj({
   expression: str({

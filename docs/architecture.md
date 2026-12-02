@@ -582,7 +582,7 @@ Hato 在业务层定义统一的 `MemoryStore` 接口，支持 **MemoryEcho（�
 ### 8.3 工作区清理与常驻脚本生命周期
 * **工作区清理策略（已实现）：**
   * 宿主机对应的隔离工作目录 `data/workspaces/t_<id>` 在工单创建时记录 `workspace_expires_at`（默认 14 天）；由 `src/dispatch/workspace-gc.ts` (`cleanupExpiredWorkspaces`) 在启动时及每 6 小时周期清理过期且非活跃的隔离目录（跳过 `host_repo` 与活跃工单）。
-  * *注：`[worker.sandbox]` Docker 容器沙箱（`hato-sandbox:latest` / `hato-jobs`）目前仅保留配置项，尚未接入容器执行器，`builtin-pi` 当前以进程内工作区隔离（`isolated` / `vm_unrestricted`）运行。*
+  * *注：`[worker.sandbox]` Docker 容器沙箱（`hato-sandbox:latest` / `hato-jobs`）目前仅保留配置项，尚未接入容器执行器，`builtin-pi` 的 `isolated` 模式以受限文件工具访问工单工作区，不提供宿主 Shell 或新脚本注册。`vm_unrestricted` 模式显式授权宿主命令和脚本注册。*
 * **常驻脚本与运行记录（已实现）：**
   * 由 `builtin-pi` 通过 `register_script` 将已验证的脚本登记进 `script_registry`，由 `src/dispatch/script-scheduler.ts` (`ScriptScheduler`) 每 60 秒按标准 5 段 Cron 表达式（支持用户时区）巡检并执行（支持 `.py` / `.sh` / `.ts` / `.js` / 可执行文件）。
   * 每次执行结果写入 `job_runs`；当脚本有标准输出或退出码非 0 时自动向 `notify_channel` 推送通知，连续失败 5 次自动停用（`enabled = false`）。

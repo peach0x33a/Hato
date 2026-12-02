@@ -800,7 +800,7 @@ hindsight_llm = "faux-provider/faux-worker-1"
         `
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 import { ModelRegistry } from ${JSON.stringify(join(repoRoot, "src/config/models.ts"))};
 import { ScopedProxyRouter } from ${JSON.stringify(join(repoRoot, "src/config/proxy.ts"))};
 import { writeHatoConfig } from ${JSON.stringify(join(repoRoot, "src/config/store.ts"))};
@@ -1187,19 +1187,6 @@ describe("Sensitive Artifact Handling", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
-
-  test("src/main.ts sensitive artifact confirmation copy uses generic '敏感文件' with filename and target channel", () => {
-    const mainSrc = readFileSync(resolve(process.cwd(), "src/main.ts"), "utf8");
-    const confirmIdx = mainSrc.indexOf("kind: \"send_env_file\"");
-    expect(confirmIdx).toBeGreaterThan(-1);
-    const workerConfirmIdx = mainSrc.indexOf("briefTitle: `确认发送敏感文件: ${sensitive.filename}`");
-    expect(workerConfirmIdx).toBeGreaterThan(-1);
-    const block = mainSrc.slice(workerConfirmIdx, workerConfirmIdx + 360);
-    expect(block).toContain("等待主人确认外发敏感文件");
-    expect(block).toContain("${sensitive.filename}");
-    expect(block).toContain("${outbound.channel.toUpperCase()}");
-    expect(block).not.toContain(".env 文件");
   });
 
   test("output limit (max_tokens / max_turn_requests) preserves sensitive:true on normal-named artifacts for both complete and truncated JSON", () => {

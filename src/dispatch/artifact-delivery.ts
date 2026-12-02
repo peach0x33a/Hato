@@ -2,6 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { convertBufferToModelImage } from "../gateway/media.js";
+import type { ConfirmationService } from "../gateway/confirmation.js";
+import type { ChannelAdapter } from "../gateway/types.js";
+import { logWarn, summarizeError } from "../utils/logger.js";
+import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
 import type { ResultArtifact } from "./schema.js";
 
 const IMAGE_ARTIFACT_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -117,4 +121,40 @@ export function filterPendingAutoArtifacts(params: {
     return [...params.autoDelivered];
   }
   return params.autoDelivered.filter((artifact) => !params.sentPaths.has(resolve(artifact.path)));
+}
+
+export async function deliverTicketFiles(params: {
+  ticketId: string;
+  canonicalUserId: string;
+  outbound: { channel: "tg" | "qq"; targetId: string; adapter: Pick<ChannelAdapter, "sendFile"> };
+  artifacts: readonly ResultArtifact[];
+  confirmationService: Pick<ConfirmationService, "requestConfirm">;
+}): Promise<void> {
+  const { ticketId, canonicalUserId, outbound, artifacts, confirmationService } = params;
+  const channelLabel = outbound.channel.toUpperCase();
+  for (const artifact of artifacts) {
+    try {
+      if (artifact.sensitive || isSensitiveEnvFilePath(artifact.path) || isSensitiveEnvFilePath(artifact.filename)) {
+        await confirmationService.requestConfirm({
+          canonicalUserId,
+          channel: outbound.channel,
+          kind: "send_env_file",
+          briefTitle: `确认发送敏感文件: ${artifact.filename}`,
+          progressNote: "等待主人确认外发敏感文件",
+          promptText: `工单 ${ticketId} 产出敏感文件 ${artifact.filename}（${artifact.path}，目标通道：${channelLabel}）。请确认是否允许发送该敏感文件。`,
+          payload: {
+            kind: "send_env_file",
+            channel: outbound.channel,
+            strictChannel: true,
+            targetId: outbound.targetId,
+            path: artifact.path,
+          },
+        });
+      } else {
+        await outbound.adapter.sendFile?.(outbound.targetId, artifact.path, artifact.filename);
+      }
+    } catch (err) {
+      logWarn(channelLabel, `failed to deliver artifact ${artifact.filename}: ${summarizeError(err)}`);
+    }
+  }
 }

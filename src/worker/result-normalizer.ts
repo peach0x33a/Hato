@@ -4,14 +4,16 @@ import {
   lstatSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   statSync,
   type Stats,
 } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { WorkerResultSchema, type WorkerResult } from "../dispatch/schema.js";
-import { isSensitiveEnvFilePath } from "../persona/tools.js";
+import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
+import { resolveAuthorizedWorkspacePath } from "../utils/workspace-path.js";
+
+export { resolveAuthorizedWorkspacePath } from "../utils/workspace-path.js";
 
 export interface NormalizeExternalCliResultParams {
   ticketId: string;
@@ -375,40 +377,6 @@ export function looksLikeNeedsInputQuestion(text: string): boolean {
   }
   if (clean.length > 1200) return false;
   return true;
-}
-
-/**
- * Resolve `rawPath` inside `workspaceDir` and verify (via `realpathSync` when present)
- * that it does not escape the authorized workspace via `..`, absolute paths, or symlinks.
- */
-export function resolveAuthorizedWorkspacePath(
-  rawPath: string,
-  workspaceDir: string,
-): string | null {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return null;
-  const workspaceResolved = resolve(workspaceDir);
-  const candidate = resolve(workspaceResolved, trimmed);
-  try {
-    const workspaceReal = existsSync(workspaceResolved)
-      ? realpathSync(workspaceResolved)
-      : workspaceResolved;
-    if (existsSync(candidate)) {
-      const targetReal = realpathSync(candidate);
-      const rel = relative(workspaceReal, targetReal);
-      if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-        return null;
-      }
-      return targetReal;
-    }
-    const rel = relative(workspaceResolved, candidate);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-      return null;
-    }
-    return candidate;
-  } catch {
-    return null;
-  }
 }
 
 function canAcceptStructuredResult(params: {

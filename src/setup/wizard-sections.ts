@@ -2008,7 +2008,7 @@ export async function promptFullWorkerAndUpdatesStep(baseConfig: HatoConfig): Pr
       message: "工作区隔离模式 (worker.execution_mode)",
       initialValue: resolveWorkerExecutionMode(baseConfig),
       options: [
-        { value: "isolated", label: "isolated（隔离临时工作区，安全推荐）" },
+        { value: "isolated", label: "isolated（内置 Worker 仅使用工作区工具，禁用宿主 Shell 和脚本注册）" },
         { value: "vm_unrestricted", label: "vm_unrestricted（直接操作指定目录，无隔离）" },
       ],
     }),

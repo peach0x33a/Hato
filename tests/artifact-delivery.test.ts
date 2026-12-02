@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  deliverTicketFiles,
   filterPendingAutoArtifacts,
   formatTicketArtifactPromptHint,
   loadArtifactImagesForModel,
   partitionTicketArtifacts,
 } from "../src/dispatch/artifact-delivery.js";
+import { EventBus, type BusEvent } from "../src/bus/actor-bus.js";
+import { openDatabase } from "../src/db/client.js";
+import { HatoRepository } from "../src/db/repo.js";
+import { ConfirmationService } from "../src/gateway/confirmation.js";
 import type { ResultArtifact } from "../src/dispatch/schema.js";
 import { normalizeExternalCliResult } from "../src/worker/result-normalizer.js";
 
@@ -70,6 +75,41 @@ describe("artifact-delivery", () => {
 
     expect(partition.autoDelivered).toEqual([]);
     expect(partition.onDemand).toEqual([photoArtifact]);
+  });
+
+  test("sensitive delivery names the file and channel and waits for owner approval", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const repo = new HatoRepository(db.db);
+      const bus = new EventBus();
+      const confirmations: Array<Extract<BusEvent, { type: "ticket_confirm_required" }>> = [];
+      bus.on("ticket_confirm_required", event => { confirmations.push(event); });
+      const confirmationService = new ConfirmationService({ repo, bus });
+      const sent: string[] = [];
+      const outbound = {
+        channel: "qq" as const,
+        targetId: "owner-target",
+        adapter: { sendFile: async (_target: string, path: string) => { sent.push(path); } },
+      };
+      confirmationService.registerHandler<{ path: string; targetId: string }>("send_env_file", async (_uid, file) => {
+        await outbound.adapter.sendFile(file.targetId, file.path);
+        return { ok: true, message: "sent" };
+      });
+      await deliverTicketFiles({
+        ticketId: "original", canonicalUserId: "owner", outbound, confirmationService,
+        artifacts: [{ ...docArtifact, sensitive: true }],
+      });
+      expect(sent).toEqual([]);
+      expect(confirmations).toHaveLength(1);
+      const [event] = confirmations;
+      expect(event!.originChannel).toBe("qq");
+      expect(event!.promptText).toContain(docArtifact.filename);
+      expect(event!.promptText).toContain("QQ");
+      await confirmationService.handleConfirmAction(event!.ticketId, true);
+      expect(sent).toEqual([docArtifact.path]);
+    } finally {
+      db.close();
+    }
   });
 
   test("filterPendingAutoArtifacts skips files already sent during narration", () => {
@@ -136,7 +176,7 @@ describe("artifact-delivery", () => {
       });
       expect(result.artifacts).toEqual([
         {
-          path: resolve(dir, "out/pic.png"),
+          path: resolve(realpathSync(dir), "out/pic.png"),
           filename: "pic.png",
           send_as: "photo",
         },

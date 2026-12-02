@@ -1,8 +1,7 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, type Message, type TextContent } from "@earendil-works/pi-ai";
 import { arr, num, obj, opt, oneOf, str } from "@earendil-works/pi-schema";
@@ -16,10 +15,11 @@ import { logWarn } from "../utils/logger.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import { expandEarlierContext, readTaskContext } from "../dispatch/context-slice.js";
-import { isValidCronExpression } from "../dispatch/script-scheduler.js";
+import { nextCronTime } from "../dispatch/script-scheduler.js";
 import type { WorkerMandate, WorkerResult } from "../dispatch/schema.js";
 import type { McpClientPool } from "../mcp/pool.js";
-import { isSensitiveEnvFilePath } from "../persona/tools.js";
+import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
+import { resolveRealPathOrAncestor } from "../utils/workspace-path.js";
 import { readSkillContent, selectWorkerSkills } from "../skills/loader.js";
 import {
   generateOpenAiImage,
@@ -38,8 +38,6 @@ import type {
   TicketExecutionHandle,
   WorkerAbortOutcome,
 } from "./backend.js";
-
-const execFileAsync = promisify(execFile);
 
 /**
  * Build a `WorkerResult` artifact entry for `builtin-pi` `finish_task`,
@@ -69,7 +67,7 @@ export function buildBuiltinPiArtifact(
 export const WORKER_SYSTEM_PROMPT = `You are Hato's isolated background engineering worker (builtin-pi).
 
 ## Problem-Solving & Autonomy
-- Be resourceful and proactive: if a task is open-ended or investigative (e.g., checking system/network/IP info, diagnosing an issue, or figuring out whether a goal is achievable), actively explore using your tools—run shell commands, inspect files/environment, check installed utilities, or write and run a quick script—instead of giving up for lack of a dedicated tool.
+- Use the tools supplied for this ticket. The isolated builtin worker can inspect and write workspace files. Host shell execution and registration of executable scheduled scripts require explicit VM unrestricted mode.
 - If one approach fails or a command is unavailable, try reasonable alternatives within your workspace/environment before concluding something cannot be done.
 
 ## Context & Security Rules
@@ -78,7 +76,7 @@ export const WORKER_SYSTEM_PROMPT = `You are Hato's isolated background engineer
 - If crucial earlier references are missing, call \`expand_earlier_context\`.
 - Operate strictly within your workspace boundary. Never ask the user to paste raw secrets into chat; list required secret names in \`required_secrets\`.
 - NEVER read \`.env\` or call Telegram/QQ Bot APIs (such as \`forwardMessage\`, \`sendMessage\`, etc.) via shell commands to fetch historical messages or media. Use \`read_task_context\` / \`expand_earlier_context\` (which include saved attachment paths), and call \`ask_user\` if a file is missing.
-- Verify your changes (e.g. run the script, build, or tests) before calling \`finish_task\`, and report only directly observed results.
+- Verify your changes with the available tools before calling \`finish_task\`, and report only directly observed results.
 - If a tool fails, read the error carefully and adjust your approach or parameters instead of repeating the identical call.
 - **Skill Placement Rule**: When installing or creating third-party/external tool, script, or repository skills (e.g., from GitHub or ClawHub), ALWAYS place them under \`<skills_dir>/worker/<skill-name>/\`, NEVER under \`<skills_dir>/personal/<skill-name>/\`. Reserve \`personal/\` strictly for companion-level persona skills explicitly requested for Persona.
 - When finished, ALWAYS call \`finish_task\` with an accurate, concise \`narration_hint\`, any verbatim blocks/artifacts, and caveats. Write \`narration_hint\` in plain, neutral factual prose—do not copy marketing/README rhetoric, corner-bracket buzzwords, or self-congratulatory test counts unless directly relevant.`;
@@ -280,26 +278,6 @@ interface BuiltinSessionState {
 }
 
 const SESSION_IDLE_TTL_MS = 30 * 60_000;
-
-function resolveRealPathOrAncestor(targetPath: string): string {
-  let cursor = resolve(targetPath);
-  const missingSegments: string[] = [];
-  while (!existsSync(cursor)) {
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    missingSegments.unshift(basename(cursor));
-    cursor = parent;
-  }
-  let realBase = cursor;
-  try {
-    if (existsSync(cursor)) {
-      realBase = realpathSync(cursor);
-    }
-  } catch {
-    realBase = cursor;
-  }
-  return missingSegments.length > 0 ? resolve(realBase, ...missingSegments) : realBase;
-}
 
 /**
  * Built-in `pi-agent-core` Worker running inside the host process with workspace-confined tools,
@@ -1518,7 +1496,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
           const abs = resolveSafeWorkspacePath(input.path);
           if (!existsSync(abs)) {
             throw new Error(
-              `File "${input.path}" does not exist in workspace. Check the path or list files with run_command("ls -la") before retrying.`,
+              `File "${input.path}" does not exist in workspace. Check the path before retrying.`,
             );
           }
           return {
@@ -1557,9 +1535,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
       {
         name: "run_command",
         label: "执行命令",
-        description: isVmUnrestricted
-          ? "Execute a shell command in the VM working directory with real HOME and PATH."
-          : "Execute a shell command inside the ticket workspace.",
+        description: "Execute a shell command in the VM working directory with real HOME and PATH.",
         parameters: RunCommandParams,
         execute: async (callId, input) => {
           if (isCommandReferencingProtectedEnv(input.command, workspaceRoot)) {
@@ -1830,7 +1806,8 @@ export class BuiltinPiRunner implements ExecutionRunner {
             quality: input.quality,
             n: input.n,
             filename: input.filename,
-            referenceImagePaths: input.reference_image_paths,
+            referenceImagePaths: input.reference_image_paths?.map(resolveSafeWorkspacePath),
+            resolveOutputPath: resolveSafeWorkspacePath,
             workspaceDir: workspaceRoot,
             providerSlug: provider.slug,
             baseUrl: provider.baseUrl,
@@ -1868,53 +1845,19 @@ export class BuiltinPiRunner implements ExecutionRunner {
         description: `Register a verified script into Hato's cron script_registry so it runs periodically. IMPORTANT: cron_expr is evaluated in owner timezone "${hatoConfig.owner.timezone}" (do NOT convert local owner hours to UTC).`,
         parameters: RegisterScriptParams,
         execute: async (_id, input) => {
-          if (!isValidCronExpression(input.cron_expr)) {
+          if (nextCronTime(input.cron_expr, Date.now(), hatoConfig.owner.timezone) === null) {
             throw new Error(`无效的 cron 表达式: ${input.cron_expr}`);
           }
           const abs = resolveSafeWorkspacePath(input.script_path);
           if (!existsSync(abs)) {
             throw new Error(`脚本文件不存在: ${abs}`);
           }
-          if (!isVmUnrestricted) {
-            const confirmKey = `register_script:${input.name}:${input.cron_expr}`;
-            if (
-              !state.approvedConfirmKeys.has(confirmKey) &&
-              !state.approvedConfirmKeys.has("register_script")
-            ) {
-              params.onRequestConfirm(
-                `注册常驻定时脚本 "${input.name}" (cron: ${input.cron_expr}, 时区: ${hatoConfig.owner.timezone}, 脚本: ${basename(abs)})`,
-                confirmKey,
-              );
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: "已向主人发起常驻定时脚本注册确认请求，工单已挂起等待确认。",
-                  },
-                ],
-                details: { awaiting_confirm: true },
-              };
-            }
-          }
-          let targetScriptPath = abs;
-          if (!isVmUnrestricted && mandate.workspace_mode === "isolated") {
-            const persistedPath = resolve(
-              dirname(hatoConfig.paths.workspaces_dir),
-              "scripts",
-              ticket.ticketId.replace(/[^A-Za-z0-9._-]+/g, "_"),
-              basename(abs),
-            );
-            mkdirSync(dirname(persistedPath), { recursive: true });
-            copyFileSync(abs, persistedPath);
-            chmodSync(persistedPath, statSync(abs).mode);
-            targetScriptPath = persistedPath;
-          }
           const notify =
             input.notify_channel ?? hatoConfig.owner.proactive_channel;
           const created = this.deps.repo.registerScript({
             ticketId: ticket.ticketId,
             name: input.name,
-            scriptPath: targetScriptPath,
+            scriptPath: abs,
             cronExpr: input.cron_expr,
             notifyChannel: notify,
             requiredSecrets: input.required_secrets ?? [],
@@ -1926,7 +1869,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
                 text: `已注册常驻脚本 [${created.id}] "${created.name}" (cron: ${created.cronExpr}, 时区: ${hatoConfig.owner.timezone}) -> ${created.notifyChannel}`,
               },
             ],
-            details: { ok: true, id: created.id, scriptPath: targetScriptPath },
+            details: { ok: true, id: created.id, scriptPath: abs },
           };
         },
       },
@@ -1959,14 +1902,14 @@ export class BuiltinPiRunner implements ExecutionRunner {
           if (!scriptId) {
             throw new Error(`action="${input.action}" 必须提供 script_id`);
           }
-          const target = this.deps.repo.listScripts(100).find((s) => s.id === scriptId);
+          const target = this.deps.repo.getScript(scriptId);
           if (!target) {
             throw new Error(`未找到脚本 ${scriptId}`);
           }
 
           const trimmedCron = input.cron_expr?.trim();
           if (input.action === "reschedule") {
-            if (!trimmedCron || !isValidCronExpression(trimmedCron)) {
+            if (!trimmedCron || nextCronTime(trimmedCron, Date.now(), tz) === null) {
               throw new Error(`无效的 cron 表达式: ${input.cron_expr ?? ""}`);
             }
           }
@@ -2131,6 +2074,10 @@ export class BuiltinPiRunner implements ExecutionRunner {
       tools.push(...mcpTools);
     }
 
-    return wrapToolsWithLoopGuard(tools);
+    const exposedTools = isVmUnrestricted ? tools : tools.filter((tool) =>
+      tool.name !== "run_command" && tool.name !== "register_script" &&
+      (mandate.network !== "none" || tool.name !== "image_gen"),
+    );
+    return wrapToolsWithLoopGuard(exposedTools);
   }
 }

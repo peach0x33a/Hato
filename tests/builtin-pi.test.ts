@@ -66,6 +66,35 @@ hindsight_llm = "faux-provider/faux-worker-1"
   return { faux, cfg, dbHandle, repo, backend };
 }
 
+test("isolated builtin worker offers workspace editing without host shell or script registration", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hato-builtin-isolation-"));
+  const { faux, dbHandle, repo, backend } = setupBuiltinPiHarness(dir);
+  try {
+    const id = "t_tool_surface";
+    repo.createTicket({ id, canonicalUserId: "owner", status: "running", backend: "builtin-pi", briefTitle: "edit", originChannel: "web" });
+    let names: string[] = [];
+    faux.setResponses([
+      (ctx) => {
+        names = [...(ctx.tools ?? []), ...ctx.messages.flatMap((msg) =>
+          msg.role === "system" ? msg.toolsAdded ?? [] : [],
+        )].map((tool) => tool.name);
+        return fauxAssistantMessage([fauxToolCall("finish_task", { status: "done", narration_hint: "observed" })], { stopReason: "toolUse" });
+      },
+      () => fauxAssistantMessage("done"),
+    ]);
+    await backend.execute(
+      { ticketId: id, canonicalUserId: "owner", backend: "builtin-pi", briefTitle: "edit", contextId: "ctx_tools", externalSessionId: null },
+      { workspace_dir: dir, workspace_mode: "isolated", is_host_repo: false, network: "none", skills: [], allowed_mcp_servers: [], confirm_before: [], timeout_ms: 5_000 },
+    );
+    assert.ok(names.includes("write_file"));
+    assert.ok(names.includes("read_file"));
+    for (const name of ["run_command", "register_script", "image_gen"]) assert.ok(!names.includes(name), name);
+  } finally {
+    dbHandle.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("BuiltinPiBackend register_script surfaces owner timezone and manage_scripts supports list/pause/reschedule/delete in vm_unrestricted", async () => {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-builtin-pi-scripts-"));
   const { faux, dbHandle, repo, backend } = setupBuiltinPiHarness(tempDir);
@@ -128,8 +157,17 @@ test("BuiltinPiBackend register_script surfaces owner timezone and manage_script
         const updated = repo.listScripts(10)[0]!;
         assert.equal(updated.enabled, false);
         assert.equal(updated.cronExpr, "30 8 * * *");
+        return fauxAssistantMessage([
+          fauxToolCall("manage_scripts", { action: "reschedule", script_id: updated.id, cron_expr: "0 0 31 2 *" }),
+          fauxToolCall("register_script", { name: "invalid", script_path: scriptPath, cron_expr: "0 0 31 2 *" }),
+        ], { stopReason: "toolUse" });
+      },
+      () => {
+        const [updated, ...other] = repo.listScripts(10);
+        assert.equal(other.length, 0);
+        assert.equal(updated?.cronExpr, "30 8 * * *");
         return fauxAssistantMessage(
-          [fauxToolCall("manage_scripts", { action: "delete", script_id: updated.id })],
+          [fauxToolCall("manage_scripts", { action: "delete", script_id: updated!.id })],
           { stopReason: "toolUse" },
         );
       },

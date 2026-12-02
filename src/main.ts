@@ -37,10 +37,11 @@ import {
 import { openDatabase } from "./db/client.js";
 import { HatoRepository } from "./db/repo.js";
 import { runSelfConfigAction, type SelfConfigInput } from "./persona/self-config.js";
-import { isSensitiveEnvFilePath } from "./persona/tools.js";
+import { isSensitiveEnvFilePath } from "./utils/sensitive-path.js";
 import { ImageGenJobRunner } from "./persona/image-gen-runner.js";
-import { resolveAuthorizedWorkspacePath } from "./worker/result-normalizer.js";
+import { resolveAuthorizedWorkspacePath } from "./utils/workspace-path.js";
 import {
+  deliverTicketFiles,
   filterPendingAutoArtifacts,
   formatTicketArtifactPromptHint,
   loadArtifactImagesForModel,
@@ -923,43 +924,14 @@ async function main(): Promise<void> {
         autoDelivered: artifactPartition.autoDelivered,
         sentPaths: sentDuringNarration,
       });
-      for (const artifact of pendingArtifacts) {
-        if (outbound?.adapter.sendFile) {
-          await outbound.adapter
-            .sendFile(outbound.targetId, artifact.path, artifact.filename)
-            .catch((err) => {
-              logWarn(
-                outbound.channel.toUpperCase(),
-                `failed to send artifact ${artifact.filename}: ${summarizeError(err)}`,
-              );
-            });
-        }
-      }
-      if (deliverFiles && outbound) {
-        for (const sensitive of sensitiveArtifacts) {
-          await confirmationService
-            .requestConfirm({
-              canonicalUserId,
-              channel: outbound.channel,
-              kind: "send_env_file",
-              briefTitle: `确认发送敏感文件: ${sensitive.filename}`,
-              progressNote: "等待主人确认外发敏感文件",
-              promptText: `工单 ${result.ticket_id} 产出敏感文件 ${sensitive.filename}（${sensitive.path}，目标通道：${outbound.channel.toUpperCase()}）。请确认是否允许发送该敏感文件。`,
-              payload: {
-                kind: "send_env_file",
-                channel: outbound.channel,
-                strictChannel: true,
-                targetId: outbound.targetId,
-                path: sensitive.path,
-              },
-            })
-            .catch((err) => {
-              logWarn(
-                outbound.channel.toUpperCase(),
-                `failed to request confirmation for sensitive artifact ${sensitive.filename}: ${summarizeError(err)}`,
-              );
-            });
-        }
+      if (outbound && deliverFiles) {
+        await deliverTicketFiles({
+          ticketId: result.ticket_id,
+          canonicalUserId,
+          outbound,
+          artifacts: [...pendingArtifacts, ...sensitiveArtifacts],
+          confirmationService,
+        });
       }
 
       if (!outbound && webVerbatimParts.length > 0) {

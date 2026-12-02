@@ -22,12 +22,10 @@ import { BuiltinPiRunner } from "../src/worker/builtin-pi.js";
 import { ExternalCliRunner } from "../src/worker/external-cli.js";
 
 function makeBaseMandate(
-  ticketId: string,
   workspaceDir: string,
   overrides?: Partial<WorkerMandate>,
 ): WorkerMandate {
   return {
-    ticket_id: ticketId,
     execution_mode: "isolated",
     workspace_mode: "isolated",
     workspace_dir: workspaceDir,
@@ -138,8 +136,8 @@ describe("P1-2: BuiltinPiRunner Shutdown Keepalive & Unconfirmed Exit Reporting"
       ]);
 
       const execPromise = runner.execute(
-        { ticketId: "t_early", contextId: "ctx_early", briefTitle: "Early exit test", backend: "builtin-pi" },
-        makeBaseMandate("t_early", ws, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
+        { ticketId: "t_early", canonicalUserId: "owner", externalSessionId: null, contextId: "ctx_early", briefTitle: "Early exit test", backend: "builtin-pi" },
+        makeBaseMandate(ws, { execution_mode: "vm_unrestricted", timeout_ms: 15_000 }),
       );
       const pid = await waitForNumberFile(pidFile);
 
@@ -178,7 +176,7 @@ describe("P1-2: BuiltinPiRunner Shutdown Keepalive & Unconfirmed Exit Reporting"
       `
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 import { ModelRegistry } from ${JSON.stringify(join(repoRoot, "src/config/models.ts"))};
 import { ScopedProxyRouter } from ${JSON.stringify(join(repoRoot, "src/config/proxy.ts"))};
 import { writeHatoConfig } from ${JSON.stringify(join(repoRoot, "src/config/store.ts"))};
@@ -266,7 +264,6 @@ process.once("SIGTERM", () => {
 void runner.execute(
   { ticketId, contextId: "ctx_sigterm", briefTitle: "SIGTERM keepalive test", backend: "builtin-pi" },
   {
-    ticket_id: ticketId,
     execution_mode: "vm_unrestricted",
     workspace_mode: "isolated",
     workspace_dir: wsDir,
@@ -896,7 +893,7 @@ mkdirSync(cfg.paths.workspaces_dir, { recursive: true });
 
 const runner = new ExternalCliRunner({
   getHatoConfig: () => cfg,
-  getMcpConfig: () => ({ mcpServers: {} }),
+  getMcpConfig: () => ({ servers: {} }),
   proxyRouter: new ScopedProxyRouter([]),
   verifyBackendCapabilities: async () => ({ ok: true }),
   spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) =>
@@ -1069,7 +1066,7 @@ app.connect(stream);
 
       const runner = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => ({ ok: true }),
         spawnProcess: ((_cmd: string, _args: string[], opts: Parameters<typeof spawn>[2]) =>
@@ -1085,7 +1082,7 @@ app.connect(stream);
           backend: "codex-cli",
           externalSessionId: null,
         },
-        makeBaseMandate("t_acp_fast", wsDir),
+        makeBaseMandate(wsDir),
       );
 
       acpPid = await waitForNumberFile(acpPidFile);
@@ -1188,7 +1185,7 @@ app.connect(stream);
 
       const externalRunner = new ExternalCliRunner({
         getHatoConfig: () => cfg,
-        getMcpConfig: () => ({ mcpServers: {} }),
+        getMcpConfig: () => ({ servers: {} }),
         proxyRouter: new ScopedProxyRouter([]),
         verifyBackendCapabilities: async () => ({ ok: true }),
         cancelGraceMs: 40,
@@ -1213,7 +1210,7 @@ app.connect(stream);
           backend: "codex-cli",
           externalSessionId: null,
         },
-        makeBaseMandate("t_unkill_1", ws1),
+        makeBaseMandate(ws1),
       );
 
       await waitForMockSpawned(0);
@@ -1239,7 +1236,7 @@ app.connect(stream);
           backend: "codex-cli",
           externalSessionId: null,
         },
-        makeBaseMandate("t_unkill_2", ws2),
+        makeBaseMandate(ws2),
       );
 
       await waitForMockSpawned(1);
@@ -1264,7 +1261,7 @@ app.connect(stream);
           backend: "codex-cli",
           externalSessionId: null,
         },
-        makeBaseMandate("t_unkill_3", ws3),
+        makeBaseMandate(ws3),
       );
 
       await waitForMockSpawned(2);
