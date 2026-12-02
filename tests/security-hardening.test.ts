@@ -36,7 +36,7 @@ import { WorkerDispatcher } from "../src/worker/backend.js";
 import { BuiltinPiRunner } from "../src/worker/builtin-pi.js";
 import { buildContextMcpSpec, ExternalCliRunner } from "../src/worker/external-cli.js";
 
-test("WebConsoleServer blocks CSRF, secret exfiltration, non-loopback unauthenticated bind, and authenticates sticker ?token=", async () => {
+test("WebConsoleServer blocks CSRF and secret exfiltration, and authenticates sticker ?token=", async () => {
   const faux = fauxProvider({
     api: "hato-faux-api",
     provider: "faux-provider",
@@ -123,42 +123,6 @@ hindsight_llm = "faux-provider/faux-persona-1"
     currentConfig = loadHatoConfig(hatoTomlPath);
     return { slots: [], proxyCount: 0, changes: [] };
   };
-
-  // Non-loopback bind without auth token starts with warning & exposes unauthenticatedPublicBind in /api/health
-  const publicCfg = createDefaultHatoConfig();
-  publicCfg.web = {
-    ...publicCfg.web,
-    console: { enabled: true, host: "0.0.0.0", port: 0, auth_token_env: "HATO_UNSET_TOKEN_XYZ" },
-  };
-  const publicServer = new WebConsoleServer({
-    hatoConfigPath: hatoTomlPath,
-    modelsConfigPath: modelsTomlPath,
-    envPath,
-    getConfig: () => publicCfg,
-    getModelRegistry: () => modelRegistry,
-    getProxyRouter: () => proxyRouter,
-    getRepo: () => repo,
-    getPersonaRuntime: () => runtime,
-    getBrowserRuntime: () => fakeBrowserRuntime,
-    getCompactionManager: () => compaction,
-    getActorLock: () => actorLock,
-    getSlashDeps: () => ({
-      repo,
-      listModelSlots: () => [],
-      listAvailableModels: () => [],
-      setModelSlot: () => ({ slot: "persona", target: "", api: "", baseUrl: "" }),
-      reloadAll,
-      forceCompact: async () => false,
-    }),
-    reloadAll,
-  });
-  const pubAddr = await publicServer.start();
-  assert.ok(pubAddr && pubAddr.port > 0);
-  const pubHealth = (await (
-    await fetch(`http://127.0.0.1:${pubAddr.port}/api/health`)
-  ).json()) as { unauthenticatedPublicBind?: boolean };
-  assert.equal(pubHealth.unauthenticatedPublicBind, true);
-  await publicServer.stop();
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,

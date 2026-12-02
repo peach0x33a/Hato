@@ -3,27 +3,35 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { BrowserStatus, BrowserStreamEvent } from "../src/browser/controller.js";
 import type { BrowserRuntime } from "../src/browser/runtime.js";
-import { ActorLock } from "../src/bus/actor-bus.js";
+import { ActorLock, EventBus } from "../src/bus/actor-bus.js";
 import { loadHatoConfig } from "../src/config/app.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
+import { reloadSecretEnv } from "../src/config/secrets.js";
 import { readEnvMap, writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { TicketCoordinator } from "../src/dispatch/coordinator.js";
-import type { NeutralRouter, RouterDecision } from "../src/dispatch/router.js";
-import type { WorkerDispatcher } from "../src/dispatch/worker-dispatcher.js";
-import type { OutboundBus } from "../src/bus/outbound-bus.js";
+import type { NeutralRouter } from "../src/dispatch/router.js";
+import type { WorkerExecutionDispatcher } from "../src/contracts/worker.js";
 import { CompactionManager } from "../src/memory/compaction.js";
 import { PersonaRuntime } from "../src/persona/agent.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { fetchTelegramUserProfiles } from "../src/setup/probe.js";
 import { LiveTraceTracker } from "../src/stats/live-trace.js";
 import { WebConsoleServer } from "../src/web-console/server.js";
+
+function closedBrowserStatus(): BrowserStatus {
+  return {
+    open: false, pendingTakeover: false, takeoverReason: null, displayMode: "closed",
+    xvfbDisplay: null, proxyKey: null, url: null, title: null,
+    viewport: { width: 1280, height: 800 }, tabs: [],
+  };
+}
 
 function parseSseFrames(raw: string): Array<Record<string, unknown>> {
   return raw
@@ -53,7 +61,9 @@ function assertCleanChatSse(events: Array<Record<string, unknown>>): void {
   );
 }
 
-test("WebConsoleServer enforces auth, masks secrets, streams chat SSE, controls Xvfb browser, and serves static SPA", async () => {
+let consoleFixtureCount = 0;
+
+async function startConsoleFixture(t: TestContext, options: { host?: string; missingToken?: boolean; anonymous?: boolean } = {}) {
   const faux = fauxProvider({
     api: "hato-faux-api",
     provider: "faux-provider",
@@ -73,11 +83,13 @@ test("WebConsoleServer enforces auth, masks secrets, streams chat SSE, controls 
   writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
   writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>HATO_SPA_OK</body></html>", "utf8");
 
-  const tokenEnvName = "HATO_TEST_WEB_TOKEN_XYZ";
+  const fixtureId = ++consoleFixtureCount;
+  const tokenEnvName = `HATO_TEST_WEB_TOKEN_${fixtureId}`;
   const secretToken = "console-secret-987654";
-  const tgTokenEnv = "HATO_TEST_TG_SECRET_XYZ";
+  const tgTokenEnv = `HATO_TEST_TG_SECRET_${fixtureId}`;
   const rawTgToken = "123456:super-secret-tg-token-9999";
-  process.env[tokenEnvName] = secretToken;
+  const previousTavily = process.env.TAVILY_API_KEY;
+  if (!options.missingToken) process.env[tokenEnvName] = secretToken;
   process.env[tgTokenEnv] = rawTgToken;
   writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n${tgTokenEnv}=${rawTgToken}\n`, "utf8");
 
@@ -88,9 +100,9 @@ test("WebConsoleServer enforces auth, masks secrets, streams chat SSE, controls 
     ...cfg.web,
     console: {
       enabled: true,
-      host: "127.0.0.1",
+      host: options.host ?? "127.0.0.1",
       port: 0,
-      auth_token_env: tokenEnvName,
+      auth_token_env: options.anonymous ? undefined : tokenEnvName,
     },
   };
   writeHatoConfig(hatoTomlPath, cfg, { backup: false });
@@ -212,6 +224,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const reloadAll = async () => {
     currentConfig = loadHatoConfig(hatoTomlPath);
+    server.refreshStreamAuthorization();
     modelRegistry.reload();
     proxyRouter.reload(currentConfig.network?.proxies ?? []);
     runtime.updateConfig(currentConfig);
@@ -227,7 +240,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     };
   };
 
-  const server = new WebConsoleServer({
+  const server: WebConsoleServer = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
     modelsConfigPath: modelsTomlPath,
     envPath,
@@ -261,7 +274,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
         };
       },
       reloadAll: async () => reloadAll(),
-      forceCompact: async (uid) => compaction.forceCompact(uid),
+      forceCompact: async (uid) => compaction.runIdleCommit(uid),
       resetContext: async (uid) => {
         runtime.resetSession();
         return repo.resetWorkingContext(uid);
@@ -270,459 +283,583 @@ hindsight_llm = "faux-provider/faux-persona-1"
     reloadAll,
   });
 
-  try {
-    const addr = await server.start();
-    assert.ok(addr && addr.port > 0);
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
-    const authHeaders = { Authorization: `Bearer ${secretToken}` };
-
-    // 1. Static SPA + Health
-    const htmlRes = await fetch(`${baseUrl}/`);
-    assert.equal(htmlRes.status, 200);
-    assert.match(await htmlRes.text(), /HATO_SPA_OK/);
-
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    const healthJson = (await healthRes.json()) as Record<string, unknown>;
-    assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.authRequired, true);
-    assert.equal(healthJson.pendingTakeover, true);
-
-    // 2. Auth guard + masked secrets
-    const unauthRes = await fetch(`${baseUrl}/api/config`);
-    assert.equal(unauthRes.status, 401);
-
-    const cfgRes = await fetch(`${baseUrl}/api/config`, { headers: authHeaders });
-    assert.equal(cfgRes.status, 200);
-    const cfgRaw = await cfgRes.text();
-    assert.equal(cfgRaw.includes(rawTgToken), false, "raw secret must never leak to frontend");
-    const cfgJson = JSON.parse(cfgRaw) as {
-      ok: boolean;
-      promptText: string;
-      secretStates: Array<{ key: string; configured: boolean; masked: string }>;
-    };
-    assert.equal(cfgJson.promptText, "你是 Hato 测试人设");
-    const tgEntry = cfgJson.secretStates.find((s) => s.key === tgTokenEnv);
-    assert.ok(tgEntry?.configured);
-    assert.match(tgEntry.masked, /\*\*\*/);
-
-    // 3. Prompt save + reload diff + layered prompt blocks / order / enable-disable
-    const savePromptRes = await fetch(`${baseUrl}/api/config/prompt`, {
-      method: "PUT",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ promptText: "更新后的 Hato 人设" }),
-    });
-    const savePromptJson = (await savePromptRes.json()) as { ok: boolean; error?: string; changes?: string[] };
-    assert.equal(savePromptJson.ok, true, savePromptJson.error ?? "savePrompt failed");
-    assert.match(readFileSync(join(promptsDir, "soul.md"), "utf8"), /更新后的/);
-
-    const addBlockRes = await fetch(`${baseUrl}/api/config/prompts/block`, {
-      method: "PUT",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "01-rules",
-        content: "CUSTOM_RULE_BLOCK",
-        enabled: true,
-      }),
-    });
-    const addBlockJson = (await addBlockRes.json()) as {
-      ok: boolean;
-      promptLayers: {
-        blocks: Array<{ name: string; content: string }>;
-        combinedText: string;
-      };
-    };
-    assert.equal(addBlockJson.ok, true);
-    assert.equal(addBlockJson.promptLayers.blocks.some((b) => b.name === "01-rules.md"), true);
-    assert.match(addBlockJson.promptLayers.combinedText, /CUSTOM_RULE_BLOCK/);
-
-    const orderRes = await fetch(`${baseUrl}/api/config/prompts/order`, {
-      method: "PUT",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        order: ["soul", "block:01-rules.md", "system"],
-        disabled: ["block:01-rules.md"],
-      }),
-    });
-    const orderJson = (await orderRes.json()) as {
-      ok: boolean;
-      promptLayers: { order: string[]; disabled: string[]; combinedText: string };
-    };
-    assert.equal(orderJson.ok, true);
-    assert.deepEqual(orderJson.promptLayers.order, ["soul", "block:01-rules.md", "system"]);
-    assert.deepEqual(orderJson.promptLayers.disabled, ["block:01-rules.md"]);
-    assert.equal(orderJson.promptLayers.combinedText.includes("CUSTOM_RULE_BLOCK"), false);
-    assert.match(orderJson.promptLayers.combinedText, /更新后的 Hato 人设/);
-
-    const delBlockRes = await fetch(`${baseUrl}/api/config/prompts/block?name=01-rules.md`, {
-      method: "DELETE",
-      headers: authHeaders,
-    });
-    const delBlockJson = (await delBlockRes.json()) as {
-      ok: boolean;
-      promptLayers: { blocks: Array<{ name: string }>; order: string[] };
-    };
-    assert.equal(delBlockJson.ok, true);
-    assert.equal(delBlockJson.promptLayers.blocks.length, 0);
-    assert.equal(delBlockJson.promptLayers.order.includes("block:01-rules.md"), false);
-
-    // 4. Secret update persists to .env without leaking back raw value
-    const saveSecretRes = await fetch(`${baseUrl}/api/config/secrets`, {
-      method: "PUT",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ updates: { TAVILY_API_KEY: "tvly-new-secret-8888" } }),
-    });
-    assert.equal(saveSecretRes.status, 200);
-    assert.equal(readEnvMap(envPath).TAVILY_API_KEY, "tvly-new-secret-8888");
-
-    // 4b. Per-model hello greeting test endpoint
-    faux.setResponses([() => fauxAssistantMessage("hello")]);
-    const modelTestRes = await fetch(`${baseUrl}/api/config/models/test`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        providerSlug: "faux-provider",
-        api: "hato-faux-api",
-        baseUrl: "http://127.0.0.1:0/faux",
-        model: {
-          id: "faux-persona-1",
-          name: "Faux Persona",
-        },
-      }),
-    });
-    assert.equal(modelTestRes.status, 200);
-    const modelTestJson = (await modelTestRes.json()) as {
-      ok: boolean;
-      result: { ok: boolean; target: string; replyPreview?: string };
-    };
-    assert.equal(modelTestJson.ok, true);
-    assert.equal(modelTestJson.result.ok, true);
-    assert.equal(modelTestJson.result.target, "faux-provider/faux-persona-1");
-    assert.equal(modelTestJson.result.replyPreview, "hello");
-
-    // 5. Chat SSE (normal reply + slash command)
-    faux.setResponses([
-      () => fauxAssistantMessage([fauxToolCall("calc", { expression: "6 * 7" })], { stopReason: "toolUse" }),
-      () => fauxAssistantMessage("算出来了\n[SPLIT]\n答案是 42"),
-    ]);
-
-    const chatRes = await fetch(`${baseUrl}/api/chat/send`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "6乘以7是多少" }),
-    });
-    assert.equal(chatRes.status, 200);
-    const chatEvents = parseSseFrames(await chatRes.text());
-    assertCleanChatSse(chatEvents);
-    const assistantEvt = chatEvents.find((e) => e.type === "assistant_bubbles");
-    assert.ok(assistantEvt);
-    assert.deepEqual(assistantEvt.bubbles, ["算出来了", "答案是 42"]);
-
-    const slashRes = await fetch(`${baseUrl}/api/chat/send`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "/trace" }),
-    });
-    assert.equal(slashRes.status, 200);
-    const slashEvents = parseSseFrames(await slashRes.text());
-    assertCleanChatSse(slashEvents);
-    assert.equal(slashEvents.some((e) => e.type === "slash_reply"), true);
-
-    const historyRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
-    assert.equal(historyRes.status, 200);
-    const historyJson = (await historyRes.json()) as {
-      ok: boolean;
-      messages: Array<{ role: string; createdAt: number; content: string; bubbles?: string[] }>;
-    };
-    assert.equal(historyJson.ok, true);
-    const lastAssistant = [...historyJson.messages].reverse().find((m) => m.role === "assistant");
-    assert.ok(lastAssistant);
-    assert.equal(typeof lastAssistant.createdAt, "number");
-    assert.ok(lastAssistant.createdAt > 0);
-    assert.deepEqual(lastAssistant.bubbles, ["算出来了", "答案是 42"]);
-
-    const staticsRes = await fetch(`${baseUrl}/api/statics`, { headers: authHeaders });
-    assert.equal(staticsRes.status, 200);
-    const staticsJson = (await staticsRes.json()) as {
-      ok: boolean;
-      traces: Array<{ stepsJson?: string }>;
-    };
-    assert.equal(staticsJson.ok, true);
-    assert.ok(staticsJson.traces[0]?.stepsJson);
-    const parsedSteps = JSON.parse(staticsJson.traces[0]!.stepsJson!) as Array<{
-      kind: string;
-      text?: string;
-      name?: string;
-      args?: unknown;
-      output?: string;
-    }>;
-    assert.ok(parsedSteps.some((s) => s.kind === "tool" && s.name === "calc" && JSON.stringify(s.args).includes("6 * 7") && (s.output ?? "").includes("42")));
-    assert.ok(parsedSteps.some((s) => s.kind === "assistant" && (s.text ?? "").includes("答案是 42")));
-
-    // 5b. /new clears both chat context and active-session trajectory/statics
-    const newRes = await fetch(`${baseUrl}/api/chat/send`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "/new" }),
-    });
-    assert.equal(newRes.status, 200);
-    const staticsAfterNew = (await (await fetch(`${baseUrl}/api/statics`, { headers: authHeaders })).json()) as {
-      ok: boolean;
-      summary: { turns: number };
-      traces: unknown[];
-    };
-    assert.equal(staticsAfterNew.ok, true);
-    assert.equal(staticsAfterNew.traces.length, 0);
-    assert.equal(staticsAfterNew.summary.turns, 0);
-
-    // 5c. Archived session appears in /api/sessions and supports read-only chat + statics lookup
-    const sessionsRes = await fetch(`${baseUrl}/api/sessions`, { headers: authHeaders });
-    assert.equal(sessionsRes.status, 200);
-    const sessionsJson = (await sessionsRes.json()) as {
-      ok: boolean;
-      sessions: Array<{ id: string; title: string; messageCount: number; traceCount: number }>;
-    };
-    assert.equal(sessionsJson.ok, true);
-    assert.equal(sessionsJson.sessions.length, 1);
-    const archived = sessionsJson.sessions[0]!;
-    assert.match(archived.title, /6乘以7是多少/);
-    assert.equal(archived.messageCount, 2);
-    assert.equal(archived.traceCount, 1);
-
-    const archivedHistoryJson = (await (
-      await fetch(`${baseUrl}/api/chat/history?sessionId=${encodeURIComponent(archived.id)}`, {
-        headers: authHeaders,
-      })
-    ).json()) as { ok: boolean; readonly: boolean; messages: Array<{ content: string }> };
-    assert.equal(archivedHistoryJson.ok, true);
-    assert.equal(archivedHistoryJson.readonly, true);
-    assert.equal(archivedHistoryJson.messages.length, 2);
-
-    const archivedStaticsJson = (await (
-      await fetch(`${baseUrl}/api/statics?sessionId=${encodeURIComponent(archived.id)}`, {
-        headers: authHeaders,
-      })
-    ).json()) as { ok: boolean; summary: { turns: number }; traces: unknown[] };
-    assert.equal(archivedStaticsJson.ok, true);
-    assert.equal(archivedStaticsJson.summary.turns, 1);
-    assert.equal(archivedStaticsJson.traces.length, 1);
-
-    // 6. Xvfb browser remote control endpoints (action, input, screenshot, SSE stream)
-    const openRes = await fetch(`${baseUrl}/api/browser/action`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "open", url: "https://hato.test/login" }),
-    });
-    const openJson = (await openRes.json()) as { ok: boolean; status: BrowserStatus };
-    assert.equal(openJson.ok, true);
-    assert.equal(openJson.status.open, true);
-    assert.equal(openJson.status.displayMode, "xvfb");
-    assert.equal(openJson.status.xvfbDisplay, ":99");
-    assert.equal(openJson.status.url, "https://hato.test/login");
-
-    const mouseRes = await fetch(`${baseUrl}/api/browser/input`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "mouse", action: "click", x: 320, y: 240, button: "left" }),
-    });
-    assert.equal(mouseRes.status, 200);
-
-    const kbRes = await fetch(`${baseUrl}/api/browser/input`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "keyboard", action: "insertText", text: "hello" }),
-    });
-    assert.equal(kbRes.status, 200);
-    assert.equal(recordedMouse.length, 1);
-    assert.equal(recordedKeyboard.length, 1);
-
-    const shotRes = await fetch(`${baseUrl}/api/browser/screenshot`, { headers: authHeaders });
-    assert.equal(shotRes.status, 200);
-    assert.equal(shotRes.headers.get("content-type"), "image/jpeg");
-
-    const streamCtrl = new AbortController();
-    const streamRes = await fetch(`${baseUrl}/api/browser/stream`, {
-      headers: authHeaders,
-      signal: streamCtrl.signal,
-    });
-    assert.equal(streamRes.status, 200);
-    const reader = streamRes.body!.getReader();
-    const decoder = new TextDecoder();
-    let decoded = "";
-    while (!(decoded.includes('"type":"status"') && decoded.includes('"type":"frame"'))) {
-      const nextChunk = await reader.read();
-      if (nextChunk.done) break;
-      decoded += decoder.decode(nextChunk.value, { stream: true });
-    }
-    streamCtrl.abort();
-    assert.match(decoded, /"type":"status"/);
-    assert.match(decoded, /"type":"frame"/);
-
-    const resizeRes = await fetch(`${baseUrl}/api/browser/action`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "resize", width: 1680, height: 960 }),
-    });
-    const resizeJson = (await resizeRes.json()) as { ok: boolean; status: BrowserStatus };
-    assert.deepEqual(resizeJson.status.viewport, { width: 1680, height: 960 });
-
-    const takeoverRes = await fetch(`${baseUrl}/api/browser/action`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "takeover" }),
-    });
-    assert.equal(takeoverRes.status, 200);
-
-    const resumeRes = await fetch(`${baseUrl}/api/browser/action`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "resume_takeover" }),
-    });
-    const resumeJson = (await resumeRes.json()) as { ok: boolean; status: BrowserStatus };
-    assert.equal(resumeJson.status.pendingTakeover, false);
-
-    const cliProbeRes = await fetch(`${baseUrl}/api/worker/cli-probe`, {
-      headers: authHeaders,
-    });
-    assert.equal(cliProbeRes.status, 200);
-    const cliProbeJson = (await cliProbeRes.json()) as {
-      ok: boolean;
-      hatoOnlyScope: boolean;
-      probes: Array<{ backend: string }>;
-    };
-    assert.equal(cliProbeJson.ok, true);
-    assert.equal(cliProbeJson.hatoOnlyScope, true);
-    assert.deepEqual(
-      cliProbeJson.probes.map((p) => p.backend),
-      ["codex-cli", "antigravity-cli", "opencode-v2", "external-pi", "claude-code"],
-    );
-
-    repo.createTicket({
-      id: "t_web_1",
-      canonicalUserId: "owner",
-      status: "running",
-      backend: "opencode-v2",
-      briefTitle: "查天气 Python 脚本",
-      originChannel: "web",
-      progressNote: "正在编写脚本",
-    });
-    const ticketsRes = await fetch(`${baseUrl}/api/tickets`, { headers: authHeaders });
-    assert.equal(ticketsRes.status, 200);
-    const ticketsJson = (await ticketsRes.json()) as {
-      ok: boolean;
-      tickets: Array<{ id: string; status: string; backend: string; originChannel: string }>;
-    };
-    assert.equal(ticketsJson.ok, true);
-    assert.equal(ticketsJson.tickets.length, 1);
-    assert.equal(ticketsJson.tickets[0]?.id, "t_web_1");
-    assert.equal(ticketsJson.tickets[0]?.originChannel, "web");
-
-    repo.appendRawMessage({
-      canonicalUserId: "owner",
-      channel: "web",
-      role: "executed_event",
-      content: "[工单 t_web_1 · 查天气 Python 脚本] (done): 内部执行日志",
-      createdAt: Date.now() + 100,
-    });
-    const historyAfterTicketRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
-    const historyAfterTicketJson = (await historyAfterTicketRes.json()) as {
-      ok: boolean;
-      messages: Array<{ role: string; content: string }>;
-    };
-    assert.equal(historyAfterTicketJson.ok, true);
-    assert.equal(
-      historyAfterTicketJson.messages.some((m) => m.content.includes("内部执行日志")),
-      false,
-    );
-
-    // Verify /api/traces/stream emits snapshot, live active_update (filtered by uid), and trace_inserted
-    const traceEventsReceived: string[] = [];
-    const repoSubEvents: string[] = [];
-    const unsubRepo = repo.subscribeTurnTrace((info) => repoSubEvents.push(info.id));
-
-    const traceStreamCtrl = new AbortController();
-    const traceStreamRes = await fetch(`${baseUrl}/api/traces/stream`, {
-      headers: authHeaders,
-      signal: traceStreamCtrl.signal,
-    });
-    assert.equal(traceStreamRes.status, 200);
-    const traceReader = traceStreamRes.body!.getReader();
-    const traceDecoder = new TextDecoder();
-    let traceDecoded = "";
-
-    const firstTraceChunk = await traceReader.read();
-    traceDecoded += traceDecoder.decode(firstTraceChunk.value, { stream: true });
-    assert.match(traceDecoded, /"type":"snapshot"/);
-
-    liveTraceTracker.start({
-      id: "live_test_1",
-      canonicalUserId: "owner",
-      slot: "worker",
-      provider: "faux",
-      modelId: "w1",
-      api: "hato-faux",
-      userPreview: "实时运行测试",
-      startedAt: Date.now(),
-      progressNote: "正在执行工具",
-    });
-    liveTraceTracker.start({
-      id: "live_other_user",
-      canonicalUserId: "someone_else",
-      slot: "worker",
-      provider: "faux",
-      modelId: "w1",
-      api: "hato-faux",
-      userPreview: "不应泄漏给当前用户",
-      startedAt: Date.now(),
-    });
-    liveTraceTracker.finish("live_test_1");
-    liveTraceTracker.finish("live_other_user");
-
-    const insertedTraceId = repo.insertTurnTrace({
-      canonicalUserId: "owner",
-      slot: "worker",
-      provider: "builtin-pi",
-      modelId: "w1",
-      api: "hato-faux",
-      inputTokens: 12,
-      outputTokens: 5,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      userPreview: "完成测试",
-      recalledIds: [],
-      timeCardText: "ok",
-      toolCalls: ["run_command"],
-      steps: [],
-      latencyMs: 42,
-    });
-
-    while (
-      !(
-        traceDecoded.includes('"type":"active_update"') &&
-        traceDecoded.includes('"type":"trace_inserted"')
-      )
-    ) {
-      const next = await traceReader.read();
-      if (next.done) break;
-      traceDecoded += traceDecoder.decode(next.value, { stream: true });
-    }
-    traceStreamCtrl.abort();
-    unsubRepo();
-
-    for (const frame of parseSseFrames(traceDecoded)) {
-      traceEventsReceived.push(String(frame.type));
-    }
-    assert.ok(traceEventsReceived.includes("snapshot"));
-    assert.ok(traceEventsReceived.includes("active_update"));
-    assert.ok(traceEventsReceived.includes("trace_inserted"));
-    assert.equal(traceDecoded.includes("不应泄漏给当前用户"), false);
-    assert.ok(traceDecoded.includes(insertedTraceId));
-    assert.deepEqual(repoSubEvents, [insertedTraceId]);
-  } finally {
+  t.after(async () => {
+    await server.stop();
+    compaction.dispose();
+    dbHandle.close();
     delete process.env[tokenEnvName];
     delete process.env[tgTokenEnv];
-    await server.stop();
-    dbHandle.close();
+    if (previousTavily === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = previousTavily;
     rmSync(tempDir, { recursive: true, force: true });
+  });
+  const addr = await server.start();
+  assert.ok(addr && addr.port > 0);
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    authHeaders: { Authorization: `Bearer ${secretToken}` },
+    promptsDir, envPath, tgTokenEnv, rawTgToken, tokenEnvName,
+    faux, repo, liveTraceTracker, recordedKeyboard, recordedMouse,
+  };
+}
+
+test("WebConsoleServer serves the SPA and reports console health", async (t) => {
+  const { baseUrl } = await startConsoleFixture(t);
+  const htmlRes = await fetch(`${baseUrl}/`);
+  assert.equal(htmlRes.status, 200);
+  assert.match(await htmlRes.text(), /HATO_SPA_OK/);
+
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  const healthJson = (await healthRes.json()) as Record<string, unknown>;
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.authRequired, true);
+  assert.equal(healthJson.pendingTakeover, true);
+});
+
+test("WebConsoleServer requires authentication and masks configured secrets", async (t) => {
+  const { baseUrl, authHeaders, rawTgToken, tgTokenEnv } = await startConsoleFixture(t);
+  const unauthRes = await fetch(`${baseUrl}/api/config`);
+  assert.equal(unauthRes.status, 401);
+
+  const cfgRes = await fetch(`${baseUrl}/api/config`, { headers: authHeaders });
+  assert.equal(cfgRes.status, 200);
+  const cfgRaw = await cfgRes.text();
+  assert.equal(cfgRaw.includes(rawTgToken), false, "raw secret must never leak to frontend");
+  const cfgJson = JSON.parse(cfgRaw) as {
+    ok: boolean;
+    promptText: string;
+    secretStates: Array<{ key: string; configured: boolean; masked: string }>;
+  };
+  assert.equal(cfgJson.promptText, "你是 Hato 测试人设");
+  const tgEntry = cfgJson.secretStates.find((s) => s.key === tgTokenEnv);
+  assert.ok(tgEntry?.configured);
+  assert.match(tgEntry.masked, /\*\*\*/);
+});
+
+test("WebConsoleServer saves and reloads ordered prompt blocks", async (t) => {
+  const { baseUrl, authHeaders, promptsDir } = await startConsoleFixture(t);
+  const savePromptRes = await fetch(`${baseUrl}/api/config/prompt`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ promptText: "更新后的 Hato 人设" }),
+  });
+  const savePromptJson = (await savePromptRes.json()) as { ok: boolean; error?: string; changes?: string[] };
+  assert.equal(savePromptJson.ok, true, savePromptJson.error ?? "savePrompt failed");
+  assert.match(readFileSync(join(promptsDir, "soul.md"), "utf8"), /更新后的/);
+
+  const addBlockRes = await fetch(`${baseUrl}/api/config/prompts/block`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "01-rules",
+      content: "CUSTOM_RULE_BLOCK",
+      enabled: true,
+    }),
+  });
+  const addBlockJson = (await addBlockRes.json()) as {
+    ok: boolean;
+    promptLayers: {
+      blocks: Array<{ name: string; content: string }>;
+      combinedText: string;
+    };
+  };
+  assert.equal(addBlockJson.ok, true);
+  assert.equal(addBlockJson.promptLayers.blocks.some((b) => b.name === "01-rules.md"), true);
+  assert.match(addBlockJson.promptLayers.combinedText, /CUSTOM_RULE_BLOCK/);
+
+  const orderRes = await fetch(`${baseUrl}/api/config/prompts/order`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      order: ["soul", "block:01-rules.md", "system"],
+      disabled: ["block:01-rules.md"],
+    }),
+  });
+  const orderJson = (await orderRes.json()) as {
+    ok: boolean;
+    promptLayers: { order: string[]; disabled: string[]; combinedText: string };
+  };
+  assert.equal(orderJson.ok, true);
+  assert.deepEqual(orderJson.promptLayers.order, ["soul", "block:01-rules.md", "system"]);
+  assert.deepEqual(orderJson.promptLayers.disabled, ["block:01-rules.md"]);
+  assert.equal(orderJson.promptLayers.combinedText.includes("CUSTOM_RULE_BLOCK"), false);
+  assert.match(orderJson.promptLayers.combinedText, /更新后的 Hato 人设/);
+
+  const delBlockRes = await fetch(`${baseUrl}/api/config/prompts/block?name=01-rules.md`, {
+    method: "DELETE",
+    headers: authHeaders,
+  });
+  const delBlockJson = (await delBlockRes.json()) as {
+    ok: boolean;
+    promptLayers: { blocks: Array<{ name: string }>; order: string[] };
+  };
+  assert.equal(delBlockJson.ok, true);
+  assert.equal(delBlockJson.promptLayers.blocks.length, 0);
+  assert.equal(delBlockJson.promptLayers.order.includes("block:01-rules.md"), false);
+});
+
+test("WebConsoleServer updates secrets in the configuration file", async (t) => {
+  const { baseUrl, authHeaders, envPath } = await startConsoleFixture(t);
+  const saveSecretRes = await fetch(`${baseUrl}/api/config/secrets`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ updates: { TAVILY_API_KEY: "tvly-new-secret-8888" } }),
+  });
+  assert.equal(saveSecretRes.status, 200);
+  assert.equal(readEnvMap(envPath).TAVILY_API_KEY, "tvly-new-secret-8888");
+});
+
+test("WebConsoleServer probes the configured model", async (t) => {
+  const { baseUrl, authHeaders, faux } = await startConsoleFixture(t);
+  faux.setResponses([() => fauxAssistantMessage("hello")]);
+  const modelTestRes = await fetch(`${baseUrl}/api/config/models/test`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      providerSlug: "faux-provider",
+      api: "hato-faux-api",
+      baseUrl: "http://127.0.0.1:0/faux",
+      model: {
+        id: "faux-persona-1",
+        name: "Faux Persona",
+      },
+    }),
+  });
+  assert.equal(modelTestRes.status, 200);
+  const modelTestJson = (await modelTestRes.json()) as {
+    ok: boolean;
+    result: { ok: boolean; target: string; replyPreview?: string };
+  };
+  assert.equal(modelTestJson.ok, true);
+  assert.equal(modelTestJson.result.ok, true);
+  assert.equal(modelTestJson.result.target, "faux-provider/faux-persona-1");
+  assert.equal(modelTestJson.result.replyPreview, "hello");
+});
+
+test("WebConsoleServer streams a chat turn and archives its messages and traces on /new", async (t) => {
+  const { baseUrl, authHeaders, faux } = await startConsoleFixture(t);
+  faux.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("calc", { expression: "6 * 7" })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("算出来了\n[SPLIT]\n答案是 42"),
+  ]);
+
+  const chatRes = await fetch(`${baseUrl}/api/chat/send`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ text: "6乘以7是多少" }),
+  });
+  assert.equal(chatRes.status, 200);
+  const chatEvents = parseSseFrames(await chatRes.text());
+  assertCleanChatSse(chatEvents);
+  const assistantEvt = chatEvents.find((e) => e.type === "assistant_bubbles");
+  assert.ok(assistantEvt);
+  assert.deepEqual(assistantEvt.bubbles, ["算出来了", "答案是 42"]);
+
+  const slashRes = await fetch(`${baseUrl}/api/chat/send`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ text: "/trace" }),
+  });
+  assert.equal(slashRes.status, 200);
+  const slashEvents = parseSseFrames(await slashRes.text());
+  assertCleanChatSse(slashEvents);
+  assert.equal(slashEvents.some((e) => e.type === "slash_reply"), true);
+
+  const historyRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
+  assert.equal(historyRes.status, 200);
+  const historyJson = (await historyRes.json()) as {
+    ok: boolean;
+    messages: Array<{ role: string; createdAt: number; content: string; bubbles?: string[] }>;
+  };
+  assert.equal(historyJson.ok, true);
+  const lastAssistant = [...historyJson.messages].reverse().find((m) => m.role === "assistant");
+  assert.ok(lastAssistant);
+  assert.equal(typeof lastAssistant.createdAt, "number");
+  assert.ok(lastAssistant.createdAt > 0);
+  assert.deepEqual(lastAssistant.bubbles, ["算出来了", "答案是 42"]);
+
+  const staticsRes = await fetch(`${baseUrl}/api/statics`, { headers: authHeaders });
+  assert.equal(staticsRes.status, 200);
+  const staticsJson = (await staticsRes.json()) as {
+    ok: boolean;
+    traces: Array<{ stepsJson?: string }>;
+  };
+  assert.equal(staticsJson.ok, true);
+  assert.ok(staticsJson.traces[0]?.stepsJson);
+  const parsedSteps = JSON.parse(staticsJson.traces[0]!.stepsJson!) as Array<{
+    kind: string;
+    text?: string;
+    name?: string;
+    args?: unknown;
+    output?: string;
+  }>;
+  assert.ok(parsedSteps.some((s) => s.kind === "tool" && s.name === "calc" && JSON.stringify(s.args).includes("6 * 7") && (s.output ?? "").includes("42")));
+  assert.ok(parsedSteps.some((s) => s.kind === "assistant" && (s.text ?? "").includes("答案是 42")));
+
+  // 5b. /new clears both chat context and active-session trajectory/statics
+  const newRes = await fetch(`${baseUrl}/api/chat/send`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ text: "/new" }),
+  });
+  assert.equal(newRes.status, 200);
+  const staticsAfterNew = (await (await fetch(`${baseUrl}/api/statics`, { headers: authHeaders })).json()) as {
+    ok: boolean;
+    summary: { turns: number };
+    traces: unknown[];
+  };
+  assert.equal(staticsAfterNew.ok, true);
+  assert.equal(staticsAfterNew.traces.length, 0);
+  assert.equal(staticsAfterNew.summary.turns, 0);
+
+  // 5c. Archived session appears in /api/sessions and supports read-only chat + statics lookup
+  const sessionsRes = await fetch(`${baseUrl}/api/sessions`, { headers: authHeaders });
+  assert.equal(sessionsRes.status, 200);
+  const sessionsJson = (await sessionsRes.json()) as {
+    ok: boolean;
+    sessions: Array<{ id: string; title: string; messageCount: number; traceCount: number }>;
+  };
+  assert.equal(sessionsJson.ok, true);
+  assert.equal(sessionsJson.sessions.length, 1);
+  const archived = sessionsJson.sessions[0]!;
+  assert.match(archived.title, /6乘以7是多少/);
+  assert.equal(archived.messageCount, 2);
+  assert.equal(archived.traceCount, 1);
+
+  const archivedHistoryJson = (await (
+    await fetch(`${baseUrl}/api/chat/history?sessionId=${encodeURIComponent(archived.id)}`, {
+      headers: authHeaders,
+    })
+  ).json()) as { ok: boolean; readonly: boolean; messages: Array<{ content: string }> };
+  assert.equal(archivedHistoryJson.ok, true);
+  assert.equal(archivedHistoryJson.readonly, true);
+  assert.equal(archivedHistoryJson.messages.length, 2);
+
+  const archivedStaticsJson = (await (
+    await fetch(`${baseUrl}/api/statics?sessionId=${encodeURIComponent(archived.id)}`, {
+      headers: authHeaders,
+    })
+  ).json()) as { ok: boolean; summary: { turns: number }; traces: unknown[] };
+  assert.equal(archivedStaticsJson.ok, true);
+  assert.equal(archivedStaticsJson.summary.turns, 1);
+  assert.equal(archivedStaticsJson.traces.length, 1);
+});
+
+test("WebConsoleServer controls the remote browser and streams its viewport", async (t) => {
+  const { baseUrl, authHeaders, recordedKeyboard, recordedMouse } = await startConsoleFixture(t);
+  const openRes = await fetch(`${baseUrl}/api/browser/action`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "open", url: "https://hato.test/login" }),
+  });
+  const openJson = (await openRes.json()) as { ok: boolean; status: BrowserStatus };
+  assert.equal(openJson.ok, true);
+  assert.equal(openJson.status.open, true);
+  assert.equal(openJson.status.displayMode, "xvfb");
+  assert.equal(openJson.status.xvfbDisplay, ":99");
+  assert.equal(openJson.status.url, "https://hato.test/login");
+
+  const mouseRes = await fetch(`${baseUrl}/api/browser/input`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "mouse", action: "click", x: 320, y: 240, button: "left" }),
+  });
+  assert.equal(mouseRes.status, 200);
+
+  const kbRes = await fetch(`${baseUrl}/api/browser/input`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "keyboard", action: "insertText", text: "hello" }),
+  });
+  assert.equal(kbRes.status, 200);
+  assert.equal(recordedMouse.length, 1);
+  assert.equal(recordedKeyboard.length, 1);
+
+  const shotRes = await fetch(`${baseUrl}/api/browser/screenshot`, { headers: authHeaders });
+  assert.equal(shotRes.status, 200);
+  assert.equal(shotRes.headers.get("content-type"), "image/jpeg");
+
+  const streamCtrl = new AbortController();
+  const streamRes = await fetch(`${baseUrl}/api/browser/stream`, {
+    headers: authHeaders,
+    signal: streamCtrl.signal,
+  });
+  assert.equal(streamRes.status, 200);
+  const reader = streamRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let decoded = "";
+  while (!(decoded.includes('"type":"status"') && decoded.includes('"type":"frame"'))) {
+    const nextChunk = await reader.read();
+    if (nextChunk.done) break;
+    decoded += decoder.decode(nextChunk.value, { stream: true });
+  }
+  streamCtrl.abort();
+  assert.match(decoded, /"type":"status"/);
+  assert.match(decoded, /"type":"frame"/);
+
+  const resizeRes = await fetch(`${baseUrl}/api/browser/action`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "resize", width: 1680, height: 960 }),
+  });
+  const resizeJson = (await resizeRes.json()) as { ok: boolean; status: BrowserStatus };
+  assert.deepEqual(resizeJson.status.viewport, { width: 1680, height: 960 });
+
+  const takeoverRes = await fetch(`${baseUrl}/api/browser/action`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "takeover" }),
+  });
+  assert.equal(takeoverRes.status, 200);
+
+  const resumeRes = await fetch(`${baseUrl}/api/browser/action`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "resume_takeover" }),
+  });
+  const resumeJson = (await resumeRes.json()) as { ok: boolean; status: BrowserStatus };
+  assert.equal(resumeJson.status.pendingTakeover, false);
+});
+
+test("WebConsoleServer reports the Worker CLI probes", async (t) => {
+  const { baseUrl, authHeaders } = await startConsoleFixture(t);
+  const cliProbeRes = await fetch(`${baseUrl}/api/worker/cli-probe`, {
+    headers: authHeaders,
+  });
+  assert.equal(cliProbeRes.status, 200);
+  const cliProbeJson = (await cliProbeRes.json()) as {
+    ok: boolean;
+    hatoOnlyScope: boolean;
+    probes: Array<{ backend: string }>;
+  };
+  assert.equal(cliProbeJson.ok, true);
+  assert.equal(cliProbeJson.hatoOnlyScope, true);
+  assert.deepEqual(
+    cliProbeJson.probes.map((p) => p.backend),
+    ["codex-cli", "antigravity-cli", "opencode-v2", "external-pi", "claude-code"],
+  );
+});
+
+test("WebConsoleServer lists tickets and hides internal execution logs from chat history", async (t) => {
+  const { baseUrl, authHeaders, repo } = await startConsoleFixture(t);
+  repo.createTicket({
+    id: "t_web_1",
+    canonicalUserId: "owner",
+    status: "running",
+    backend: "opencode-v2",
+    briefTitle: "查天气 Python 脚本",
+    originChannel: "web",
+    progressNote: "正在编写脚本",
+  });
+  const ticketsRes = await fetch(`${baseUrl}/api/tickets`, { headers: authHeaders });
+  assert.equal(ticketsRes.status, 200);
+  const ticketsJson = (await ticketsRes.json()) as {
+    ok: boolean;
+    tickets: Array<{ id: string; status: string; backend: string; originChannel: string }>;
+  };
+  assert.equal(ticketsJson.ok, true);
+  assert.equal(ticketsJson.tickets.length, 1);
+  assert.equal(ticketsJson.tickets[0]?.id, "t_web_1");
+  assert.equal(ticketsJson.tickets[0]?.originChannel, "web");
+
+  repo.appendRawMessage({
+    canonicalUserId: "owner",
+    channel: "web",
+    role: "executed_event",
+    content: "[工单 t_web_1 · 查天气 Python 脚本] (done): 内部执行日志",
+    createdAt: Date.now() + 100,
+  });
+  const historyAfterTicketRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
+  const historyAfterTicketJson = (await historyAfterTicketRes.json()) as {
+    ok: boolean;
+    messages: Array<{ role: string; content: string }>;
+  };
+  assert.equal(historyAfterTicketJson.ok, true);
+  assert.equal(
+    historyAfterTicketJson.messages.some((m) => m.content.includes("内部执行日志")),
+    false,
+  );
+});
+
+test("WebConsoleServer streams only the owner’s live traces and new trace records", async (t) => {
+  const { baseUrl, authHeaders, repo, liveTraceTracker } = await startConsoleFixture(t);
+  const traceEventsReceived: string[] = [];
+  const repoSubEvents: string[] = [];
+  const unsubRepo = repo.subscribeTurnTrace((info) => repoSubEvents.push(info.id));
+
+  const traceStreamCtrl = new AbortController();
+  const traceStreamRes = await fetch(`${baseUrl}/api/traces/stream`, {
+    headers: authHeaders,
+    signal: traceStreamCtrl.signal,
+  });
+  assert.equal(traceStreamRes.status, 200);
+  const traceReader = traceStreamRes.body!.getReader();
+  const traceDecoder = new TextDecoder();
+  let traceDecoded = "";
+
+  const firstTraceChunk = await traceReader.read();
+  traceDecoded += traceDecoder.decode(firstTraceChunk.value, { stream: true });
+  assert.match(traceDecoded, /"type":"snapshot"/);
+
+  liveTraceTracker.start({
+    id: "live_test_1",
+    canonicalUserId: "owner",
+    slot: "worker",
+    provider: "faux",
+    modelId: "w1",
+    api: "hato-faux",
+    userPreview: "实时运行测试",
+    startedAt: Date.now(),
+    progressNote: "正在执行工具",
+  });
+  liveTraceTracker.start({
+    id: "live_other_user",
+    canonicalUserId: "someone_else",
+    slot: "worker",
+    provider: "faux",
+    modelId: "w1",
+    api: "hato-faux",
+    userPreview: "不应泄漏给当前用户",
+    startedAt: Date.now(),
+  });
+  liveTraceTracker.finish("live_test_1");
+  liveTraceTracker.finish("live_other_user");
+
+  const insertedTraceId = repo.insertTurnTrace({
+    canonicalUserId: "owner",
+    slot: "worker",
+    provider: "builtin-pi",
+    modelId: "w1",
+    api: "hato-faux",
+    inputTokens: 12,
+    outputTokens: 5,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    userPreview: "完成测试",
+    recalledIds: [],
+    timeCardText: "ok",
+    toolCalls: ["run_command"],
+    steps: [],
+    latencyMs: 42,
+  });
+
+  while (
+    !(
+      traceDecoded.includes('"type":"active_update"') &&
+      traceDecoded.includes('"type":"trace_inserted"')
+    )
+  ) {
+    const next = await traceReader.read();
+    if (next.done) break;
+    traceDecoded += traceDecoder.decode(next.value, { stream: true });
+  }
+  traceStreamCtrl.abort();
+  unsubRepo();
+
+  for (const frame of parseSseFrames(traceDecoded)) {
+    traceEventsReceived.push(String(frame.type));
+  }
+  assert.ok(traceEventsReceived.includes("snapshot"));
+  assert.ok(traceEventsReceived.includes("active_update"));
+  assert.ok(traceEventsReceived.includes("trace_inserted"));
+  assert.equal(traceDecoded.includes("不应泄漏给当前用户"), false);
+  assert.ok(traceDecoded.includes(insertedTraceId));
+  assert.deepEqual(repoSubEvents, [insertedTraceId]);
+});
+
+test("anonymous console access is available only on a loopback listener", async (t) => {
+  await assert.rejects(startConsoleFixture(t, { host: "0.0.0.0", anonymous: true }), /authentication/);
+  const { baseUrl } = await startConsoleFixture(t, { anonymous: true });
+  assert.equal((await fetch(`${baseUrl}/api/config`)).status, 200);
+});
+
+test("configured console authentication fails closed when its token is missing at startup or removed on reload", async (t) => {
+  await assert.rejects(startConsoleFixture(t, { host: "0.0.0.0", missingToken: true }), /authentication/);
+  const { baseUrl, authHeaders, tokenEnvName, envPath } = await startConsoleFixture(t);
+  delete process.env[tokenEnvName];
+  reloadSecretEnv(envPath);
+  assert.equal((await fetch(`${baseUrl}/api/config`, { headers: authHeaders })).status, 200);
+  writeFileSync(envPath, "");
+  reloadSecretEnv(envPath);
+  const denied = await fetch(`${baseUrl}/api/config`, { headers: authHeaders });
+  assert.equal(denied.status, 401);
+  const health = await (await fetch(`${baseUrl}/api/health`)).json() as { authRequired: boolean };
+  assert.equal(health.authRequired, true);
+});
+
+test("rotating the console token closes established SSE subscriptions and allows reconnection with the new token", async (t) => {
+  const { baseUrl, authHeaders, tokenEnvName, repo, liveTraceTracker } = await startConsoleFixture(t);
+  repo.createTicket({ id: "t_rotate", status: "running", canonicalUserId: "owner", originChannel: "web", briefTitle: "rotation", backend: "builtin-pi" });
+  const signal = AbortSignal.timeout(4_000);
+  const paths = ["chat/events", "traces/stream", "logs/stream", "browser/stream", "tickets/stream?ticketId=t_rotate"];
+  const responses = await Promise.all(paths.map((path) => fetch(`${baseUrl}/api/${path}`, { headers: authHeaders, signal })));
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+  }
+
+  const reloaded = await fetch(`${baseUrl}/api/config/reload`, { method: "POST", headers: authHeaders });
+  assert.equal(reloaded.status, 200);
+  const publish = (id: string) => liveTraceTracker.start({
+    id, canonicalUserId: "owner", slot: "worker", provider: "faux", modelId: "w1",
+    api: "faux", userPreview: id, startedAt: Date.now(), progressNote: id,
+  });
+  publish("before_rotation");
+  const newToken = "new-test-session-token";
+  const rotated = await fetch(`${baseUrl}/api/config/secrets`, {
+    method: "PUT", headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ updates: { [tokenEnvName]: newToken } }),
+  });
+  assert.equal(rotated.status, 200);
+  publish("after_rotation");
+  const bodies = await Promise.all(responses.map((response) => response.text()));
+  assert.match(bodies[1]!, /before_rotation/);
+  assert.doesNotMatch(bodies[1]!, /after_rotation/);
+  assert.equal((await fetch(`${baseUrl}/api/traces/stream`, { headers: authHeaders, signal })).status, 401);
+  const fresh = await fetch(`${baseUrl}/api/traces/stream`, { headers: { Authorization: `Bearer ${newToken}` }, signal });
+  assert.equal(fresh.status, 200);
+  const reader = fresh.body!.getReader();
+  try {
+    let received = "";
+    while (!received.includes("after_rotation")) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      received += new TextDecoder().decode(chunk.value);
+    }
+  } finally {
+    await reader.cancel();
+  }
+});
+
+test("token revocation ends an in-flight chat stream and cancels its model turn", async (t) => {
+  const { baseUrl, authHeaders, tokenEnvName, faux } = await startConsoleFixture(t);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let modelSignal: AbortSignal | undefined;
+  faux.setResponses([async (_ctx, options) => {
+    modelSignal = options?.signal;
+    modelSignal?.addEventListener("abort", () => release.resolve(), { once: true });
+    started.resolve();
+    await release.promise;
+    return fauxAssistantMessage("post_revocation_message");
+  }]);
+  const deadline = AbortSignal.timeout(4_000);
+  const chat = fetch(`${baseUrl}/api/chat/send`, {
+    method: "POST", headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ text: "hello" }), signal: deadline,
+  }).then((res) => res.text());
+  try {
+    await started.promise;
+    const cleared = await fetch(`${baseUrl}/api/config/secrets`, {
+      method: "PUT", headers: { ...authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ updates: { [tokenEnvName]: null } }), signal: deadline,
+    });
+    assert.equal(cleared.status, 200);
+    const frames = await chat;
+    assert.equal(modelSignal?.aborted, true);
+    assert.doesNotMatch(frames, /post_revocation_message/);
+  } finally {
+    release.resolve();
   }
 });
 
@@ -911,7 +1048,7 @@ reasoning = true
       listAvailableModels: () => modelRegistry.listTargets(),
       setModelSlot: () => ({ slot: "persona", target: "relay/m1", api: "openai-completions", baseUrl: "" }),
       reloadAll: async () => reloadAll(),
-      forceCompact: async (uid) => compaction.forceCompact(uid),
+      forceCompact: async (uid) => compaction.runIdleCommit(uid),
       resetContext: async (uid) => repo.resetWorkingContext(uid),
     }),
     reloadAll,
@@ -919,6 +1056,7 @@ reasoning = true
 
   try {
     const addr = await server.start();
+    assert.ok(addr);
     const baseUrl = `http://127.0.0.1:${addr.port}`;
     const authHeaders = {
       Authorization: `Bearer ${secretToken}`,
@@ -1132,8 +1270,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
       listAvailableModels: () => [],
       setModelSlot: () => ({ slot: "persona", target: "faux-provider/faux-persona-1", api: "hato-faux-api", baseUrl: "" }),
       reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
-      forceCompact: async () => ({ compacted: false, message: "" }),
-      resetContext: async () => ({ deletedCount: 0 }),
+      forceCompact: async () => false,
+      resetContext: async (uid) => repo.resetWorkingContext(uid),
     }),
     reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
   });
@@ -1262,8 +1400,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
       listAvailableModels: () => [],
       setModelSlot: () => ({ slot: "persona", target: "faux-provider/faux-persona-1", api: "hato-faux-api", baseUrl: "" }),
       reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
-      forceCompact: async () => ({ compacted: false, message: "" }),
-      resetContext: async () => ({ deletedCount: 0 }),
+      forceCompact: async () => false,
+      resetContext: async (uid) => repo.resetWorkingContext(uid),
     }),
     reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
   });
@@ -1550,8 +1688,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
     resolveClassifierDecision = r;
   });
 
-  const dispatcher: WorkerDispatcher = {
-    start: async () => {
+  const dispatcher: WorkerExecutionDispatcher = {
+    execute: async () => {
       workerStartCount += 1;
       return {
         ticket_id: "t_web_stop_p1",
@@ -1580,7 +1718,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   };
 
   const router = {
-    routeDelegation: async (): Promise<RouterDecision> => ({
+    routeDelegation: async () => ({
       decision: "needs_input",
       brief_title: "测试工单",
       question: "请确认路径",
@@ -1591,19 +1729,12 @@ hindsight_llm = "faux-provider/faux-persona-1"
     },
   } as unknown as NeutralRouter;
 
-  const bus = {
-    sendText: async () => ({ platformMsgId: "m1" }),
-    sendPhoto: async () => ({ platformMsgId: "m2" }),
-    sendFile: async () => ({ platformMsgId: "m3" }),
-    sendChatAction: async () => {},
-  } as unknown as OutboundBus;
-
   const coordinator = new TicketCoordinator({
     getHatoConfig: () => currentConfig,
     repo,
     router,
     dispatcher,
-    bus,
+    bus: new EventBus(),
   });
 
   repo.createTicket({
@@ -1613,7 +1744,6 @@ hindsight_llm = "faux-provider/faux-persona-1"
     backend: "builtin-pi",
     briefTitle: "等待回复工单",
     originChannel: "web",
-    resultJson: JSON.stringify({ question: "请提供参数" }),
     mandateJson: JSON.stringify({
       workspace_mode: "isolated",
       workspace_dir: tempDir,
@@ -1625,6 +1755,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
       confirm_before: [],
     }),
   });
+
+  repo.updateTicket("t_web_stop_p1", { resultJson: JSON.stringify({ question: "请提供参数" }) });
 
   const fakeRuntime = {
     refreshTranscriptFromDb: () => {},
@@ -1643,6 +1775,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -1656,7 +1789,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   try {
@@ -1800,6 +1933,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -1812,7 +1946,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   const sendChunkedUpload = (
@@ -2027,6 +2161,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -2039,7 +2174,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   try {
@@ -2096,16 +2231,11 @@ test("WebConsoleServer aborts paused upload POST /api/chat/send immediately on /
   process.env[tokenEnvName] = secretToken;
   writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
 
-  const currentConfig = createDefaultHatoConfig({
-    timezone: "UTC",
-    userName: "Owner",
-    aiName: "Hato",
-    presetId: "custom",
-  });
-  currentConfig.web.console.enabled = true;
-  currentConfig.web.console.host = "127.0.0.1";
-  currentConfig.web.console.port = 0;
-  currentConfig.web.console.auth_token_env = tokenEnvName;
+  const currentConfig = createDefaultHatoConfig();
+  currentConfig.owner.timezone = "UTC";
+  currentConfig.web = { ...currentConfig.web, console: {
+    enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName,
+  } };
   writeHatoConfig(hatoTomlPath, currentConfig);
 
   const dbHandle = openDatabase(":memory:");
@@ -2148,7 +2278,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   );
   const liveTraceTracker = new LiveTraceTracker();
   const fakeBrowserRuntime = {
-    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    getStatus: closedBrowserStatus,
     isPendingTakeover: () => false,
     onEvent: () => () => {},
   } as unknown as BrowserRuntime;
@@ -2171,6 +2301,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -2183,7 +2314,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   try {
@@ -2279,16 +2410,11 @@ test("WebConsoleServer aborts queued turn waiting on actorLock immediately on /a
   process.env[tokenEnvName] = secretToken;
   writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
 
-  const currentConfig = createDefaultHatoConfig({
-    timezone: "UTC",
-    userName: "Owner",
-    aiName: "Hato",
-    presetId: "custom",
-  });
-  currentConfig.web.console.enabled = true;
-  currentConfig.web.console.host = "127.0.0.1";
-  currentConfig.web.console.port = 0;
-  currentConfig.web.console.auth_token_env = tokenEnvName;
+  const currentConfig = createDefaultHatoConfig();
+  currentConfig.owner.timezone = "UTC";
+  currentConfig.web = { ...currentConfig.web, console: {
+    enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName,
+  } };
   writeHatoConfig(hatoTomlPath, currentConfig);
 
   const dbHandle = openDatabase(":memory:");
@@ -2331,7 +2457,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   );
   const liveTraceTracker = new LiveTraceTracker();
   const fakeBrowserRuntime = {
-    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    getStatus: closedBrowserStatus,
     isPendingTakeover: () => false,
     onEvent: () => () => {},
   } as unknown as BrowserRuntime;
@@ -2367,6 +2493,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -2379,7 +2506,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   try {
@@ -2445,24 +2572,18 @@ test("WebConsoleServer stop() aborts slow PersonaRuntime auto-recall cleanly and
   process.env[tokenEnvName] = secretToken;
   writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
 
-  const currentConfig = createDefaultHatoConfig({
-    timezone: "UTC",
-    userName: "Owner",
-    aiName: "Hato",
-    presetId: "custom",
-  });
-  currentConfig.web.console.enabled = true;
-  currentConfig.web.console.host = "127.0.0.1";
-  currentConfig.web.console.port = 0;
+  const currentConfig = createDefaultHatoConfig();
+  currentConfig.owner.timezone = "UTC";
+  currentConfig.web = { ...currentConfig.web, console: {
+    enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName,
+  } };
   const promptsDir = join(tempDir, "prompts");
   mkdirSync(promptsDir, { recursive: true });
   writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
   currentConfig.paths.prompts_dir = promptsDir;
-  currentConfig.web.console.auth_token_env = tokenEnvName;
   currentConfig.memory = {
     ...currentConfig.memory,
     recall: {
-      enabled: true,
       mode: "auto",
       max_results: 5,
       min_query_chars: 1,
@@ -2520,7 +2641,7 @@ hindsight_llm = "faux-recall/p1"
   );
   const liveTraceTracker = new LiveTraceTracker();
   const fakeBrowserRuntime = {
-    getStatus: (): BrowserStatus => ({ running: false, pendingTakeover: false }),
+    getStatus: closedBrowserStatus,
     isPendingTakeover: () => false,
     onEvent: () => () => {},
   } as unknown as BrowserRuntime;
@@ -2576,6 +2697,7 @@ hindsight_llm = "faux-recall/p1"
 
   const server = new WebConsoleServer({
     hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
     envPath,
     staticDir,
     getConfig: () => currentConfig,
@@ -2588,7 +2710,7 @@ hindsight_llm = "faux-recall/p1"
     getBrowserRuntime: () => fakeBrowserRuntime,
     getLiveTraceTracker: () => liveTraceTracker,
     getSlashDeps: () => ({} as never),
-    reloadAll: async () => ({ ok: true }),
+    reloadAll: async () => ({ slots: [], proxyCount: 0 }),
   });
 
   try {
@@ -2668,6 +2790,7 @@ hindsight_llm = "faux-recall/p1"
     activeRuntime = stuckRuntime;
     const server3 = new WebConsoleServer({
       hatoConfigPath: hatoTomlPath,
+      modelsConfigPath: modelsTomlPath,
       envPath,
       staticDir,
       getConfig: () => currentConfig,
@@ -2680,7 +2803,7 @@ hindsight_llm = "faux-recall/p1"
       getBrowserRuntime: () => fakeBrowserRuntime,
       getLiveTraceTracker: () => liveTraceTracker,
       getSlashDeps: () => ({} as never),
-      reloadAll: async () => ({ ok: true }),
+      reloadAll: async () => ({ slots: [], proxyCount: 0 }),
     });
     const addr3 = await server3.start();
     assert.ok(addr3);

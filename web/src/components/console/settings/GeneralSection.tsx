@@ -374,7 +374,7 @@ export function GeneralSection({
             onCheckedChange={(on) => setConsoleCfg({ enabled: on })}
           />
         </SettingsRow>
-        <SettingsRow title="监听地址" description="默认仅本机可访问，公网暴露建议配合访问令牌（修改需重启服务生效）">
+        <SettingsRow title="监听地址" description="默认仅限本机。其他监听地址需要访问令牌，修改地址后重启生效。">
           <div className="w-full sm:w-52">
             <ConsoleInput
               size="sm"
@@ -396,14 +396,14 @@ export function GeneralSection({
         </SettingsRow>
         <SettingsRow
           title="访问令牌环境变量"
-          description="填写环境变量名以启用登录验证，留空则直接访问"
+          description="填写存放令牌的环境变量名。仅本机回环监听可以留空。"
         >
           <div className="w-full sm:w-64">
             <ConsoleInput
               size="sm"
               value={consoleCfg.auth_token_env ?? ""}
               onChange={(v) => setConsoleCfg({ auth_token_env: v.trim() || undefined })}
-              placeholder="留空免验证"
+              placeholder="例如 HATO_CONSOLE_TOKEN"
             />
           </div>
         </SettingsRow>

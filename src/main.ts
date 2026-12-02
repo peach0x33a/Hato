@@ -518,12 +518,18 @@ async function main(): Promise<void> {
   const reloadAll = async () => {
     const prevSnapshot = captureReloadSnapshot(hatoConfig, modelRegistry, personaRuntime);
 
-    reloadSecretEnv();
-    const nextConfig = loadHatoConfig(HATO_CONFIG_PATH);
-    setLogTimezone(nextConfig.owner.timezone);
-    modelRegistry.reload();
-    proxyRouter.reload(nextConfig.network?.proxies ?? []);
-    hatoConfig = nextConfig;
+    let nextConfig: HatoConfig;
+    try {
+      reloadSecretEnv(APP_PATHS.envPath);
+      nextConfig = loadHatoConfig(HATO_CONFIG_PATH);
+      setLogTimezone(nextConfig.owner.timezone);
+      modelRegistry.reload();
+      proxyRouter.reload(nextConfig.network?.proxies ?? []);
+      hatoConfig = nextConfig;
+    } finally {
+      // A credentials reload can succeed even when parsing the next configuration fails.
+      webConsoleServer?.refreshStreamAuthorization();
+    }
     void warmExternalCliCapabilities(nextConfig);
     debouncer.updateDelay(nextConfig.gateway.debounce_ms);
     compactionManager.updateConfig(buildCompactionConfig(nextConfig));

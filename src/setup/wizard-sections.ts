@@ -13,6 +13,7 @@ import {
   resolveTavilySearchConfig,
   resolveUpdatesConfig,
   resolveWebBrowserConfig,
+  isLoopbackHost,
   resolveWebConsoleConfig,
   resolveWebFetchConfig,
   resolveWorkerExecutionMode,
@@ -1935,12 +1936,12 @@ export async function promptFullWebStep(
       integer: true,
     });
     const authEnv = await promptText({
-      message: "访问令牌环境变量名 (auth_token_env，留空则自动生成或无需固定环境变量)",
+      message: "访问令牌环境变量名 (auth_token_env，非回环监听必填)",
       defaultValue: consoleCfg.authTokenEnv ?? "",
-      placeholder: "例如 HATO_CONSOLE_TOKEN（可留空）",
+      placeholder: "例如 HATO_CONSOLE_TOKEN",
       validate: (v) => {
         const trimmed = v.trim();
-        if (!trimmed) return undefined;
+        if (!trimmed) return isLoopbackHost(host) ? undefined : "非回环监听需要配置访问令牌";
         return !/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed) ? "请输入合法的环境变量名" : undefined;
       },
     });

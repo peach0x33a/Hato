@@ -131,6 +131,22 @@ import {
   type ExternalCliProbeEntry,
 } from "../worker/cli-probe.js";
 
+function consoleAuthPolicy(cfg: ReturnType<typeof resolveWebConsoleConfig>, boundHost: string) {
+  return {
+    required: Boolean(cfg.authTokenEnv) || !isLoopbackHost(cfg.host) || !isLoopbackHost(boundHost),
+    token: getOptionalSecret(cfg.authTokenEnv),
+  };
+}
+
+function hasConsoleAuthorization(req: IncomingMessage, policy: ReturnType<typeof consoleAuthPolicy>): boolean {
+  if (!policy.token) return !policy.required;
+  const authHeader = req.headers.authorization ?? "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (bearer && timingSafeTokenEqual(bearer, policy.token)) return true;
+  const customHeader = req.headers["x-hato-token"];
+  return typeof customHeader === "string" && timingSafeTokenEqual(customHeader.trim(), policy.token);
+}
+
 export interface WebConsoleReloadResult {
   slots: Array<{ slot: string; target: string; api: string; baseUrl: string }>;
   proxyCount: number;
@@ -238,7 +254,7 @@ function inferServerTicketAbortOutcome(res: {
  */
 export class WebConsoleServer {
   private server: http.Server | null = null;
-  private boundPort: number | null = null;
+  private boundAddress: { host: string; port: number } | null = null;
   private readonly startedAtMs = Date.now();
   private readonly envPath: string;
   private readonly staticDir: string;
@@ -257,6 +273,7 @@ export class WebConsoleServer {
   private stopped = false;
   private readonly webTurnContext = new AsyncLocalStorage<WebTurnEntry>();
   private readonly parsedBodyCache = new WeakMap<IncomingMessage, unknown>();
+  private readonly protectedStreams = new Map<ServerResponse, { req: IncomingMessage; cancel?: () => void }>();
   private readonly chatEventClients = new Set<ServerResponse>();
   private readonly tgProfileCache = new Map<
     string,
@@ -596,14 +613,24 @@ export class WebConsoleServer {
       ? this.createWebTurnEntry(uid, earlyTurnId)
       : null;
 
+    const revoked = new AbortController();
+    this.trackProtectedStream(req, res, () => {
+      revoked.abort();
+      if (entry) {
+        entry.cancelled = true;
+        entry.status = "cancelled";
+        entry.abortController.abort();
+      }
+    });
+
     const turnPromise = (async () => {
       try {
         let body: { turnId?: unknown };
         const shutdownSignal = this.shutdownAbortController?.signal;
-        const readSignal =
-          entry && shutdownSignal
-            ? AbortSignal.any([entry.abortController.signal, shutdownSignal])
-            : entry?.abortController.signal ?? shutdownSignal;
+        const signals = [revoked.signal];
+        if (entry) signals.push(entry.abortController.signal);
+        if (shutdownSignal) signals.push(shutdownSignal);
+        const readSignal = AbortSignal.any(signals);
         try {
           body = (await this.readCachedJsonBody(req, {
             signal: readSignal,
@@ -633,6 +660,7 @@ export class WebConsoleServer {
           }
           throw err;
         }
+        if (revoked.signal.aborted) return;
         if (!entry) {
           const bodyTurnId =
             typeof body?.turnId === "string" && body.turnId.trim().length > 0
@@ -724,9 +752,7 @@ export class WebConsoleServer {
   }
 
   getAddress(): { host: string; port: number } | null {
-    if (!this.server || this.boundPort === null) return null;
-    const cfg = resolveWebConsoleConfig(this.deps.getConfig());
-    return { host: cfg.host, port: this.boundPort };
+    return this.boundAddress ? { ...this.boundAddress } : null;
   }
 
   invalidateBotProfileCache(channel?: "tg" | "qq"): void {
@@ -745,19 +771,17 @@ export class WebConsoleServer {
     const cfg = resolveWebConsoleConfig(this.deps.getConfig());
     if (!cfg.enabled) return null;
     if (this.server) return this.getAddress();
+    const auth = consoleAuthPolicy(cfg, cfg.host);
+    if (auth.required && !auth.token) {
+      throw new Error("Web Console authentication requires a configured auth_token_env and a non-empty token.");
+    }
     this.stopping = false;
     this.stopped = false;
     this.shutdownAbortController = new AbortController();
     this.modelsDevRegistry.warmCache();
-    if (!isLoopbackHost(cfg.host) && !getOptionalSecret(cfg.authTokenEnv)) {
-      const msg = cfg.authTokenEnv
-        ? `Web Console is bound to non-loopback host "${cfg.host}" without ${cfg.authTokenEnv}. Set ${cfg.authTokenEnv} in .env if exposed beyond a trusted LAN.`
-        : `Web Console is bound to non-loopback host "${cfg.host}" without auth_token_env configured. Set [web.console].auth_token_env in hato.toml and the corresponding token in .env if exposed beyond a trusted LAN.`;
-      logWarn("WEB", msg);
-    }
 
     const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res, cfg.host);
     });
 
     await new Promise<void>((resolveListen, rejectListen) => {
@@ -770,9 +794,30 @@ export class WebConsoleServer {
 
     const addr = server.address();
     this.server = server;
-    this.boundPort = addr && typeof addr !== "string" ? addr.port : cfg.port;
-    logInfo("WEB", `console listening on http://${cfg.host}:${this.boundPort}`);
-    return { host: cfg.host, port: this.boundPort };
+    const port = addr && typeof addr !== "string" ? addr.port : cfg.port;
+    this.boundAddress = { host: cfg.host, port };
+    logInfo("WEB", `console listening on http://${cfg.host}:${port}`);
+    return { host: cfg.host, port };
+  }
+
+  private trackProtectedStream(req: IncomingMessage, res: ServerResponse, cancel?: () => void): void {
+    this.protectedStreams.set(res, { req, cancel });
+    res.once("close", () => this.protectedStreams.delete(res));
+  }
+
+  /** Revalidate open streams once when the effective configuration or credentials change. */
+  refreshStreamAuthorization(): void {
+    if (!this.boundAddress || this.protectedStreams.size === 0) return;
+    const policy = consoleAuthPolicy(resolveWebConsoleConfig(this.deps.getConfig()), this.boundAddress.host);
+    for (const [res, { req, cancel }] of this.protectedStreams) {
+      if (hasConsoleAuthorization(req, policy)) continue;
+      this.protectedStreams.delete(res);
+      if (!res.writableEnded) {
+        if (res.headersSent) res.end();
+        else sendJson(res, 401, { ok: false, error: "Unauthorized" });
+      }
+      cancel?.();
+    }
   }
 
   async stop(options?: { drainTimeoutMs?: number }): Promise<{ drained: boolean }> {
@@ -781,7 +826,7 @@ export class WebConsoleServer {
     const drainTimeoutMs = options?.drainTimeoutMs ?? 10_000;
     const srv = this.server;
     this.server = null;
-    this.boundPort = null;
+    this.boundAddress = null;
 
     const closePromise = srv
       ? new Promise<void>((resolveClose) => srv.close(() => resolveClose()))
@@ -837,15 +882,14 @@ export class WebConsoleServer {
     return { drained };
   }
 
-  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleRequest(req: IncomingMessage, res: ServerResponse, boundHost: string): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(req.url ?? "/", "http://localhost");
     const pathname = parsedUrl.pathname;
 
     try {
       if (pathname.startsWith("/api/")) {
-        const consoleCfg = resolveWebConsoleConfig(this.deps.getConfig());
-        const csrfCheck = validateRequestOriginAndHost(req, method, consoleCfg.host);
+        const csrfCheck = validateRequestOriginAndHost(req, method, boundHost);
         if (!csrfCheck.ok) {
           sendJson(res, 403, { ok: false, error: csrfCheck.error });
           return;
@@ -855,7 +899,7 @@ export class WebConsoleServer {
       if (pathname === "/api/health" && method === "GET") {
         const hato = this.deps.getConfig();
         const consoleCfg = resolveWebConsoleConfig(hato);
-        const authSecret = getOptionalSecret(consoleCfg.authTokenEnv);
+        const auth = consoleAuthPolicy(consoleCfg, boundHost);
         const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
         let inDocker = existsSync("/.dockerenv");
         if (!inDocker) {
@@ -904,27 +948,30 @@ export class WebConsoleServer {
           uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
           telegramEnabled: hato.gateway.telegram.enabled,
           pendingTakeover: this.deps.getBrowserRuntime().isPendingTakeover(),
-          authRequired: Boolean(authSecret),
-          unauthenticatedPublicBind: !isLoopbackHost(consoleCfg.host) && !authSecret,
+          authRequired: auth.required,
+          unauthenticatedPublicBind: false,
           runtime: {
             isRoot,
             inDocker,
             showRootWarning: isRoot && !inDocker,
           },
           console: {
-            host: consoleCfg.host,
-            port: this.boundPort ?? consoleCfg.port,
+            host: boundHost,
+            port: this.boundAddress?.port ?? consoleCfg.port,
           },
         });
         return;
       }
 
       if (pathname.startsWith("/api/")) {
-        if (!this.isAuthorized(req, pathname, parsedUrl)) {
+        if (!this.isAuthorized(req, pathname, parsedUrl, boundHost)) {
           sendJson(res, 401, { ok: false, error: "Unauthorized: invalid or missing console token" });
           return;
         }
 
+        if (method === "GET" && (pathname.endsWith("/stream") || pathname === "/api/chat/events")) {
+          this.trackProtectedStream(req, res);
+        }
         if (pathname === "/api/overview" && method === "GET") {
           await this.handleGetOverview(res);
           return;
@@ -1086,6 +1133,7 @@ export class WebConsoleServer {
         if (await tryHandleMediaNotebookRoute(this.deps, req, res, pathname, method, parsedUrl)) {
           return;
         }
+        if (res.writableEnded) return;
         if (pathname === "/api/tickets" && method === "GET") {
           this.handleListTickets(res, parsedUrl);
           return;
@@ -1149,19 +1197,12 @@ export class WebConsoleServer {
     }
   }
 
-  private isAuthorized(req: IncomingMessage, pathname: string, parsedUrl: URL): boolean {
+  private isAuthorized(req: IncomingMessage, pathname: string, parsedUrl: URL, boundHost: string): boolean {
     const consoleCfg = resolveWebConsoleConfig(this.deps.getConfig());
-    const requiredToken = getOptionalSecret(consoleCfg.authTokenEnv);
-    if (!requiredToken) return true;
-
-    const authHeader = req.headers.authorization ?? "";
-    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (bearer && timingSafeTokenEqual(bearer, requiredToken)) return true;
-
-    const customHeader = req.headers["x-hato-token"];
-    if (typeof customHeader === "string" && timingSafeTokenEqual(customHeader.trim(), requiredToken)) {
-      return true;
-    }
+    const policy = consoleAuthPolicy(consoleCfg, boundHost);
+    if (hasConsoleAuthorization(req, policy)) return true;
+    const requiredToken = policy.token;
+    if (!requiredToken) return false;
 
     // Support query token exclusively for image <img> tags on sticker & notebook thumbnails.
     if (
@@ -1585,6 +1626,11 @@ export class WebConsoleServer {
   private async handleSaveHato(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const payload = (await readJsonBody(req)) as { config?: unknown };
     const validated = validateHatoConfigObject(payload.config, this.deps.hatoConfigPath);
+    const cfg = resolveWebConsoleConfig(validated);
+    const auth = consoleAuthPolicy(cfg, this.boundAddress?.host ?? cfg.host);
+    if (cfg.enabled && auth.required && !auth.token) {
+      throw new HttpStatusError(400, "Set the Web Console token before saving this authentication or bind configuration.");
+    }
     const writeRes = await this.configMutation.writeHatoConfigAndReload(validated, { backup: true });
     sendJson(res, 200, {
       ok: true,

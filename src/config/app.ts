@@ -366,6 +366,12 @@ export interface ResolvedWebConsoleConfig {
   authTokenEnv?: string;
 }
 
+export const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
 /**
  * Resolve effective web console HTTP server config with loopback defaults.
  */
@@ -934,8 +940,6 @@ export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoo
   };
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
 /**
  * Enforces Antigravity ToS local single-user compliance when `persona.loop = "agy"`.
  */
@@ -945,8 +949,7 @@ export function assertAgyPersonaCompliance(config: HatoConfig): void {
   }
   const webConsole = config.web?.console;
   if (webConsole?.enabled) {
-    const host = webConsole.host.trim().toLowerCase();
-    if (!LOOPBACK_HOSTS.has(host)) {
+    if (!isLoopbackHost(webConsole.host)) {
       throw new Error(
         `Compliance error: persona.loop="agy" is restricted to local single-user use and cannot be enabled when web.console.host="${webConsole.host}" is non-loopback.`,
       );

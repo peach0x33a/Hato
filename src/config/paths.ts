@@ -1,6 +1,17 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+
+// The CLI imports this module before changing to the package directory.
+const startupDotEnvPath = resolve(".env");
+
+export function isStartupDotEnv(path: string): boolean {
+  try {
+    return realpathSync(path) === realpathSync(startupDotEnvPath);
+  } catch {
+    return false;
+  }
+}
 
 export interface HatoConfigPaths {
   homeDir: string;

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, resolve, sep } from "node:path";
+import { isLoopbackHost } from "../config/app.js";
 
 export class HttpStatusError extends Error {
   constructor(
@@ -13,13 +14,9 @@ export class HttpStatusError extends Error {
   }
 }
 
-export const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+export { isLoopbackHost, LOOPBACK_HOSTS } from "../config/app.js";
 const MAX_CACHE_ENTRIES = 200;
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
-
-export function isLoopbackHost(host: string): boolean {
-  return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
-}
 
 export function timingSafeTokenEqual(provided: string, expected: string): boolean {
   if (provided.length === 0 || expected.length === 0) return false;
