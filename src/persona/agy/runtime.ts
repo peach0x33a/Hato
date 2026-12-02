@@ -50,6 +50,7 @@ interface ActiveAgyTurn {
   toolCalls: string[];
   initialization: AbortController;
   promptStarted: boolean;
+  receivedPlatformMessages: Set<string>;
   steerDebounceTimer: ReturnType<typeof setTimeout> | null;
   pendingSteerMessages: InboundMessage[];
   inFlightSteerPromises: Promise<AcpPromptOutcome>[];
@@ -319,6 +320,11 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       return { action: "none" };
     }
 
+    const messageKey = `${msg.channel}:${msg.platformMsgId}`;
+    if (turn.receivedPlatformMessages.has(messageKey)) {
+      return { action: "steered", shouldSendAck: false };
+    }
+
     if (EXPLICIT_STOP_RE.test(msg.text.trim())) {
       this.abortActiveTurn(msg.canonicalUserId);
       return { action: "aborted" };
@@ -340,6 +346,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       attachments: msg.attachments,
       createdAt: turn.lastUserCreatedAt,
     });
+    turn.receivedPlatformMessages.add(messageKey);
     turn.pendingSteerMessages.push(msg);
     if (turn.steerDebounceTimer) clearTimeout(turn.steerDebounceTimer);
     const debounceMs = resolvePersonaLoopConfig(this.hatoConfig).agy.steerDebounceMs;
@@ -446,6 +453,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       toolCalls: [],
       initialization: new AbortController(),
       promptStarted: false,
+      receivedPlatformMessages: new Set([`${batch.originChannel}:${batch.latestPlatformMsgId}`]),
       steerDebounceTimer: null,
       pendingSteerMessages: [],
       inFlightSteerPromises: [],

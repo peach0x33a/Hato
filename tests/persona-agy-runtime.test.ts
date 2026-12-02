@@ -437,7 +437,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     }
   }
 
-  test("AgyPersonaRuntime delivers and persists a steer queued just before the active prompt finishes", async () => {
+  test("AgyPersonaRuntime persists and delivers a redelivered steer once when the active prompt finishes", async () => {
     const { runtime, repo, seenPromptsPath, close } = makeRuntime();
     try {
       const turn = runtime.handleUserBatch(makeBatch("WAIT_FOR_STEER", "first"));
@@ -452,10 +452,11 @@ hindsight_llm = "faux-provider/faux-persona-1"
       };
       expect(runtime.handleIncomingDuringActiveTurn(imageMessage).action).toBe("none");
       expect(runtime.handleIncomingDuringActiveTurn(message).action).toBe("steered");
+      expect(runtime.handleIncomingDuringActiveTurn({ ...message }).action).toBe("steered");
       writeFileSync(seenPromptsPath + ".finish-prompt", "");
       expect((await turn).bubbles).toEqual(["收到插话"]);
       const seen: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
-      expect(seen.filter((entry) => entry === message.text)).toHaveLength(1);
+      expect(seen.filter((entry) => entry.includes(message.text))).toEqual([message.text]);
       expect(repo.listRecentMessages("owner").filter((entry) => entry.platformMsgId === message.platformMsgId)).toHaveLength(1);
     } finally {
       await close();
