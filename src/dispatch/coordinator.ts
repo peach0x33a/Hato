@@ -30,7 +30,7 @@ import type { LiveTraceTracker } from "../stats/live-trace.js";
 import { computeTurnMetrics } from "../stats/metrics.js";
 import { logError, logInfo, summarizeError } from "../utils/logger.js";
 import type { TicketActivitySink, WorkerExecutionDispatcher } from "../contracts/worker.js";
-import { isValidCronExpression, matchesCronExpression } from "./script-scheduler.js";
+import { isValidCronExpression, nextCronTime } from "./script-scheduler.js";
 import { parseLocalDateTimeToEpochMs } from "../time/clock.js";
 import type { NeutralRouter } from "./router.js";
 import {
@@ -610,6 +610,7 @@ export class TicketCoordinator {
 
     if (decision.decision === "schedule_op") {
       let applied = false;
+      let invalidSchedule = false;
       if (decision.target_type === "script") {
         if (decision.action === "delete") {
           applied = this.deps.repo.deleteScript(decision.target_id);
@@ -617,10 +618,14 @@ export class TicketCoordinator {
           applied = this.deps.repo.updateScriptSchedule(decision.target_id, {
             enabled: decision.action === "resume",
           });
-        } else if (decision.action === "reschedule" && decision.cron_expr) {
-          applied = this.deps.repo.updateScriptSchedule(decision.target_id, {
-            cronExpr: decision.cron_expr,
-          });
+        } else if (decision.action === "reschedule") {
+          const cron = decision.cron_expr?.trim();
+          const tz = this.deps.getHatoConfig().owner.timezone;
+          if (cron && nextCronTime(cron, Date.now(), tz) !== null) {
+            applied = this.deps.repo.updateScriptSchedule(decision.target_id, { cronExpr: cron });
+          } else {
+            invalidSchedule = true;
+          }
         }
       } else if (decision.target_type === "open_loop") {
         if (decision.action === "reschedule") {
@@ -628,13 +633,11 @@ export class TicketCoordinator {
           const nextDueAt = decision.cron_expr
             ? resolveNextDueAtFromExpr(decision.cron_expr, tz)
             : null;
-          applied =
-            nextDueAt !== null
-              ? this.deps.repo.updateOpenLoop(decision.target_id, {
-                  status: "pending",
-                  dueAt: nextDueAt,
-                })
-              : this.deps.repo.updateOpenLoopStatus(decision.target_id, "pending");
+          if (nextDueAt === null) {
+            invalidSchedule = true;
+          } else {
+            applied = this.deps.repo.updateOpenLoop(decision.target_id, { status: "pending", dueAt: nextDueAt });
+          }
         } else {
           const nextStatus =
             decision.action === "delete"
@@ -648,7 +651,9 @@ export class TicketCoordinator {
 
       const summary = applied
         ? `已执行调度修改: ${decision.summary}`
-        : `未找到目标调度项 (${decision.target_id})，未作变更`;
+        : invalidSchedule
+          ? "无效或已过期的调度时间，原计划保持不变"
+          : `未找到目标调度项 (${decision.target_id})，未作变更`;
 
       const updated = this.deps.repo.transitionTicketStatus(ticketId, {
         fromStatuses: ["routing"],
@@ -1155,26 +1160,15 @@ function resolveNextDueAtFromExpr(expr: string, timeZone: string, nowMs = Date.n
   if (!trimmed) return null;
 
   if (isValidCronExpression(trimmed)) {
-    const startMinuteMs = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
-    const maxLookaheadMinutes = 31 * 24 * 60;
-    for (let i = 0; i < maxLookaheadMinutes; i += 1) {
-      const candidate = startMinuteMs + i * 60_000;
-      if (matchesCronExpression(trimmed, candidate, timeZone)) {
-        return candidate;
-      }
-    }
-    return null;
+    return nextCronTime(trimmed, nowMs, timeZone);
   }
 
-  const localParsed = parseLocalDateTimeToEpochMs(trimmed, timeZone);
-  if (localParsed !== null && Number.isFinite(localParsed)) {
-    return localParsed;
-  }
-
-  const isoParsed = Date.parse(trimmed);
-  if (Number.isFinite(isoParsed)) {
-    return isoParsed;
-  }
-
-  return null;
+  // Date.parse normalizes impossible dates, e.g. February 30. Reject them before
+  // timezone conversion so a mistyped date can never silently move a reminder.
+  const parts = /^(\d{4})-(\d{2})-(\d{2})(?:$|[ T])/.exec(trimmed);
+  if (!parts) return null;
+  const date = new Date(Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3])));
+  if (date.toISOString().slice(0, 10) !== trimmed.slice(0, 10)) return null;
+  const parsed = parseLocalDateTimeToEpochMs(trimmed, timeZone);
+  return parsed !== null && parsed > nowMs ? parsed : null;
 }

@@ -5,6 +5,7 @@ import { Value } from "@sinclair/typebox/value";
 import {
   listEnabledWorkerBackends,
   resolveEffectiveDefaultBackend,
+  resolveWorkerExecutionMode,
   resolveSkillsDir,
   type HatoConfig,
 } from "../config/app.js";
@@ -29,7 +30,7 @@ import {
 
 const DEFAULT_ROUTER_PROMPT = `You are Hato's Neutral Router. Choose one strict JSON object using top-level key "decision" ("ticket" | "schedule_op" | "needs_input").
 For "ticket": {"decision":"ticket","backend":"<from enabled_backends>","brief_title":"<=30 chars","context_range":{"from_msg_id":"msg_...","to_msg_id":"msg_..."},"workspace_mode":"isolated","skills":[],"allowed_mcp_servers":[]}
-Backend selection: when routing_mode is "smart", pick "builtin-pi" for lightweight isolated single-file scripts/quick commands, and pick default_backend for host_repo, multi-file, or complex build/debug tasks; when "always_default", pick default_backend.
+Backend selection: when routing_mode is "smart", pick "builtin-pi" for workspace file edits; shell execution and script registration require builtin_host_execution=true, and pick default_backend for host_repo, multi-file, or complex build/debug tasks; when "always_default", pick default_backend.
 For "schedule_op": {"decision":"schedule_op","action":"reschedule|pause|resume|delete","target_type":"script|open_loop","target_id":"id","summary":"..."}
 For "needs_input": {"decision":"needs_input","brief_title":"...","question":"..."}
 Output JSON only.`;
@@ -116,6 +117,7 @@ export class NeutralRouter {
     const routingMode = cfg.worker.routing_mode ?? "smart";
     const formattedMsgs = formatNumberedMessages(recentMsgs, cfg.owner.timezone);
     const userPayload = [
+      `[builtin_host_execution]: ${resolveWorkerExecutionMode(cfg) === "vm_unrestricted"}`,
       `[routing_mode]: ${routingMode}`,
       `[default_backend]: ${effectiveDefaultBackend}`,
       `[enabled_backends]: ${enabledBackends.join(", ")}`,

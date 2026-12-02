@@ -39,22 +39,26 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+// Most calls share the owner timezone. Keep bounded reuse for date calculations.
+let lastFormatter: Intl.DateTimeFormat | undefined;
+let lastTimeZone: string | undefined;
+
+function localFormatter(timeZone: string): Intl.DateTimeFormat {
+  if (lastTimeZone !== timeZone || !lastFormatter) {
+    lastFormatter = new Intl.DateTimeFormat("en-US", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", weekday: "short", hour12: false,
+    });
+    lastTimeZone = timeZone;
+  }
+  return lastFormatter;
+}
+
 /**
  * Convert an epoch millisecond timestamp to calendar components in an IANA timezone.
  */
 export function formatLocalDateTime(epochMs: number, timeZone: string): LocalDateTimeParts {
-  const formatter = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    weekday: "short",
-    hour12: false,
-  });
-
+  const formatter = localFormatter(timeZone);
   const parts = formatter.formatToParts(new Date(epochMs));
   const lookup = new Map<string, string>();
   for (const part of parts) {

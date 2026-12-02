@@ -1533,7 +1533,7 @@ async function main(): Promise<void> {
     getHatoConfig: () => hatoConfig,
     repo,
     getProtectedSecretNames: () => new Set(modelRegistry.listProviders().map((p) => p.apiKeyEnv)),
-    onScriptOutput: async ({ name, notifyChannel, exitCode, stdoutTail, stderrTail }) => {
+    onScriptOutput: async ({ name, notifyChannel, exitCode, stdoutTail, stderrTail, signal }) => {
       const preferred: ChannelName | "last_active" | undefined =
         notifyChannel === "tg" || notifyChannel === "qq" || notifyChannel === "last_active"
           ? notifyChannel
@@ -1551,6 +1551,7 @@ async function main(): Promise<void> {
       try {
         sentMsgId = await outbound.adapter.sendText(outbound.targetId, deliveredText);
       } catch (err) {
+        if (signal.aborted) return;
         const tgTargetId = resolveTgTarget();
         if (
           outbound.channel === "qq" &&
@@ -1565,6 +1566,7 @@ async function main(): Promise<void> {
           throw err;
         }
       }
+      if (signal.aborted) return;
       const maxContextChars = 2000;
       const persistedContent =
         deliveredText.length > maxContextChars
@@ -1591,7 +1593,7 @@ async function main(): Promise<void> {
     clearTimeout(updateStartupTimer);
     clearInterval(updatePeriodicTimer);
     proactiveCareScheduler.dispose();
-    scriptScheduler.dispose();
+    await scriptScheduler.dispose();
     await webConsoleServer?.stop();
     await tgAdapter?.stop();
     await qqAdapter?.stop();

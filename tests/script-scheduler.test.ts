@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/client.js";
@@ -8,6 +8,7 @@ import {
   buildSanitizedScriptEnv,
   isValidCronExpression,
   matchesCronExpression,
+  nextCronTime,
   ScriptScheduler,
 } from "../src/dispatch/script-scheduler.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
@@ -21,6 +22,124 @@ describe("script-scheduler", () => {
     expect(matchesCronExpression("*/15 9 * * 6", ts, "Asia/Singapore")).toBe(true);
     expect(matchesCronExpression("0 9 * * *", ts, "Asia/Singapore")).toBe(false);
     expect(matchesCronExpression("30 9 * * 1-5", ts, "Asia/Singapore")).toBe(false);
+  });
+
+  test("next cron occurrence handles annual dates, DST gaps and the repeated hour", () => {
+    const next = (cron: string, after: string) => nextCronTime(cron, Date.parse(after), "America/New_York");
+    expect(next("30 9 10 12 *", "2026-01-01T10:00:00Z")).toBe(Date.parse("2026-12-10T14:30:00Z"));
+    expect(next("30 2 * * *", "2026-03-08T05:00:00Z")).toBe(Date.parse("2026-03-09T06:30:00Z"));
+    expect(next("30 1 * * *", "2026-11-01T05:40:00Z")).toBe(Date.parse("2026-11-01T06:30:00Z"));
+    expect(next("0 0 29 2 */7", "2026-01-01T00:00:00Z")).toBe(Date.parse("2032-02-29T05:00:00Z"));
+    expect(next("0 0 29 2 */7", "2032-03-01T00:00:00Z")).toBe(Date.parse("2060-02-29T05:00:00Z"));
+    expect(next("30 2 8-14 3 */7", "2026-01-01T00:00:00Z")).toBeNull(); // always inside the DST gap
+    expect(next("0 0 31 2 *", "2026-01-01T00:00:00Z")).toBeNull();
+  });
+
+  test("fall-back runs both physical 01:30 minutes and a restart repeats neither", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const repo = new HatoRepository(db.db);
+      const cfg = createDefaultHatoConfig();
+      cfg.owner.timezone = "America/New_York";
+      const job = repo.registerScript({
+        name: "job", ticketId: "t", scriptPath: "/job", cronExpr: "30 1 * * *", notifyChannel: "tg",
+      });
+      const make = () => new ScriptScheduler({
+        repo, getHatoConfig: () => cfg, runScript: async () => ({ exitCode: 0, stdoutTail: "", stderrTail: "" }),
+      });
+      const first = Date.parse("2026-11-01T05:30:00Z");
+      const second = Date.parse("2026-11-01T06:30:00Z");
+      const scheduler = make();
+      await scheduler.tick(first);
+      await scheduler.dispose();
+      const restored = make();
+      await restored.tick(first + 20_000);
+      await restored.tick(second);
+      await restored.tick(second + 20_000);
+      await restored.dispose();
+      expect(repo.listJobRuns(job.id).map((run) => run.ranAt).sort()).toEqual([first, second]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("catch-up runs each script serially and stops after its fifth failure", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const repo = new HatoRepository(db.db);
+      const script = repo.registerScript({ name: "job", ticketId: "t", scriptPath: "/job", cronExpr: "* * * * *", notifyChannel: "tg" });
+      let concurrent = 0, peak = 0;
+      const scheduler = new ScriptScheduler({
+        repo, getHatoConfig: createDefaultHatoConfig,
+        runScript: async () => {
+          peak = Math.max(peak, ++concurrent);
+          await Promise.resolve();
+          concurrent--;
+          return { exitCode: 1, stdoutTail: "", stderrTail: "failed" };
+        },
+      });
+      await scheduler.tick(60_000);
+      await scheduler.tick(7 * 60_000);
+      expect(peak).toBe(1);
+      expect(repo.getScript(script.id)?.enabled).toBe(false);
+      expect(repo.listJobRuns(script.id)).toHaveLength(5);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("dispose drains or cancels an in-flight run and prevents later dispatch", async () => {
+    for (const cancel of [false, true]) {
+      const db = openDatabase(":memory:");
+      try {
+        const repo = new HatoRepository(db.db);
+        const script = repo.registerScript({ name: "job", ticketId: "t", scriptPath: "/job", cronExpr: "* * * * *", notifyChannel: "tg" });
+        const gate = Promise.withResolvers<void>();
+        let cancelled = false;
+        const scheduler = new ScriptScheduler({
+          repo, getHatoConfig: createDefaultHatoConfig,
+          runScript: async (_path, _secrets, signal) => {
+            signal.addEventListener("abort", () => { cancelled = true; gate.resolve(); });
+            await gate.promise;
+            return { exitCode: cancelled ? 1 : 0, stdoutTail: "", stderrTail: "" };
+          },
+        });
+        const tick = scheduler.tick(60_000);
+        const drain = scheduler.dispose(cancel ? 1 : 1_000);
+        await scheduler.tick(120_000);
+        if (!cancel) gate.resolve();
+        await Promise.all([drain, tick]);
+        expect(cancelled).toBe(cancel);
+        expect(repo.listJobRuns(script.id).map((run) => run.exitCode)).toEqual([cancel ? 1 : 0]);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  test("disposal stops a live scheduled script before its run is finalized", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hato-script-stop-"));
+    const db = openDatabase(":memory:");
+    const repo = new HatoRepository(db.db);
+    const scheduler = new ScriptScheduler({ repo, getHatoConfig: createDefaultHatoConfig });
+    try {
+      const scriptPath = join(dir, "wait.sh");
+      const pidFile = join(dir, "pid");
+      writeFileSync(scriptPath, 'echo $$ > pid\nexec sleep 30\n');
+      const script = repo.registerScript({ name: "wait", ticketId: "t", scriptPath, cronExpr: "* * * * *", notifyChannel: "tg" });
+      const run = scheduler.tick(60_000);
+      const deadline = Date.now() + 3_000;
+      while (!existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(10);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await scheduler.dispose(1);
+      await run;
+      expect(repo.listJobRuns(script.id)[0]?.exitCode).toBe(1);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      await scheduler.dispose(1);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("ScriptScheduler executes due scripts, records job_runs, and auto-disables after 5 failures", async () => {
@@ -89,6 +208,7 @@ describe("script-scheduler", () => {
     expect(isValidCronExpression("* * * 13 *")).toBe(false);
     expect(isValidCronExpression("5-2 * * * *")).toBe(false);
     expect(isValidCronExpression("*/0 * * * *")).toBe(false);
+    expect(isValidCronExpression("0x10 * * * *")).toBe(false);
   });
 
   test("buildSanitizedScriptEnv blocks dangerous loader keys and blockedSecrets", () => {
@@ -118,7 +238,7 @@ describe("script-scheduler", () => {
     try {
       const dbHandle = openDatabase(join(dir, "test.db"));
       const repo = new HatoRepository(dbHandle.db);
-      const cfg = createDefaultHatoConfig(dir);
+      const cfg = createDefaultHatoConfig();
       cfg.owner.timezone = "Asia/Singapore";
 
       const registered = repo.registerScript({
@@ -203,7 +323,7 @@ describe("script-scheduler", () => {
     try {
       const dbHandle = openDatabase(join(dir, "test.db"));
       const repo = new HatoRepository(dbHandle.db);
-      const cfg = createDefaultHatoConfig(dir);
+      const cfg = createDefaultHatoConfig();
       cfg.owner.timezone = "Asia/Singapore";
 
       const ids: string[] = [];

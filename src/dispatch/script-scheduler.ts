@@ -1,13 +1,10 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, extname } from "node:path";
-import { promisify } from "node:util";
 import type { HatoConfig } from "../config/app.js";
 import type { HatoRepository } from "../db/repo.js";
 import { formatLocalDateTime } from "../time/clock.js";
 import { logWarn, summarizeError } from "../utils/logger.js";
-
-const execFileAsync = promisify(execFile);
 
 const WEEKDAY_INDEX: Record<string, number> = {
   周日: 0,
@@ -59,29 +56,15 @@ function matchCronField(field: string, value: number, min: number, max: number):
 }
 
 function isValidCronToken(token: string, min: number, max: number): boolean {
-  if (!token) return false;
-  if (token === "*") return true;
-  if (token.startsWith("*/")) {
-    const step = Number(token.slice(2));
-    return Number.isInteger(step) && step >= 1;
-  }
-  const [rangePart, stepPart, ...extra] = token.split("/");
-  if (extra.length > 0) return false;
-  if (stepPart !== undefined) {
-    const step = Number(stepPart);
-    if (!Number.isInteger(step) || step < 1) return false;
-  }
-  if (!rangePart) return false;
-  if (rangePart.includes("-")) {
-    const [aStr, bStr, ...rest] = rangePart.split("-");
-    if (rest.length > 0 || !aStr || !bStr) return false;
-    const a = Number(aStr);
-    const b = Number(bStr);
-    return Number.isInteger(a) && Number.isInteger(b) && a >= min && b <= max && a <= b;
-  }
-  if (stepPart !== undefined) return false;
-  const n = Number(rangePart);
-  return Number.isInteger(n) && n >= min && n <= max;
+  const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(token);
+  if (!match) return false;
+  const range = match[1]!;
+  const step = match[2] === undefined ? 1 : Number(match[2]);
+  if (!Number.isSafeInteger(step) || step < 1) return false;
+  if (range === "*") return true;
+  const [from, to] = range.split("-").map(Number);
+  if (to === undefined) return match[2] === undefined && from! >= min && from! <= max;
+  return from! >= min && to <= max && from! <= to;
 }
 
 function isValidCronField(field: string, min: number, max: number): boolean {
@@ -129,14 +112,60 @@ export function matchesCronExpression(expr: string, epochMs: number, timeZone: s
     return false;
   }
 
-  const domStartsWithStar = domF.trim().startsWith("*");
-  const dowStartsWithStar = dowF.trim().startsWith("*");
-  const domMatch = matchCronField(domF, local.day, 1, 31);
-  const dowMatch = matchCronField(dowF, dow, 0, 7);
+  return matchesCronDay(domF, dowF, local.day, dow);
+}
 
-  return domStartsWithStar || dowStartsWithStar
-    ? domMatch && dowMatch
-    : domMatch || dowMatch;
+function matchesCronDay(dom: string, dow: string, day: number, weekday: number): boolean {
+  const domMatch = matchCronField(dom, day, 1, 31);
+  const dowMatch = matchCronField(dow, weekday, 0, 7);
+  return dom.startsWith("*") || dow.startsWith("*") ? domMatch && dowMatch : domMatch || dowMatch;
+}
+
+/** Find the next actual minute, including both occurrences of a repeated local time. */
+export function nextCronTime(expr: string, nowMs: number, timeZone: string): number | null {
+  if (!isValidCronExpression(expr)) return null;
+  const [min, hour, dom, mon, dow] = expr.trim().split(/\s+/) as [string, string, string, string, string];
+  const today = formatLocalDateTime(nowMs, timeZone);
+  const dayMs = 86_400_000;
+  const start = Date.UTC(today.year, today.month - 1, today.day);
+  // Leap days restricted to particular weekdays can be decades apart.
+  // Every Gregorian date/weekday combination recurs in this cycle.
+  const end = Date.UTC(today.year + 400, today.month - 1, today.day);
+  const nextMinute = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
+  const times: number[] = [];
+  for (let h = 0; h < 24; h++) {
+    if (!matchCronField(hour, h, 0, 23)) continue;
+    for (let m = 0; m < 60; m++) {
+      if (matchCronField(min, m, 0, 59)) times.push((h * 60 + m) * 60_000);
+    }
+  }
+  const offsetAt = (ms: number) => {
+    const p = formatLocalDateTime(ms, timeZone);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - ms;
+  };
+  for (let civilMs = start; civilMs <= end; civilMs += dayMs) {
+    const date = new Date(civilMs);
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    if (!matchCronField(mon, month, 1, 12) || !matchesCronDay(dom, dow, day, date.getUTCDay())) continue;
+    // These instants bracket the entire local date in IANA zones (UTC-12 to +14).
+    // A transition can give a wall time two valid offsets, or none at all.
+    const offsets = new Set([offsetAt(civilMs - 14 * 3_600_000), offsetAt(civilMs + dayMs + 12 * 3_600_000)]);
+    let next: number | null = null;
+    for (const offset of offsets) {
+      for (const time of times) {
+        const instant = civilMs + time - offset;
+        if (instant < nextMinute) continue;
+        if (next !== null && instant >= next) break;
+        if (offsetAt(instant) === offset) {
+          next = instant;
+          break;
+        }
+      }
+    }
+    if (next !== null) return next;
+  }
+  return null;
 }
 
 export interface ScriptExecutionResult {
@@ -149,8 +178,9 @@ export interface ScriptSchedulerDeps {
   getHatoConfig: () => HatoConfig;
   repo: HatoRepository;
   getProtectedSecretNames?: () => ReadonlySet<string>;
-  runScript?: (scriptPath: string, requiredSecrets?: readonly string[]) => Promise<ScriptExecutionResult>;
+  runScript?: (scriptPath: string, requiredSecrets: readonly string[], signal: AbortSignal) => Promise<ScriptExecutionResult>;
   onScriptOutput?: (params: {
+    signal: AbortSignal;
     scriptId: string;
     name: string;
     notifyChannel: string;
@@ -233,14 +263,18 @@ export function buildSanitizedScriptEnv(
  */
 export class ScriptScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
-  private lastEvaluatedMs: number | null = null;
-  private readonly lastMinuteByScript = new Map<string, string>();
+  private activeTick: Promise<void> | null = null;
+  private stopping = false;
+  private closed = false;
+  private readonly abort = new AbortController();
+  private disposing: Promise<void> | null = null;
+  private lastEvaluatedMinute: number | null = null;
+  private readonly lastMinuteByScript = new Map<string, number>();
 
   constructor(private readonly deps: ScriptSchedulerDeps) {}
 
   start(intervalMs = 15_000): void {
-    if (this.timer) return;
+    if (this.timer || this.stopping) return;
     this.timer = setInterval(() => {
       void this.tick().catch((err) => {
         logWarn("SCRIPT", `tick failed: ${summarizeError(err)}`);
@@ -249,127 +283,122 @@ export class ScriptScheduler {
     this.timer.unref?.();
   }
 
-  dispose(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
+  dispose(graceMs = 5_000): Promise<void> {
+    if (this.disposing) return this.disposing;
+    this.stopping = true;
+    if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.disposing = this.drain(graceMs);
+    return this.disposing;
   }
 
-  async tick(nowMs = Date.now()): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    try {
-      const cfg = this.deps.getHatoConfig();
-      const tz = cfg.owner.timezone;
-
-      const blockedSecrets = new Set<string>(this.deps.getProtectedSecretNames?.() ?? []);
-      for (const candidate of [
-        cfg.gateway.telegram.bot_token_env,
-        cfg.gateway.qq.client_secret_env,
-        cfg.web?.console?.auth_token_env,
-        cfg.memory?.memoryecho?.api_key_env,
-        cfg.web?.search?.api_key_env,
-      ]) {
-        if (typeof candidate === "string" && candidate.trim()) {
-          blockedSecrets.add(candidate.trim());
-        }
+  private async drain(graceMs: number): Promise<void> {
+    const active = this.activeTick;
+    if (active && !(await finishedWithin(active, graceMs))) {
+      this.abort.abort();
+      if (!(await finishedWithin(active, 1_000))) {
+        logWarn("SCRIPT", "Timed out waiting for cancelled script work to settle");
       }
+    }
+    this.closed = true;
+  }
 
-      const toMinuteKey = (ms: number): string => {
-        const local = formatLocalDateTime(ms, tz);
-        return `${local.isoDate} ${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")}`;
-      };
+  tick(nowMs = Date.now()): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    if (!this.activeTick) {
+      this.activeTick = this.runTick(nowMs).finally(() => { this.activeTick = null; });
+    }
+    return this.activeTick;
+  }
 
-      const startMs =
-        this.lastEvaluatedMs !== null && nowMs > this.lastEvaluatedMs
-          ? Math.max(this.lastEvaluatedMs + 60_000, nowMs - 5 * 60_000)
-          : nowMs;
-      const steps: Array<{ ms: number; minuteKey: string }> = [];
-      const seenMinutes = new Set<string>();
-      for (let t = startMs; t < nowMs; t += 60_000) {
-        const mk = toMinuteKey(t);
-        if (!seenMinutes.has(mk)) {
-          seenMinutes.add(mk);
-          steps.push({ ms: t, minuteKey: mk });
-        }
+  private async runTick(nowMs: number): Promise<void> {
+    const cfg = this.deps.getHatoConfig();
+    const tz = cfg.owner.timezone;
+
+    const blockedSecrets = new Set<string>(this.deps.getProtectedSecretNames?.() ?? []);
+    for (const candidate of [
+      cfg.gateway.telegram.bot_token_env,
+      cfg.gateway.qq.client_secret_env,
+      cfg.web?.console?.auth_token_env,
+      cfg.memory?.memoryecho?.api_key_env,
+      cfg.web?.search?.api_key_env,
+    ]) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        blockedSecrets.add(candidate.trim());
       }
-      const nowKey = toMinuteKey(nowMs);
-      if (!seenMinutes.has(nowKey)) {
-        seenMinutes.add(nowKey);
-        steps.push({ ms: nowMs, minuteKey: nowKey });
+    }
+
+    // Wall-clock minutes repeat at DST fall-back. Track the actual instant both
+    // in memory and when recovering the most recent run from SQLite.
+    const minute = Math.floor(nowMs / 60_000);
+    const previous = this.lastEvaluatedMinute ?? minute;
+    const first = Math.min(minute, Math.max(previous + 1, minute - 5));
+    this.lastEvaluatedMinute = Math.max(previous, minute);
+
+    const batches = this.deps.repo.listEnabledScripts().map((script) => {
+      let lastMinute = this.lastMinuteByScript.get(script.id);
+      if (lastMinute === undefined) {
+        const lastRun = this.deps.repo.listJobRuns(script.id, 1)[0];
+        if (lastRun) lastMinute = Math.floor(lastRun.ranAt / 60_000);
       }
-
-      this.lastEvaluatedMs = Math.max(this.lastEvaluatedMs ?? 0, nowMs);
-
-      const scripts = this.deps.repo.listEnabledScripts();
-      const dueTasks: Array<{ script: (typeof scripts)[number]; stepMs: number }> = [];
-
-      for (const { ms: stepMs, minuteKey } of steps) {
-        for (const script of scripts) {
-          if (!this.lastMinuteByScript.has(script.id)) {
-            const latestRun = this.deps.repo.listJobRuns(script.id, 1)[0];
-            if (latestRun && toMinuteKey(latestRun.ranAt) === minuteKey) {
-              this.lastMinuteByScript.set(script.id, minuteKey);
-              continue;
-            }
-          }
-          if (this.lastMinuteByScript.get(script.id) === minuteKey) continue;
-          if (!matchesCronExpression(script.cronExpr, stepMs, tz)) continue;
-          this.lastMinuteByScript.set(script.id, minuteKey);
-          dueTasks.push({ script, stepMs });
-        }
+      const due: number[] = [];
+      for (let candidate = first; candidate <= minute; candidate++) {
+        if (lastMinute !== undefined && candidate <= lastMinute) continue;
+        if (matchesCronExpression(script.cronExpr, candidate * 60_000, tz)) due.push(candidate);
       }
+      return { script, due };
+    }).filter(({ due }) => due.length > 0);
 
-      const maxConcurrency = 16;
-      let nextIdx = 0;
-      const runNext = async (): Promise<void> => {
-        while (nextIdx < dueTasks.length) {
-          const { script, stepMs } = dueTasks[nextIdx++]!;
+    let next = 0;
+    const runNext = async (): Promise<void> => {
+      while (!this.stopping && next < batches.length) {
+        const { script, due } = batches[next++]!;
+        for (const dueMinute of due) {
+          if (this.stopping) return;
+          const current = this.deps.repo.getScript(script.id);
+          if (!current?.enabled || current.cronExpr !== script.cronExpr) break;
+          this.lastMinuteByScript.set(script.id, dueMinute);
+          const requiredSecrets = parseRequiredSecrets(current.requiredSecretsJson);
           try {
-            const requiredSecrets = parseRequiredSecrets(script.requiredSecretsJson);
-            const execResult = this.deps.runScript
-              ? await this.deps.runScript(script.scriptPath, requiredSecrets)
-              : await defaultExecuteScript(script.scriptPath, requiredSecrets, blockedSecrets);
-
-            this.deps.repo.recordScriptRun({
-              scriptId: script.id,
-              exitCode: execResult.exitCode,
-              stdoutTail: execResult.stdoutTail,
-              stderrTail: execResult.stderrTail,
-              ranAt: stepMs,
-            });
-
-            if (
-              this.deps.onScriptOutput &&
-              (execResult.exitCode !== 0 || execResult.stdoutTail.trim())
-            ) {
+            const result = this.deps.runScript
+              ? await this.deps.runScript(current.scriptPath, requiredSecrets, this.abort.signal)
+              : await defaultExecuteScript(current.scriptPath, requiredSecrets, blockedSecrets, this.abort.signal);
+            if (this.closed) return;
+            this.deps.repo.recordScriptRun({ scriptId: script.id, ranAt: dueMinute * 60_000, ...result });
+            if (!this.abort.signal.aborted && this.deps.onScriptOutput &&
+                (result.exitCode !== 0 || result.stdoutTail.trim())) {
               await this.deps.onScriptOutput({
-                scriptId: script.id,
-                name: script.name,
-                notifyChannel: script.notifyChannel,
-                exitCode: execResult.exitCode,
-                stdoutTail: execResult.stdoutTail,
-                stderrTail: execResult.stderrTail,
+                signal: this.abort.signal, scriptId: script.id, name: current.name,
+                notifyChannel: current.notifyChannel, ...result,
               });
             }
           } catch (err) {
             logWarn("SCRIPT", `script "${script.name}" (${script.id}) failed: ${summarizeError(err)}`);
           }
         }
-      };
-      await Promise.allSettled(
-        Array.from({ length: Math.min(maxConcurrency, dueTasks.length) }, () => runNext()),
-      );
-    } finally {
-      this.running = false;
-    }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(16, batches.length) }, runNext));
+  }
+}
+
+async function finishedWithin(active: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      active.then(() => true, () => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 async function defaultExecuteScript(
   scriptPath: string,
-  requiredSecrets: readonly string[] = [],
-  blockedSecrets?: ReadonlySet<string>,
+  requiredSecrets: readonly string[],
+  blockedSecrets: ReadonlySet<string>,
+  signal: AbortSignal,
 ): Promise<ScriptExecutionResult> {
   if (!existsSync(scriptPath)) {
     return {
@@ -391,24 +420,48 @@ async function defaultExecuteScript(
     cmd = "bun";
     args = [scriptPath];
   }
-  try {
-    const { stdout, stderr } = await execFileAsync(cmd, args, {
+  return new Promise((resolveRun) => {
+    const grouped = process.platform !== "win32";
+    const child = spawn(cmd, args, {
       cwd: dirname(scriptPath),
-      timeout: 60_000,
-      maxBuffer: 1024 * 1024,
       env: buildSanitizedScriptEnv(requiredSecrets, process.env, blockedSecrets),
+      detached: grouped,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    return {
-      exitCode: 0,
-      stdoutTail: String(stdout ?? "").slice(-2000),
-      stderrTail: String(stderr ?? "").slice(-2000),
+    let stdoutTail = "";
+    let stderrTail = "";
+    let stoppedReason = "";
+    let outputBytes = 0;
+    const stop = (reason: string) => {
+      if (stoppedReason) return;
+      stoppedReason = reason;
+      if (!child.pid) return;
+      try {
+        if (grouped) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
+          logWarn("SCRIPT", `could not stop script process: ${summarizeError(err)}`);
+        }
+      }
     };
-  } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-    return {
-      exitCode: typeof e.code === "number" ? e.code : 1,
-      stdoutTail: String(e.stdout ?? "").slice(-2000),
-      stderrTail: (String(e.stderr ?? "") || e.message || "execution failed").slice(-2000),
+    const receive = (chunk: string, stderr: boolean) => {
+      outputBytes += Buffer.byteLength(chunk);
+      if (stderr) stderrTail = (stderrTail + chunk).slice(-2000);
+      else stdoutTail = (stdoutTail + chunk).slice(-2000);
+      if (outputBytes > 1024 * 1024) stop("Script output exceeded 1 MiB");
     };
-  }
+    const onAbort = () => stop("Script cancelled during shutdown");
+    const timer = setTimeout(() => stop("Script exceeded its 60-second timeout"), 60_000);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => receive(chunk, false));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => receive(chunk, true));
+    child.once("error", (err) => { stoppedReason ||= err.message; });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolveRun({ exitCode: stoppedReason ? 1 : code ?? 1, stdoutTail, stderrTail: stoppedReason || stderrTail });
+    });
+  });
 }

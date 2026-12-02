@@ -1493,6 +1493,10 @@ export class HatoRepository {
       .all();
   }
 
+  getScript(id: string) {
+    return this.db.select().from(scriptRegistry).where(eq(scriptRegistry.id, id)).get();
+  }
+
   listEnabledScripts(limit?: number) {
     const query = this.db
       .select()
