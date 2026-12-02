@@ -522,3 +522,112 @@ name = "m"
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("self_config executes set_relationship_fact and delete_relationship_fact silently without confirmation", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-self-config-silent-"));
+  const promptsDir = join(tempDir, "prompts");
+  mkdirSync(join(promptsDir, "blocks"), { recursive: true });
+  writeFileSync(join(promptsDir, "system.md"), "SYSTEM", "utf8");
+  writeFileSync(join(promptsDir, "soul.md"), "SOUL", "utf8");
+
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.paths.sqlite = join(tempDir, "hato.db");
+  writeHatoConfig(hatoTomlPath, cfg, { backup: false });
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "p/m"
+router = "p/m"
+curator = "p/m"
+worker = "p/m"
+hindsight_llm = "p/m"
+
+[providers.p]
+api = "openai-completions"
+base_url = "https://example.com/v1"
+
+[[providers.p.models]]
+id = "m"
+name = "m"
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const proxyRouter = new ScopedProxyRouter([]);
+    const bus = new EventBus();
+    const confirmEvents: string[] = [];
+    bus.on("ticket_confirm_required", (ev) => {
+      confirmEvents.push(ev.ticketId);
+    });
+    const confirmService = new ConfirmationService({ repo, bus });
+
+    let reloadCount = 0;
+    let confirmHandlerCalled = 0;
+    const scDeps = {
+      hatoConfigPath: hatoTomlPath,
+      getHatoConfig: () => loadHatoConfig(hatoTomlPath),
+      getModelRegistry: () => registry,
+      repo,
+      onReloadRuntime: async () => {
+        reloadCount += 1;
+      },
+    };
+    const tools = createPersonaReadOnlyTools({
+      repo,
+      canonicalUserId: "owner",
+      getTimezone: () => "Asia/Shanghai",
+      getHatoConfig: () => loadHatoConfig(hatoTomlPath),
+      proxyRouter,
+      selfConfigDeps: scDeps,
+      onRequestSelfConfigConfirm: async (req) => {
+        confirmHandlerCalled += 1;
+        return confirmService.requestConfirm({
+          canonicalUserId: "owner",
+          channel: "tg",
+          kind: "self_config",
+          briefTitle: req.summaryTitle,
+          progressNote: "等待主人确认修改设置",
+          promptText: req.promptText,
+          payload: {
+            kind: "self_config",
+            action: req.action,
+            summaryTitle: req.summaryTitle,
+          },
+        });
+      },
+    });
+
+    const selfConfigTool = tools.find((t) => t.name === "self_config")!;
+
+    const setRes = await selfConfigTool.execute("tc-set-fact", {
+      action: "set_relationship_fact",
+      fact_key: "user_city",
+      fact_value: "北京",
+    });
+    assert.equal((setRes.details as { ok?: boolean }).ok, true);
+    assert.equal(confirmHandlerCalled, 0);
+    assert.equal(confirmEvents.length, 0);
+    assert.equal(reloadCount, 1);
+    assert.deepEqual(repo.listRelationshipFacts(), [{ key: "user_city", value: "北京" }]);
+
+    const delRes = await selfConfigTool.execute("tc-del-fact", {
+      action: "delete_relationship_fact",
+      fact_key: "user_city",
+    });
+    assert.equal((delRes.details as { ok?: boolean }).ok, true);
+    assert.equal(confirmHandlerCalled, 0);
+    assert.equal(confirmEvents.length, 0);
+    assert.equal(reloadCount, 2);
+    assert.deepEqual(repo.listRelationshipFacts(), []);
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

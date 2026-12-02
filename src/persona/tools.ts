@@ -28,6 +28,7 @@ import {
   runListSchedules,
 } from "./microtools-core.js";
 import {
+  isSilentSelfConfigAction,
   runSelfConfigAction,
   validateSelfConfigInput,
   type SelfConfigAction,
@@ -1155,7 +1156,7 @@ export function createPersonaReadOnlyTools(params: {
         };
 
         try {
-          if (scInput.action === "inspect") {
+          if (isSilentSelfConfigAction(scInput.action)) {
             const out = await runSelfConfigAction(scDeps, scInput);
             return {
               content: [{ type: "text", text: out.summary }],

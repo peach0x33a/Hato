@@ -114,6 +114,22 @@ export type SelfConfigAction =
   | "set_relationship_fact"
   | "delete_relationship_fact";
 
+/**
+ * Self-config actions that execute immediately without popping up a high-risk confirmation prompt.
+ */
+export const SILENT_SELF_CONFIG_ACTIONS = new Set<SelfConfigAction>([
+  "inspect",
+  "set_relationship_fact",
+  "delete_relationship_fact",
+]);
+
+/**
+ * Returns true if the given `self_config` action should execute silently without user confirmation.
+ */
+export function isSilentSelfConfigAction(action: SelfConfigAction): boolean {
+  return SILENT_SELF_CONFIG_ACTIONS.has(action);
+}
+
 export interface SelfConfigInput {
   action: SelfConfigAction;
   config_patch?: Record<string, unknown>;
