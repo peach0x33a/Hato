@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { and, desc, eq } from "drizzle-orm";
 import type { HatoDb } from "../db/client.js";
-import { notebookEntries } from "../db/schema.js";
+import { notebookEntries, runtimeSettings } from "../db/schema.js";
 
 export type NotebookEntryKind = "text" | "image" | "mixed";
 export type NotebookIndexStatus = "synced" | "degraded" | "denied" | "error" | "local_only";
@@ -301,11 +301,24 @@ export class NotebookStore {
     return this.getById(canonicalUserId, id);
   }
 
+  getIndexEndpoint(id: string): string | null {
+    const row = this.db.select({ value: runtimeSettings.valueJson }).from(runtimeSettings)
+      .where(eq(runtimeSettings.key, `notebook_index_endpoint:${id}`)).get();
+    if (!row) return null;
+    try {
+      const value: unknown = JSON.parse(row.value);
+      return typeof value === "string" ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
   updateIndexState(
     canonicalUserId: string,
     id: string,
     state: {
       memoryProvider?: string | null;
+      endpointKey?: string | null;
       memoryVaultId?: string | null;
       externalMemoryId?: string | null;
       indexStatus: NotebookIndexStatus;
@@ -315,17 +328,30 @@ export class NotebookStore {
     const existing = this.getById(canonicalUserId, id);
     if (!existing) return null;
 
-    this.db
-      .update(notebookEntries)
-      .set({
-        ...(state.memoryProvider !== undefined ? { memoryProvider: state.memoryProvider } : {}),
-        ...(state.memoryVaultId !== undefined ? { memoryVaultId: state.memoryVaultId } : {}),
-        ...(state.externalMemoryId !== undefined ? { externalMemoryId: state.externalMemoryId } : {}),
-        indexStatus: state.indexStatus,
-        indexError: state.indexError ?? null,
-      })
-      .where(and(eq(notebookEntries.canonicalUserId, canonicalUserId), eq(notebookEntries.id, id)))
-      .run();
+    this.db.transaction((tx) => {
+      tx
+        .update(notebookEntries)
+        .set({
+          ...(state.memoryProvider !== undefined ? { memoryProvider: state.memoryProvider } : {}),
+          ...(state.memoryVaultId !== undefined ? { memoryVaultId: state.memoryVaultId } : {}),
+          ...(state.externalMemoryId !== undefined ? { externalMemoryId: state.externalMemoryId } : {}),
+          indexStatus: state.indexStatus,
+          indexError: state.indexError ?? null,
+        })
+        .where(and(eq(notebookEntries.canonicalUserId, canonicalUserId), eq(notebookEntries.id, id)))
+        .run();
+      if (state.endpointKey !== undefined) {
+        const key = `notebook_index_endpoint:${id}`;
+        if (state.endpointKey === null) {
+          tx.delete(runtimeSettings).where(eq(runtimeSettings.key, key)).run();
+        } else {
+          const valueJson = JSON.stringify(state.endpointKey);
+          const updatedAt = Date.now();
+          tx.insert(runtimeSettings).values({ key, valueJson, updatedAt })
+            .onConflictDoUpdate({ target: runtimeSettings.key, set: { valueJson, updatedAt } }).run();
+        }
+      }
+    });
 
     return this.getById(canonicalUserId, id);
   }
@@ -346,10 +372,11 @@ export class NotebookStore {
   delete(canonicalUserId: string, id: string): NotebookEntryRecord | null {
     const existing = this.getById(canonicalUserId, id);
     if (!existing) return null;
-    this.db
-      .delete(notebookEntries)
-      .where(and(eq(notebookEntries.canonicalUserId, canonicalUserId), eq(notebookEntries.id, id)))
-      .run();
+    this.db.transaction((tx) => {
+      tx.delete(notebookEntries)
+        .where(and(eq(notebookEntries.canonicalUserId, canonicalUserId), eq(notebookEntries.id, id))).run();
+      tx.delete(runtimeSettings).where(eq(runtimeSettings.key, `notebook_index_endpoint:${id}`)).run();
+    });
     return existing;
   }
 

@@ -1573,8 +1573,7 @@ async function main(): Promise<void> {
     await debouncer.waitForIdle();
     debouncer.dispose();
     compactionManager.dispose();
-    memoryCurator.dispose();
-    memoryStore?.close?.();
+    await memoryCurator.dispose();
     await ticketCoordinator.abortAll().catch(() => undefined);
     await personaRuntime.dispose?.().catch(() => undefined);
     await browserRuntime.dispose();

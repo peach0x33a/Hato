@@ -520,7 +520,7 @@ export function MemoryPanel({ onToast }: MemoryPanelProps) {
                         </div>
 
                         <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-800 dark:text-zinc-100">
-                          {rec.content}
+                          {rec.status === "erased" ? "记忆内容已清除" : rec.content}
                         </p>
 
                         {rec.errorMessage ? (

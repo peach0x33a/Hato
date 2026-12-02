@@ -4,6 +4,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { writeHatoConfig } from "../src/config/store.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { openDatabase } from "../src/db/client.js";
@@ -41,6 +42,7 @@ hindsight_llm = "faux-mem/faux-curator-1"
   const cfg = createDefaultHatoConfig();
   cfg.paths.prompts_dir = promptsDir;
   cfg.memory.provider = "memoryecho";
+  if (!cfg.memory.curator) throw new Error("Expected curator defaults");
   cfg.memory.curator.enabled = true;
   cfg.memory.memoryecho = {
     enabled: true,
@@ -600,14 +602,8 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
     const sqliteFile = join(tempDir, "shutdown.db");
 
     let appendReceivedCount = 0;
-    let releaseAppendResponse: (() => void) | null = null;
-    const appendReceivedPromise = new Promise<void>((resolve) => {
-      releaseAppendResponse = resolve;
-    });
-    let sendRemoteResponse: (() => void) | null = null;
-    const gateResponsePromise = new Promise<void>((resolve) => {
-      sendRemoteResponse = resolve;
-    });
+    const appendReceived = Promise.withResolvers<void>();
+    const gateResponse = Promise.withResolvers<void>();
 
     const server = http.createServer(async (req, res) => {
       if (req.method === "GET" && req.url === "/api/v1/memory/vaults") {
@@ -630,8 +626,8 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
       if (req.method === "POST" && req.url === "/api/v1/memory/append-user-message") {
         await readReqJson(req);
         appendReceivedCount += 1;
-        releaseAppendResponse?.();
-        await gateResponsePromise;
+        appendReceived.resolve();
+        await gateResponse.promise;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
@@ -687,7 +683,7 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
       const retainTask = curator.retainPending("owner");
 
       // Pause point: remote has received POST /append-user-message, local SQLite has NOT written memory_sync_records yet
-      await appendReceivedPromise;
+      await appendReceived.promise;
       expect(appendReceivedCount).toBe(1);
       expect(env.repo.listMemorySyncRecords("owner").length).toBe(0);
 
@@ -701,7 +697,7 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
       expect(disposeSettled).toBe(false);
 
       // Release remote response returning memory_id, await dispose(), then immediately close SQLite!
-      sendRemoteResponse?.();
+      gateResponse.resolve();
       await disposePromise;
       expect(disposeSettled).toBe(true);
       env.dbHandle.close();
@@ -728,7 +724,7 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
         },
       ]);
     } finally {
-      sendRemoteResponse?.();
+      gateResponse.resolve();
       try {
         env.dbHandle.close();
       } catch {
@@ -740,3 +736,108 @@ describe("Fix 3: Curator.dispose() awaits in-flight remote writes to persist SQL
     }
   });
 });
+
+test("SIGTERM drains a remote memory append through the running application before SQLite closes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hato-main-shutdown-"));
+  const received = Promise.withResolvers<void>();
+  const respond = Promise.withResolvers<void>();
+  let completions = 0;
+  const remote = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname.endsWith("/chat/completions")) {
+        const content = ++completions === 1 ? "收到" : JSON.stringify({ persona: [{ fact: "测试用记忆" }], tech: [] });
+        const chunk = { id: "test", model: "test", object: "chat.completion.chunk", created: 1,
+          choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (new URL(req.url).pathname !== "/api/v1/memory/append-user-message") {
+        return new Response("unexpected request", { status: 404 });
+      }
+      await req.text();
+      received.resolve();
+      await respond.promise;
+      return Response.json({ status: "ok", memory_id: "saved-on-sigterm", pipeline: "ok" });
+    },
+  });
+  const database = join(dir, "ledger.db");
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const config = createDefaultHatoConfig();
+    config.gateway.telegram.enabled = false;
+    config.gateway.qq.enabled = false;
+    config.web!.console = { enabled: true, host: "127.0.0.1", port: 0 };
+    config.paths.sqlite = database;
+    config.paths.prompts_dir = dir;
+    config.memory.provider = "memoryecho";
+    if (!config.memory.curator) throw new Error("Expected curator defaults");
+    config.memory.curator.enabled = true;
+    config.memory.curator.batch_message_threshold = 2;
+    config.memory.recall!.mode = "off";
+    config.memory.memoryecho = { enabled: true, base_url: remote.url.origin, api_key_env: "TEST_MEMORY_KEY",
+      timeout_ms: 10_000, auto_create_vaults: false, vaults: { persona: "test-vault", tech: "" } };
+    writeHatoConfig(join(dir, "hato.toml"), config);
+    writeFileSync(join(dir, "models.toml"), `[slots]
+persona = "local/test"
+router = "local/test"
+worker = "local/test"
+curator = "local/test"
+hindsight_llm = "local/test"
+[providers.local]
+api = "openai-completions"
+base_url = "${remote.url.origin}"
+[[providers.local.models]]
+id = "test"
+name = "test"
+`);
+    mkdirSync(join(dir, "data"));
+    writeFileSync(join(dir, "data/models-dev-cache.json"), JSON.stringify({version: 1, fetchedAtMs: Date.now(), catalog: {}}));
+    const app = Bun.spawn([process.execPath, "--no-env-file", new URL("../src/main.ts", import.meta.url).pathname], {
+      cwd: dir, env: { HOME: dir, HATO_HOME: dir, PATH: dir, TEST_MEMORY_KEY: "local-test", LOCAL_API_KEY: "local-test" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    child = app;
+    const listening = Promise.withResolvers<string>();
+    const collect = async (stream: ReadableStream<Uint8Array>) => {
+      let output = "";
+      for await (const chunk of stream) {
+        output += new TextDecoder().decode(chunk);
+
+        const match = output.match(/console listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) listening.resolve(match[1]!);
+      }
+      return output;
+    };
+    const logs = Promise.all([collect(app.stdout), collect(app.stderr)]);
+    const prematureExit = app.exited.then(async (code) => { throw new Error(`Hato exited ${code}: ${(await logs).join("\n")}`); });
+    void prematureExit.catch(() => {});
+    const deadline = AbortSignal.timeout(6_000);
+    const timedOut = new Promise<never>((_, reject) => deadline.addEventListener("abort",
+      () => reject(new Error("timed out waiting for the isolated Hato instance")), { once: true }));
+    const url = await Promise.race([listening.promise, prematureExit, timedOut]);
+    const chat = await fetch(url + "/api/chat/send", { method: "POST",
+      headers: { "Content-Type": "application/json", Origin: url },
+      body: JSON.stringify({ text: "记下测试偏好" }), signal: deadline });
+    const transcript = await chat.text();
+    if (!chat.ok || !transcript.includes('"done"')) throw new Error(transcript);
+    await Promise.race([received.promise, prematureExit, timedOut]);
+    app.kill("SIGTERM");
+    // The completed chat left a background append outstanding when the signal arrived.
+    await Promise.race([Bun.sleep(150), prematureExit]);
+    respond.resolve();
+    expect(await Promise.race([app.exited, timedOut])).toBe(0);
+    const after = openDatabase(database, { readonly: true });
+    try {
+      const [ledger] = new HatoRepository(after.db).listMemorySyncRecords(config.owner.canonical_user_id);
+      expect(ledger?.externalMemoryId).toBe("saved-on-sigterm");
+    } finally { after.close(); }
+  } finally {
+    respond.resolve();
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    await remote.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 12_000);

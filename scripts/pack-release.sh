@@ -66,7 +66,8 @@ if [[ -f "${ROOT_DIR}/scripts/backfill-memory-endpoints.ts" ]]; then
   cp "${ROOT_DIR}/scripts/backfill-memory-endpoints.ts" "${PKG_DIR}/scripts/backfill-memory-endpoints.ts"
   chmod +x "${PKG_DIR}/scripts/backfill-memory-endpoints.ts"
 fi
-chmod +x "${PKG_DIR}/src/cli/hato.ts"
+cp "${ROOT_DIR}/scripts/memory-maintenance.ts" "${PKG_DIR}/scripts/memory-maintenance.ts"
+chmod +x "${PKG_DIR}/scripts/memory-maintenance.ts" "${PKG_DIR}/src/cli/hato.ts"
 
 if [[ -f "${ROOT_DIR}/docs/architecture.md" ]]; then
   mkdir -p "${PKG_DIR}/docs"

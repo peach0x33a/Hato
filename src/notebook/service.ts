@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
+import { ActorLock } from "../bus/actor-bus.js";
 import type { HatoConfig } from "../config/app.js";
-import type { MemoryStore } from "../memory/store.js";
-import { isSensitiveEnvFilePath } from "../persona/tools.js";
+import { normalizeMemoryEndpointKey, type MemoryStore } from "../memory/store.js";
+import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
 import { logWarn, summarizeError } from "../utils/logger.js";
 import {
   generateNotebookEntryId,
@@ -98,6 +99,7 @@ export interface NotebookReindexResult {
  */
 export class NotebookService {
   private readonly store: NotebookStore;
+  private readonly entryLocks = new ActorLock();
 
   constructor(
     private readonly deps: {
@@ -231,20 +233,25 @@ export class NotebookService {
       );
     }
 
+    const endpointKey = normalizeMemoryEndpointKey(memoryStore.endpointKey);
     try {
+      if (!endpointKey) throw new Error("记忆后端缺少实例地址，无法追踪笔记索引");
       const res = await memoryStore.retain(canonicalUserId, {
         bank: "notebook",
         role: "assistant",
         content: formatNotebookIndexText(entry),
       });
-      const indexStatus: NotebookIndexStatus = res.status;
+      const unknownId = res.ok && !res.externalMemoryId;
+      const indexStatus: NotebookIndexStatus = unknownId ? "degraded" : res.status;
       return (
         this.store.updateIndexState(canonicalUserId, entry.id, {
           memoryProvider: memoryStore.providerName,
-          memoryVaultId: res.vaultId ?? entry.memoryVaultId,
-          externalMemoryId: res.externalMemoryId ?? entry.externalMemoryId,
+          endpointKey: res.externalMemoryId || unknownId ? endpointKey : null,
+          memoryVaultId: res.vaultId ?? null,
+          externalMemoryId: res.externalMemoryId ?? null,
           indexStatus,
-          indexError: res.ok ? null : res.errorMessage ?? res.errorCode ?? "索引写入失败",
+          indexError: unknownId ? "远端接受了索引但没有返回 ID" :
+            res.ok ? null : res.errorMessage ?? res.errorCode ?? "索引写入失败",
         }) ?? entry
       );
     } catch (err) {
@@ -260,21 +267,40 @@ export class NotebookService {
     }
   }
 
-  private async eraseRemoteIndexBestEffort(
-    canonicalUserId: string,
-    externalMemoryId: string | null,
-  ): Promise<void> {
-    if (!externalMemoryId) return;
-    const memoryStore = this.deps.getMemoryStore();
-    if (!memoryStore || !memoryStore.isConfigured()) return;
-    try {
-      await memoryStore.erase(canonicalUserId, {
-        bank: "notebook",
-        memoryIds: [externalMemoryId],
-      });
-    } catch (err) {
-      logWarn("NOTEBOOK", `erase remote index (${externalMemoryId}) failed: ${summarizeError(err)}`);
+  private async clearRemoteIndex(entry: NotebookEntryRecord): Promise<void> {
+    const id = entry.externalMemoryId;
+    const endpoint = this.store.getIndexEndpoint(entry.id);
+    if (!id) {
+      if (endpoint || entry.indexStatus === "synced") {
+        throw new Error("已接收的远端索引缺少 ID。请核实后使用 memory-maintenance.ts bind-notebook --remote-id 补全。");
+      }
+      return;
     }
+    if (!entry.memoryVaultId) {
+      throw new Error("笔记索引缺少原始 Vault。请核实后使用 memory-maintenance.ts bind-notebook --vault 补全。");
+    }
+    if (!endpoint) {
+      throw new Error("旧索引缺少原始实例地址。请用 memory-maintenance.ts bind-notebook 核实并绑定原实例，再重试。");
+    }
+    const store = this.deps.getMemoryStore();
+    if (!store?.isConfigured() || store.providerName !== entry.memoryProvider ||
+        normalizeMemoryEndpointKey(store.endpointKey) !== endpoint) {
+      throw new Error("请恢复原记忆服务后重试，笔记索引仍保留在原实例。");
+    }
+    const result = await store.erase(entry.canonicalUserId, {
+      bank: "notebook",
+      memoryIds: [id],
+      vaultId: entry.memoryVaultId,
+    });
+    const confirmed = result.erased.includes(id) || result.alreadyErased.includes(id) ||
+      (result.missing.includes(id) && !result.unmapped.includes(id));
+    if (!confirmed || result.derivedCleanupFailed) {
+      throw new Error(result.errorMessage || "远端未确认笔记索引已清理，请稍后重试");
+    }
+    this.store.updateIndexState(entry.canonicalUserId, entry.id, {
+      memoryProvider: null, memoryVaultId: null, externalMemoryId: null,
+      endpointKey: null, indexStatus: "local_only",
+    });
   }
 
   async saveEntry(
@@ -333,7 +359,7 @@ export class NotebookService {
       throw err;
     }
 
-    return this.syncEntryIndex(canonicalUserId, created);
+    return this.entryLocks.run(entryId, () => this.syncEntryIndex(canonicalUserId, created));
   }
 
   async updateEntry(
@@ -350,98 +376,99 @@ export class NotebookService {
       removeImage?: boolean;
     },
   ): Promise<NotebookEntryRecord | null> {
-    const existing = this.store.getById(canonicalUserId, id);
-    if (!existing) return null;
+    return this.entryLocks.run(id, async () => {
+      const existing = this.store.getById(canonicalUserId, id);
+      if (!existing) return null;
 
-    const nextSummary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
-    const nextReason = patch.reason !== undefined ? patch.reason.trim() : existing.reason;
-    const nextContent = patch.content !== undefined ? patch.content.trimEnd() : existing.content;
-    if (!nextSummary) {
-      throw new Error("概要 (summary) 不能为空");
-    }
-    if (!nextReason) {
-      throw new Error("存入原因 (reason) 不能为空");
-    }
-
-    const hasNewImageDataUrl = Boolean(patch.imageDataUrl?.trim());
-    const hasNewImagePath = Boolean(patch.imagePath?.trim());
-    let nextImage: { localPath: string | null; mimeType: string | null; sha256: string | null } = {
-      localPath: existing.imagePath,
-      mimeType: existing.imageMimeType,
-      sha256: existing.imageSha256,
-    };
-
-    if (hasNewImageDataUrl) {
-      const saved = this.persistImageFromDataUrl(patch.imageDataUrl!, id);
-      nextImage = { localPath: saved.localPath, mimeType: saved.mimeType, sha256: saved.sha256 };
-    } else if (hasNewImagePath) {
-      const saved = this.persistImageFromPath(patch.imagePath!, id);
-      nextImage = { localPath: saved.localPath, mimeType: saved.mimeType, sha256: saved.sha256 };
-    } else if (patch.removeImage) {
-      nextImage = { localPath: null, mimeType: null, sha256: null };
-    }
-
-    if (!nextContent.trim() && !nextImage.localPath) {
-      if (hasNewImageDataUrl || hasNewImagePath) {
-        this.safeRemoveManagedImage(nextImage.localPath);
+      const nextSummary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
+      const nextReason = patch.reason !== undefined ? patch.reason.trim() : existing.reason;
+      const nextContent = patch.content !== undefined ? patch.content.trimEnd() : existing.content;
+      if (!nextSummary) {
+        throw new Error("概要 (summary) 不能为空");
       }
-      throw new Error("更新后纯文本内容和图片不能同时为空");
-    }
+      if (!nextReason) {
+        throw new Error("存入原因 (reason) 不能为空");
+      }
 
-    const updated = this.store.update(canonicalUserId, id, {
-      ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.summary !== undefined ? { summary: nextSummary } : {}),
-      ...(patch.reason !== undefined ? { reason: nextReason } : {}),
-      ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
-      ...(patch.content !== undefined ? { content: nextContent } : {}),
-      imagePath: nextImage.localPath,
-      imageMimeType: nextImage.mimeType,
-      imageSha256: nextImage.sha256,
+      const hasNewImageDataUrl = Boolean(patch.imageDataUrl?.trim());
+      const hasNewImagePath = Boolean(patch.imagePath?.trim());
+      let nextImage: { localPath: string | null; mimeType: string | null; sha256: string | null } = {
+        localPath: existing.imagePath,
+        mimeType: existing.imageMimeType,
+        sha256: existing.imageSha256,
+      };
+
+      if (hasNewImageDataUrl) {
+        const saved = this.persistImageFromDataUrl(patch.imageDataUrl!, id);
+        nextImage = { localPath: saved.localPath, mimeType: saved.mimeType, sha256: saved.sha256 };
+      } else if (hasNewImagePath) {
+        const saved = this.persistImageFromPath(patch.imagePath!, id);
+        nextImage = { localPath: saved.localPath, mimeType: saved.mimeType, sha256: saved.sha256 };
+      } else if (patch.removeImage) {
+        nextImage = { localPath: null, mimeType: null, sha256: null };
+      }
+
+      if (!nextContent.trim() && !nextImage.localPath) {
+        if (hasNewImageDataUrl || hasNewImagePath) {
+          this.safeRemoveManagedImage(nextImage.localPath);
+        }
+        throw new Error("更新后纯文本内容和图片不能同时为空");
+      }
+
+      const indexFieldsChanged =
+        patch.title !== undefined ||
+        patch.summary !== undefined ||
+        patch.reason !== undefined ||
+        patch.tags !== undefined ||
+        patch.content !== undefined ||
+        hasNewImageDataUrl ||
+        hasNewImagePath ||
+        Boolean(patch.removeImage);
+
+      try {
+        if (indexFieldsChanged) await this.clearRemoteIndex(existing);
+      } catch (err) {
+        if (hasNewImageDataUrl || hasNewImagePath) this.safeRemoveManagedImage(nextImage.localPath);
+        throw err;
+      }
+
+      const updated = this.store.update(canonicalUserId, id, {
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.summary !== undefined ? { summary: nextSummary } : {}),
+        ...(patch.reason !== undefined ? { reason: nextReason } : {}),
+        ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+        ...(patch.content !== undefined ? { content: nextContent } : {}),
+        imagePath: nextImage.localPath,
+        imageMimeType: nextImage.mimeType,
+        imageSha256: nextImage.sha256,
+      });
+
+      if (!updated) {
+        if (hasNewImageDataUrl || hasNewImagePath) {
+          this.safeRemoveManagedImage(nextImage.localPath);
+        }
+        return null;
+      }
+
+      if ((hasNewImageDataUrl || hasNewImagePath || patch.removeImage) && existing.imagePath !== nextImage.localPath) {
+        this.safeRemoveManagedImage(existing.imagePath);
+      }
+
+      if (indexFieldsChanged) return this.syncEntryIndex(canonicalUserId, updated);
+      return updated;
     });
-
-    if (!updated) {
-      if (hasNewImageDataUrl || hasNewImagePath) {
-        this.safeRemoveManagedImage(nextImage.localPath);
-      }
-      return null;
-    }
-
-    if ((hasNewImageDataUrl || hasNewImagePath || patch.removeImage) && existing.imagePath !== nextImage.localPath) {
-      this.safeRemoveManagedImage(existing.imagePath);
-    }
-
-    const indexFieldsChanged =
-      patch.title !== undefined ||
-      patch.summary !== undefined ||
-      patch.reason !== undefined ||
-      patch.tags !== undefined ||
-      patch.content !== undefined ||
-      hasNewImageDataUrl ||
-      hasNewImagePath ||
-      Boolean(patch.removeImage);
-
-    if (indexFieldsChanged && this.isMemoryIndexConfigured()) {
-      await this.eraseRemoteIndexBestEffort(canonicalUserId, existing.externalMemoryId);
-      const cleared =
-        this.store.updateIndexState(canonicalUserId, id, {
-          externalMemoryId: null,
-          indexStatus: "local_only",
-          indexError: null,
-        }) ?? updated;
-      return this.syncEntryIndex(canonicalUserId, cleared);
-    }
-
-    return updated;
   }
 
   async deleteEntry(canonicalUserId: string, id: string): Promise<boolean> {
-    const existing = this.store.getById(canonicalUserId, id);
-    if (!existing) return false;
-    await this.eraseRemoteIndexBestEffort(canonicalUserId, existing.externalMemoryId);
-    const deleted = this.store.delete(canonicalUserId, id);
-    if (!deleted) return false;
-    this.safeRemoveManagedImage(deleted.imagePath);
-    return true;
+    return this.entryLocks.run(id, async () => {
+      const existing = this.store.getById(canonicalUserId, id);
+      if (!existing) return false;
+      await this.clearRemoteIndex(existing);
+      const deleted = this.store.delete(canonicalUserId, id);
+      if (!deleted) return false;
+      this.safeRemoveManagedImage(deleted.imagePath);
+      return true;
+    });
   }
 
   readEntry(canonicalUserId: string, id: string): NotebookEntryRecord | null {
@@ -550,23 +577,29 @@ export class NotebookService {
     let synced = 0;
     let failed = 0;
 
-    for (const entry of targets) {
-      if (opts?.force && entry.externalMemoryId) {
-        await this.eraseRemoteIndexBestEffort(canonicalUserId, entry.externalMemoryId);
-        this.store.updateIndexState(canonicalUserId, entry.id, {
-          externalMemoryId: null,
-          indexStatus: "local_only",
-          indexError: null,
-        });
-      }
-      const updated = await this.syncEntryIndex(canonicalUserId, entry);
-      if (updated.indexStatus === "synced") synced += 1;
-      else failed += 1;
+    for (const { id } of targets) {
+      await this.entryLocks.run(id, async () => {
+        const entry = this.store.getById(canonicalUserId, id);
+        if (!entry || (!opts?.force && entry.indexStatus === "synced")) return;
+        try {
+          await this.clearRemoteIndex(entry);
+          const indexed = await this.syncEntryIndex(canonicalUserId, entry);
+          if (indexed.indexStatus === "synced") synced += 1;
+          else failed += 1;
+        } catch (err) {
+          failed += 1;
+          this.store.updateIndexState(canonicalUserId, id, {
+            // Keep the receipt of an earlier successful append even when its ID is missing.
+            indexStatus: !entry.externalMemoryId && entry.indexStatus === "synced" ? "synced" : "error",
+            indexError: summarizeError(err),
+          });
+        }
+      });
     }
 
     return {
       ok: failed === 0,
-      total: targets.length,
+      total: synced + failed,
       synced,
       failed,
     };

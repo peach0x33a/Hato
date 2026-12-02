@@ -262,7 +262,13 @@ export async function tryHandleMediaNotebookRoute(
     }
     const uid = deps.getConfig().owner.canonical_user_id;
     const id = decodeURIComponent(notebookItemMatch[1]!);
-    const deleted = await svc.deleteEntry(uid, id);
+    let deleted: boolean;
+    try {
+      deleted = await svc.deleteEntry(uid, id);
+    } catch (err) {
+      sendJson(res, 409, { ok: false, error: summarizeError(err) });
+      return true;
+    }
     if (!deleted) {
       sendJson(res, 404, { ok: false, error: "Notebook entry not found" });
       return true;

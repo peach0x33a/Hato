@@ -92,3 +92,38 @@ test("HatoRepository persists messages, compaction drafts, and turn traces", () 
     handle.close();
   }
 });
+
+test("searchPastSessions finds old archives, scopes the owner, and preserves literal Unicode substring search", () => {
+  const handle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(handle.db);
+    let firstId = "";
+    for (let n = 1; n <= 55; n++) {
+      repo.appendRawMessage({ canonicalUserId: "owner", role: "user", channel: "tg",
+        content: n === 1 ? "CAFÉ 100%_ ŒUVRE 旧照片" : `第 ${n} 次归档 archive`, createdAt: n * 10 });
+      const archive = repo.resetWorkingContext("owner", n * 10 + 1);
+      if (n === 1) firstId = archive.archivedSessionId!;
+    }
+    repo.appendRawMessage({ canonicalUserId: "other", role: "user", channel: "web",
+      content: "CAFÉ 100%_ ŒUVRE 旧照片", createdAt: 10 });
+    repo.resetWorkingContext("other", 12);
+    for (const query of ["café 100%_", "œuvre", "旧照片"]) {
+      const result = repo.searchPastSessions("owner", { query, limit: 1 });
+      assert.equal(result.matches.length, 1);
+      assert.equal(result.matches[0]!.sessionId, firstId);
+      assert.equal(result.matches[0]!.channel, "tg");
+      assert.equal(result.sessions[0]!.canonicalUserId, "owner");
+      assert.equal(result.sessions[0]!.id, firstId);
+    }
+    for (const query of ["归档", ""]) {
+      const limited = repo.searchPastSessions("owner", { query, limit: 1.5 });
+      assert.equal(limited.sessions.length, 1);
+    }
+    assert.equal(repo.searchPastSessions("owner", { query: "archive", limit: 1.5 }).matches.length, 1);
+    assert.equal(repo.searchPastSessions("owner", { limit: Number.NaN }).sessions.length, 10);
+    assert.equal(repo.searchPastSessions("other", { sessionId: firstId }).matches.length, 0);
+    assert.equal(repo.searchPastSessions("owner", { query: "归档", limit: 2 }).matches[0]!.createdAt, 550);
+  } finally {
+    handle.close();
+  }
+});

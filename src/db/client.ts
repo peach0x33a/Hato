@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema.js";
 
-export type HatoDb = BunSQLiteDatabase<typeof schema>;
+export type HatoDb = BunSQLiteDatabase<typeof schema> & { $client: Database };
 
 export interface DbHandle {
   sqlite: Database;

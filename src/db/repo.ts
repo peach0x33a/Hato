@@ -1,5 +1,6 @@
+import type { SQLQueryBindings } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { HatoDb } from "./client.js";
 import { computeTurnMetrics, type TraceStepRecord } from "../stats/metrics.js";
 import {
@@ -118,6 +119,43 @@ interface StoredMemoryRecordProvenance {
     vaultId?: string | null;
     externalMemoryId?: string;
   }>;
+}
+
+// SQLite lower() folds ASCII only. Keep non-ASCII candidates for JavaScript's
+// Unicode folding whenever the needle can be affected by case conversion.
+function needsUnicodeFold(needle: string): boolean {
+  return /[\p{Cased_Letter}\u0307]/u.test(needle);
+}
+
+function archiveSearchFilter(needle: string, ...columns: SQLWrapper[]): SQL | undefined {
+  if (!needle) return undefined;
+  return or(...columns.map((column) => {
+    const contains = sql`instr(lower(${column}), ${needle}) > 0`;
+    if (!needsUnicodeFold(needle)) return contains;
+    return or(contains, sql`${column} GLOB ('*[' || char(128) || '-' || char(1114111) || ']*')`);
+  }));
+}
+
+function limitedArchiveMatches<T>(
+  db: HatoDb,
+  query: { toSQL(): { sql: string; params: unknown[] }; limit(n: number): { all(): T[] } },
+  needle: string,
+  limit: number,
+  matches: (row: T) => boolean,
+): T[] {
+  if (!needsUnicodeFold(needle)) return query.limit(limit).all();
+  const compiled = query.toSQL();
+  const statement = db.$client.prepare<T, SQLQueryBindings[]>(compiled.sql);
+  try {
+    const hits: T[] = [];
+    for (const row of statement.iterate(...compiled.params as SQLQueryBindings[])) {
+      if (matches(row)) hits.push(row);
+      if (hits.length === limit) break;
+    }
+    return hits;
+  } finally {
+    statement.finalize();
+  }
 }
 
 export class HatoRepository {
@@ -714,90 +752,59 @@ export class HatoRepository {
       createdAt: number;
     }>;
   } {
-    const limit = Math.min(30, Math.max(1, opts?.limit ?? 10));
-    const sessions = this.listChatSessions(canonicalUserId, 50);
-    if (sessions.length === 0) {
-      return { sessions: [], matches: [] };
+    const requestedLimit = opts?.limit ?? 10;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(30, Math.max(1, Math.trunc(requestedLimit))) : 10;
+    const needle = opts?.query?.trim().toLowerCase() ?? "";
+    const sessionId = opts?.sessionId?.trim();
+
+    if (!needle && !sessionId) {
+      return { sessions: this.listChatSessions(canonicalUserId, limit), matches: [] };
     }
 
-    const q = opts?.query?.trim().toLowerCase() ?? "";
+    const whichSession = sessionId ? eq(chatSessions.id, sessionId) : undefined;
+    const titleQuery = sessionId ? "" : needle;
+    const sessionsQuery = this.db
+      .select({
+        id: chatSessions.id,
+        canonicalUserId: sql<string>`${chatSessions.canonicalUserId}`.as("canonicalUserId"),
+        title: chatSessions.title,
+        summaryText: sql<string>`${chatSessions.summaryText}`.as("summaryText"),
+        startedAt: sql<number>`${chatSessions.startedAt}`.as("startedAt"),
+        endedAt: sql<number>`${chatSessions.endedAt}`.as("endedAt"),
+        messageCount: sql<number>`${chatSessions.messageCount}`.as("messageCount"),
+        traceCount: sql<number>`${chatSessions.traceCount}`.as("traceCount"),
+        createdAt: sql<number>`${chatSessions.createdAt}`.as("createdAt"),
+      })
+      .from(chatSessions)
+      .where(and(eq(chatSessions.canonicalUserId, canonicalUserId), whichSession,
+        archiveSearchFilter(titleQuery, chatSessions.title, chatSessions.summaryText)))
+      .orderBy(desc(chatSessions.endedAt), desc(chatSessions.createdAt));
+    const sessions = limitedArchiveMatches(this.db, sessionsQuery, titleQuery, limit, (row) =>
+      row.title.toLowerCase().includes(titleQuery) || row.summaryText.toLowerCase().includes(titleQuery));
 
-    if (opts?.sessionId?.trim()) {
-      const target = this.getSessionMessages(canonicalUserId, opts.sessionId.trim());
-      if (!target) {
-        return { sessions: [], matches: [] };
-      }
-      const filteredMsgs = (q
-        ? target.messages.filter((m) => m.content.toLowerCase().includes(q))
-        : target.messages
-      ).slice(0, limit);
-      return {
-        sessions: [target.session],
-        matches: filteredMsgs.map((m) => ({
-          sessionId: target.session.id,
-          sessionTitle: target.session.title,
-          messageId: m.id,
-          role: m.role,
-          channel: m.channel,
-          content: m.content,
-          createdAt: m.createdAt,
-        })),
-      };
-    }
-
-    if (!q) {
-      return { sessions: sessions.slice(0, limit), matches: [] };
-    }
-
-    const matchedSessions = sessions.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) || s.summaryText.toLowerCase().includes(q),
-    );
-    const maxArchivedEnd = Math.max(...sessions.map((s) => s.endedAt));
-    const archivedMsgs = this.db
-      .select()
+    const messagesQuery = this.db
+      .select({
+        sessionId: sql<string>`${chatSessions.id}`.as("sessionId"),
+        sessionTitle: sql<string>`${chatSessions.title}`.as("sessionTitle"),
+        messageId: sql<string>`${rawMessages.id}`.as("messageId"),
+        role: sql<RawMessageRecord["role"]>`${rawMessages.role}`,
+        channel: sql<ChannelName>`${rawMessages.channel}`,
+        content: rawMessages.content,
+        createdAt: sql<number>`${rawMessages.createdAt}`.as("createdAt"),
+      })
       .from(rawMessages)
-      .where(
-        and(
-          eq(rawMessages.canonicalUserId, canonicalUserId),
-          lte(rawMessages.createdAt, maxArchivedEnd),
-        ),
-      )
-      .orderBy(desc(rawMessages.createdAt))
-      .all();
-
-    const matches: Array<{
-      sessionId: string;
-      sessionTitle: string;
-      messageId: string;
-      role: RawMessageRecord["role"];
-      channel: ChannelName;
-      content: string;
-      createdAt: number;
-    }> = [];
-
-    for (const row of archivedMsgs) {
-      if (!row.content.toLowerCase().includes(q)) continue;
-      const owning = sessions.find(
-        (s) => row.createdAt >= s.startedAt && row.createdAt <= s.endedAt,
-      );
-      if (!owning) continue;
-      matches.push({
-        sessionId: owning.id,
-        sessionTitle: owning.title,
-        messageId: row.id,
-        role: row.role as RawMessageRecord["role"],
-        channel: row.channel as ChannelName,
-        content: row.content,
-        createdAt: row.createdAt,
-      });
-      if (matches.length >= limit) break;
-    }
-
-    return {
-      sessions: matchedSessions.slice(0, limit),
-      matches,
-    };
+      .innerJoin(chatSessions, and(
+        eq(rawMessages.canonicalUserId, chatSessions.canonicalUserId),
+        gte(rawMessages.createdAt, chatSessions.startedAt),
+        lte(rawMessages.createdAt, chatSessions.endedAt),
+      ))
+      .where(and(eq(rawMessages.canonicalUserId, canonicalUserId), whichSession,
+        archiveSearchFilter(needle, rawMessages.content)))
+      .orderBy(...(sessionId
+        ? [asc(rawMessages.createdAt), asc(rawMessages.id)]
+        : [desc(rawMessages.createdAt), desc(rawMessages.id)]));
+    const matches = limitedArchiveMatches(this.db, messagesQuery, needle, limit, (row) => row.content.toLowerCase().includes(needle));
+    return { sessions, matches };
   }
 
   getActiveScheduleOverride(canonicalUserId: string, nowMs = Date.now()) {
@@ -2520,6 +2527,8 @@ export class HatoRepository {
         .update(memorySyncRecords)
         .set({
           status: "erased",
+          content: "",
+          sourceMsgIdsJson: "[]",
           externalMemoryId: null,
           vaultId: null,
           errorCode: null,
@@ -2677,8 +2686,8 @@ function toMemorySyncRecordView(row: typeof memorySyncRecords.$inferSelect): Mem
     provider: row.provider,
     bank: row.bank as MemorySyncBank,
     vaultId: row.vaultId,
-    sourceMsgIds,
-    content: row.content,
+    sourceMsgIds: row.status === "erased" ? [] : sourceMsgIds,
+    content: row.status === "erased" ? "" : row.content,
     externalMemoryId: row.externalMemoryId,
     status: row.status as MemorySyncStatus,
     errorCode: row.errorCode,

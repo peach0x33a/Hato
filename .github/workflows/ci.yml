@@ -96,6 +96,7 @@ jobs:
 
           (
             cd "$PKG_DIR"
+            bun scripts/memory-maintenance.ts scrub-erased --db "$TMP_DB" --dry-run
             bun scripts/backfill-memory-endpoints.ts --help >/dev/null
             OUT="$(bun scripts/backfill-memory-endpoints.ts --db "$TMP_DB" --provider memoryecho --endpoint https://mem-a.example.com --dry-run)"
             echo "$OUT"

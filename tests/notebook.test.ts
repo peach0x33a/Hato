@@ -8,7 +8,6 @@ import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository, type MemorySyncBank } from "../src/db/repo.js";
-import { CompactionManager } from "../src/memory/compaction.js";
 import { HindsightStore } from "../src/memory/hindsight.js";
 import { MemoryEchoStore } from "../src/memory/memoryecho.js";
 import type { MemoryRecallItem, MemoryStore } from "../src/memory/store.js";
@@ -52,6 +51,7 @@ function createFakeMemoryStore() {
 
   const store: MemoryStore = {
     providerName: "fake-memory",
+    endpointKey: "https://notebook.test",
     isConfigured: () => true,
     resolveVaultId: async (_uid, bank) => `vault_${bank}`,
     retain: async (_uid, input) => {
@@ -269,6 +269,50 @@ describe("Hato Notebook (小本本)", () => {
     }
   });
 
+  it("keeps the original notebook index on failure and verifies its owner instance before retrying", async () => {
+    const env = createTempEnv();
+    try {
+      const original = createFakeMemoryStore();
+      const other = createFakeMemoryStore();
+      let active: MemoryStore = original.store;
+      const createService = () => new NotebookService({ store: env.store,
+        getHatoConfig: () => env.cfg, getMemoryStore: () => active });
+      const first = createService();
+      const entry = await first.saveEntry("u1", { summary: "旅行", reason: "周末计划", content: "地图", imageDataUrl: SAMPLE_PNG_DATA_URL });
+      active = { ...other.store, endpointKey: "https://other.test" };
+      const svc = createService();
+      await expect(svc.deleteEntry("u1", entry.id)).rejects.toThrow();
+      expect(other.erased).toHaveLength(0);
+      expect(env.store.getById("u1", entry.id)?.externalMemoryId).toBe(entry.externalMemoryId);
+      expect(existsSync(entry.imagePath!)).toBe(true);
+
+      let receivedVault: string | null | undefined;
+      active = { ...original.store, erase: async (_uid, request) => {
+        receivedVault = request.vaultId;
+        return { ok: false, erased: [], alreadyErased: [], missing: [], unmapped: [],
+          derivedCleanupFailed: false, errorMessage: "temporarily offline" };
+      } };
+      await expect(svc.updateEntry("u1", entry.id, { title: "新标题" })).rejects.toThrow("temporarily offline");
+      expect((await svc.reindexAll("u1", { force: true })).failed).toBe(1);
+      await expect(svc.deleteEntry("u1", entry.id)).rejects.toThrow("temporarily offline");
+      expect(env.store.getById("u1", entry.id)?.externalMemoryId).toBe(entry.externalMemoryId);
+      expect(receivedVault).toBe(entry.memoryVaultId);
+      expect(original.retained).toHaveLength(1);
+      active = original.store;
+      expect(await svc.deleteEntry("u1", entry.id)).toBe(true);
+      expect(env.store.getIndexEndpoint(entry.id)).toBeNull();
+      expect(existsSync(entry.imagePath!)).toBe(false);
+
+      active = { ...original.store, retain: async () => ({ ok: true, status: "synced", vaultId: "test-vault" }) };
+      const unidentified = await svc.saveEntry("u1", { summary: "无 ID", reason: "接口缺字段", content: "正文" });
+      expect(unidentified.indexStatus).toBe("degraded");
+      await expect(svc.deleteEntry("u1", unidentified.id)).rejects.toThrow("ID");
+      expect(env.store.getById("u1", unidentified.id)?.content).toBe("正文");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("supports bank='notebook' in HindsightStore and MemoryEchoStore", async () => {
     const env = createTempEnv();
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -477,7 +521,6 @@ name = "M"
     const proxyRouter = new ScopedProxyRouter([]);
     const modelRegistry = new ModelRegistry(modelsTomlPath);
     const personaRuntime = new PersonaRuntime(cfg, modelRegistry, proxyRouter, repo, undefined, null, hatoTomlPath);
-    const compactionManager = new CompactionManager(cfg, modelRegistry, proxyRouter, repo, null);
     const nbStore = new NotebookStore(dbHandle.db);
     const fakeMem = createFakeMemoryStore();
     const nbService = new NotebookService({
@@ -497,7 +540,7 @@ name = "M"
       getRepo: () => repo,
       getPersonaRuntime: () => personaRuntime,
       getBrowserRuntime: () => ({ getInteractiveStatus: async () => ({ running: false }) }) as any,
-      getCompactionManager: () => compactionManager,
+      getCompactionManager: () => { throw new Error("Unexpected compaction request in notebook test"); },
       getActorLock: () => new ActorLock(),
       getSlashDeps: () => ({}) as any,
       reloadAll: async () => ({ slots: [], proxyCount: 0 }),
