@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { queryAgyUsage, resolveAgyUsageContext } from "../agy/usage.js";
 import {
   buildTicketSummaryView,
   inferConfirmActionOutcome,
@@ -19,6 +20,7 @@ import {
   resolveMemoryEchoConfig,
   resolvePromptDisabled,
   resolveMemoryProvider,
+  resolvePersonaLoopConfig,
   resolvePromptOrder,
   resolveSkillsDir,
   resolveTavilySearchConfig,
@@ -1113,6 +1115,10 @@ export class WebConsoleServer {
           this.handleStatics(parsedUrl, res);
           return;
         }
+        if (pathname === "/api/agy/usage" && method === "GET") {
+          await this.handleAgyUsage(parsedUrl, res);
+          return;
+        }
         if (pathname === "/api/traces/stream" && method === "GET") {
           this.handleTracesStream(req, res);
           return;
@@ -1518,11 +1524,14 @@ export class WebConsoleServer {
       ...dbStats,
       runtime: {
         personaModel: personaTarget,
+        personaLoop: resolvePersonaLoopConfig(hato).loop,
         routerModel: routerTarget,
         workerBackend: hato.worker.default_backend,
         workerRoutingMode: hato.worker.routing_mode ?? "smart",
         memoryProvider: resolveMemoryProvider(hato),
         pendingTakeover: this.deps.getBrowserRuntime().isPendingTakeover(),
+        agyActive: resolveAgyUsageContext(hato).active,
+        agyRoles: resolveAgyUsageContext(hato).roles,
       },
     });
   }
@@ -2592,6 +2601,15 @@ export class WebConsoleServer {
     }
     return (provider: string, modelId: string) =>
       byTarget.get(`${provider}/${modelId}`) ?? byModelId.get(modelId);
+  }
+
+  private async handleAgyUsage(url: URL, res: ServerResponse): Promise<void> {
+    const refreshRaw = url.searchParams.get("refresh")?.trim().toLowerCase();
+    const forceRaw = url.searchParams.get("force")?.trim().toLowerCase();
+    const refresh = refreshRaw === "1" || refreshRaw === "true";
+    const force = forceRaw === "1" || forceRaw === "true";
+    const snapshot = await queryAgyUsage(this.deps.getConfig(), { refresh, force });
+    sendJson(res, 200, snapshot);
   }
 
   private handleStatics(url: URL, res: ServerResponse): void {

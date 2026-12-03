@@ -633,6 +633,25 @@ hindsight_llm = "faux-provider/faux-persona-1"
     );
   });
 
+  test("buildCleanAgyEnv falls back to system HOME when omitted or whitespace, and preserves explicit HOME", () => {
+    const omitted = buildCleanAgyEnv({ PATH: "/usr/bin" });
+    expect(omitted.HOME?.trim().length).toBeGreaterThan(0);
+
+    const whitespace = buildCleanAgyEnv({ PATH: "/usr/bin", HOME: "   " });
+    expect(whitespace.HOME?.trim().length).toBeGreaterThan(0);
+    expect(whitespace.HOME).not.toBe("   ");
+
+    const fromBase = buildCleanAgyEnv({ PATH: "/usr/bin", HOME: "/custom/base-home" });
+    expect(fromBase.HOME).toBe("/custom/base-home");
+
+    const fromCustom = buildCleanAgyEnv(
+      { PATH: "/usr/bin", HOME: "/custom/base-home" },
+      undefined,
+      { HOME: "/custom/override-home" },
+    );
+    expect(fromCustom.HOME).toBe("/custom/override-home");
+  });
+
   test("AgyPersonaRuntime passes llm-calling proxy env and persona.agy.env to agy acp", async () => {
     const root = makeTempDir("hato-agy-env-");
     const dbPath = join(root, "hato.db");

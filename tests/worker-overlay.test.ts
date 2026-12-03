@@ -13,7 +13,7 @@ import test from "node:test";
 import type { McpConfig } from "../src/config/mcp.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import type { SkillEntry } from "../src/skills/loader.js";
-import { prepareExternalCliOverlay } from "../src/worker/overlay.js";
+import { buildCleanWorkerEnv, prepareExternalCliOverlay } from "../src/worker/overlay.js";
 
 test("prepareExternalCliOverlay builds clean ACP env, skills staging, and authorized ACP mcpServers", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-overlay-"));
@@ -136,4 +136,18 @@ test("prepareExternalCliOverlay builds clean ACP env, skills staging, and author
     delete process.env.TEST_WORKER_MCP_KEY;
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("buildCleanWorkerEnv falls back to system HOME when omitted and preserves explicit HOME", () => {
+  const omitted = buildCleanWorkerEnv({ baseEnv: { PATH: "/usr/bin" } });
+  assert.ok(omitted.HOME && omitted.HOME.trim().length > 0);
+
+  const whitespace = buildCleanWorkerEnv({ baseEnv: { PATH: "/usr/bin", HOME: "  " } });
+  assert.ok(whitespace.HOME && whitespace.HOME.trim().length > 0);
+  assert.notEqual(whitespace.HOME, "  ");
+
+  const explicit = buildCleanWorkerEnv({
+    baseEnv: { PATH: "/usr/bin", HOME: "/tmp/worker-home" },
+  });
+  assert.equal(explicit.HOME, "/tmp/worker-home");
 });

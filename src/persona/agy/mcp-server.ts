@@ -14,6 +14,7 @@ export const AGY_CORE_TOOL_NAMES = new Set([
   "inspect_tickets",
   "cancel_ticket",
   "send_file",
+  "agy_usage",
 ]);
 
 export interface HatoToolsTurnSink {

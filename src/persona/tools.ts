@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { formatAgyUsageMarkdown, queryAgyUsage } from "../agy/usage.js";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { Type } from "@sinclair/typebox";
@@ -9,6 +10,7 @@ import { convertBufferToModelImage } from "../gateway/media.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import {
   resolveMemoryRecallConfig,
+  resolvePersonaLoopConfig,
   resolveSkillsDir,
   resolveTavilySearchConfig,
   resolveWebFetchConfig,
@@ -193,6 +195,14 @@ const ReadSkillParams = obj({
   name: str({ description: "Skill name from <available_skills> in the personal zone" }),
   reference_path: opt(
     str({ description: "Optional relative file inside that skill directory (e.g. references/guide.md)" }),
+  ),
+});
+
+const AgyUsageParams = obj({
+  refresh: opt(
+    bool({
+      description: "Whether to bypass the short cache and fetch fresh quota from agy CLI",
+    }),
   ),
 });
 
@@ -1758,6 +1768,27 @@ export function createPersonaReadOnlyTools(params: {
       },
     };
     tools.push(setThinkingTool);
+  }
+
+  if (resolvePersonaLoopConfig(params.getHatoConfig()).loop === "agy") {
+    const agyUsageTool: AgentTool<typeof AgyUsageParams> = {
+      name: "agy_usage",
+      label: "Query Antigravity (agy) quota usage",
+      description:
+        "Query the current Antigravity (agy) account quota and remaining limits (5-hour and weekly) for Gemini and Claude/GPT model groups.",
+      parameters: AgyUsageParams,
+      async execute(_toolCallId, input) {
+        const snapshot = await queryAgyUsage(params.getHatoConfig(), {
+          refresh: input.refresh,
+        });
+        const text = formatAgyUsageMarkdown(snapshot, params.getTimezone());
+        return {
+          content: [{ type: "text", text }],
+          details: snapshot,
+        };
+      },
+    };
+    tools.push(agyUsageTool);
   }
 
   if (params.extraTools && params.extraTools.length > 0) {

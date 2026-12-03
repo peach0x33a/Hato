@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import { queryAgyUsage } from "./agy/usage.js";
 import { ActorLock, EventBus } from "./bus/actor-bus.js";
 import { BrowserRuntime } from "./browser/runtime.js";
 import { tryExecuteSlashCommand } from "./commands/slash.js";
@@ -24,7 +25,7 @@ import { loadMcpConfig, type McpConfig } from "./config/mcp.js";
 import { ModelRegistry } from "./config/models.js";
 import { ScopedProxyRouter } from "./config/proxy.js";
 import { getOptionalSecret, loadSecretEnv, reloadSecretEnv, requireSecret } from "./config/secrets.js";
-import { ensureHatoHomeConfig } from "./config/paths.js";
+import { ensureHatoHomeConfig, resolveSystemHomeDir } from "./config/paths.js";
 import { ConfigMutationService } from "./config/mutation.js";
 import {
   bindQqHomeChannel,
@@ -113,6 +114,12 @@ const MODELS_CONFIG_PATH = APP_PATHS.modelsConfigPath;
 const MCP_CONFIG_PATH = APP_PATHS.mcpConfigPath;
 
 async function main(): Promise<void> {
+  if (!process.env.HOME?.trim()) {
+    const fallbackHome = resolveSystemHomeDir();
+    if (fallbackHome) {
+      process.env.HOME = fallbackHome;
+    }
+  }
   loadSecretEnv(APP_PATHS.envPath);
 
   let hatoConfig = loadHatoConfig(HATO_CONFIG_PATH);
@@ -655,6 +662,9 @@ async function main(): Promise<void> {
       memoryCurator.retainPending(uid, { includeDeniedRetries: opts?.includeDenied ?? true }),
     forgetMemory: (uid: string, query: string) => memoryCurator.forgetByQuery(uid, query),
     notebookService,
+    getAgyUsage: (opts?: { refresh?: boolean; force?: boolean }) =>
+      queryAgyUsage(hatoConfig, opts),
+    getTimezone: () => hatoConfig.owner.timezone,
     stopTickets,
     ...(platformInfo?.channel === "tg" || platformInfo?.channel === "qq"
       ? {

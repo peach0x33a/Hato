@@ -1,6 +1,7 @@
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type StaticsSummary, type TurnTraceRecord } from "@/api";
+import { AgyUsageCard } from "@/components/console/AgyUsageCard";
 import { ApiBadge, ConsoleSelect, SlotBadge } from "@/components/console/ConsolePrimitives";
 import { SLOT_DEFINITIONS } from "@/components/console/models/types";
 import {
@@ -90,6 +91,7 @@ export function StaticsPanel({ onToast, sessionEpoch = 0, sessionId = null }: St
   const [limit, setLimit] = useState("60");
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [agyRefreshSeq, setAgyRefreshSeq] = useState(0);
   const [viewState, setViewState] = useState<"loading" | "error" | "ready">("loading");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -277,7 +279,10 @@ export function StaticsPanel({ onToast, sessionEpoch = 0, sessionId = null }: St
             size="sm"
             className="h-7 px-2 text-xs"
             disabled={viewState === "loading" || isRefreshing}
-            onClick={() => void loadStatics()}
+            onClick={() => {
+              setAgyRefreshSeq((v) => v + 1);
+              void loadStatics();
+            }}
           >
             <RefreshCw className={`size-3.5 ${viewState === "loading" || isRefreshing ? "animate-spin" : ""}`} />
             刷新统计
@@ -361,6 +366,8 @@ export function StaticsPanel({ onToast, sessionEpoch = 0, sessionId = null }: St
             </div>
           ))}
         </div>
+
+        <AgyUsageCard variant="section" refreshSignal={agyRefreshSeq} onToast={onToast} />
 
         {/* Row 2: Token Composition Bar */}
         {tokenBreakdown && summary && (

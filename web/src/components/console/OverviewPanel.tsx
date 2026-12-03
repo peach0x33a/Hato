@@ -26,6 +26,7 @@ import {
   type ProbeItemResult,
   type ProbeResponse,
 } from "@/api";
+import { AgyUsageCard } from "@/components/console/AgyUsageCard";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/motion/card";
@@ -1020,6 +1021,8 @@ export function OverviewPanel({
           </Card>
         </motion.div>
       </motion.div>
+
+      {overview?.runtime.agyActive && <AgyUsageCard variant="card" onToast={onToast} />}
       </div>
     </LayoutGroup>
   );

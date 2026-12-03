@@ -1,3 +1,4 @@
+import { formatAgyUsageMarkdown, type AgyUsageSnapshot } from "../agy/usage.js";
 import type { HatoRepository } from "../db/repo.js";
 import { resolveReplyMessageText } from "../gateway/reply-context.js";
 import type { ChannelName } from "../gateway/types.js";
@@ -73,6 +74,8 @@ export interface SlashCommandDeps {
   forgetMemory?(canonicalUserId: string, query: string): Promise<ForgetRunSummary>;
   renderMarkdownImage?(markdown: string, options?: { theme?: MarkdownRenderTheme }): Promise<Buffer>;
   notebookService?: NotebookService | null;
+  getAgyUsage?(opts?: { refresh?: boolean; force?: boolean }): Promise<AgyUsageSnapshot>;
+  getTimezone?(): string;
   stopTickets?(
     canonicalUserId: string,
     ticketId?: string,
@@ -640,6 +643,23 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
           return `- [${entry.id}] (${kindLabel}) ${titlePart}${entry.summary}（原因：${entry.reason}）`;
         });
         return [header, ...lines].join("\n");
+      },
+    })
+    .register({
+      command: "usage",
+      aliases: ["quota", "agy-usage"],
+      description: "查看 Antigravity (agy) 额度用量",
+      helpLine: "- `/usage [refresh|force]`：查看 Antigravity (agy) 额度用量（别名 `/quota`）",
+      async execute(ctx) {
+        if (!ctx.deps.getAgyUsage) {
+          return "当前运行环境未启用 agy 额度查询。";
+        }
+        const normalizedArgs = ctx.args.map((a) => a.trim().toLowerCase()).filter(Boolean);
+        const force = normalizedArgs.includes("force") || normalizedArgs.includes("-f");
+        const refresh =
+          force || normalizedArgs.includes("refresh") || normalizedArgs.includes("-r");
+        const snapshot = await ctx.deps.getAgyUsage({ refresh, force });
+        return formatAgyUsageMarkdown(snapshot, ctx.deps.getTimezone?.());
       },
     });
 

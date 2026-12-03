@@ -8,6 +8,7 @@ import {
   type HatoConfig,
 } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
+import { resolveSystemHomeDir } from "../config/paths.js";
 import {
   resolveMcpHttpHeaders,
   resolveMcpServerEntries,
@@ -164,6 +165,12 @@ export function buildCleanWorkerEnv(params: {
       if (!params.extraEnv || !(key in params.extraEnv)) {
         delete out[key];
       }
+    }
+  }
+  if (!out.HOME?.trim()) {
+    const fallbackHome = resolveSystemHomeDir();
+    if (fallbackHome) {
+      out.HOME = fallbackHome;
     }
   }
   return out;

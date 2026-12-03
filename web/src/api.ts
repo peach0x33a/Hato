@@ -885,12 +885,44 @@ export interface OverviewResponse {
   };
   runtime: {
     personaModel: string;
+    personaLoop?: "builtin" | "agy";
     routerModel: string;
     workerBackend: string;
     workerRoutingMode: string;
     memoryProvider: string;
     pendingTakeover: boolean;
+    agyActive?: boolean;
+    agyRoles?: Array<"persona" | "worker">;
   };
+}
+
+export interface AgyUsageBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window: string;
+  remainingFraction: number;
+  remainingPercent: number;
+  usedPercent: number;
+  resetTime: string | null;
+}
+
+export interface AgyUsageGroup {
+  name: string;
+  description?: string;
+  buckets: AgyUsageBucket[];
+}
+
+export interface AgyUsageSnapshot {
+  ok: boolean;
+  active: boolean;
+  roles: Array<"persona" | "worker">;
+  command: string;
+  fetchedAt: string;
+  description?: string;
+  groups: AgyUsageGroup[];
+  rawText?: string;
+  error?: string;
 }
 
 export interface ProbeItemResult {
@@ -1414,6 +1446,13 @@ export const api = {
     if (params.since) q.set("since", params.since);
     if (params.sessionId) q.set("sessionId", params.sessionId);
     return requestJson<StaticsResponse>(`/api/statics?${q.toString()}`);
+  },
+  getAgyUsage: (opts?: { refresh?: boolean; force?: boolean }) => {
+    const q = new URLSearchParams();
+    if (opts?.refresh) q.set("refresh", "1");
+    if (opts?.force) q.set("force", "1");
+    const suffix = q.toString();
+    return requestJson<AgyUsageSnapshot>(`/api/agy/usage${suffix ? `?${suffix}` : ""}`);
   },
   fetchTelegramUsers: (userIds: Array<string | number>, refresh = false) =>
     requestJson<{ ok: boolean; profiles: TelegramUserProfile[] }>("/api/gateway/telegram/users", {

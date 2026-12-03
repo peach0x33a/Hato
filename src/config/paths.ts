@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 
 // The CLI imports this module before changing to the package directory.
@@ -19,6 +19,25 @@ export interface HatoConfigPaths {
   modelsConfigPath: string;
   mcpConfigPath: string;
   envPath: string;
+}
+
+/**
+ * Resolve the OS user's home directory even when `$HOME` is unset or empty (e.g., under systemd/launchd).
+ */
+export function resolveSystemHomeDir(): string | undefined {
+  try {
+    const home = homedir().trim();
+    if (home) return home;
+  } catch {
+    // fall through to userInfo()
+  }
+  try {
+    const home = userInfo().homedir?.trim();
+    if (home) return home;
+  } catch {
+    // ignore
+  }
+  return undefined;
 }
 
 /**

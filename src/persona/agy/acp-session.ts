@@ -10,6 +10,7 @@ import {
   type McpServer,
   type SessionConfigOption,
 } from "@agentclientprotocol/sdk";
+import { resolveSystemHomeDir } from "../../config/paths.js";
 import { logWarn, summarizeError } from "../../utils/logger.js";
 
 const SAFE_ENV_KEYS = [
@@ -91,6 +92,12 @@ export function buildCleanAgyEnv(
       } else if (val === "") {
         delete env[key];
       }
+    }
+  }
+  if (!env.HOME?.trim()) {
+    const fallbackHome = resolveSystemHomeDir();
+    if (fallbackHome) {
+      env.HOME = fallbackHome;
     }
   }
   if (PROXY_ENV_KEYS.some((key) => typeof env[key] === "string" && env[key].length > 0)) {
