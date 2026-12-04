@@ -159,6 +159,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       model: loopCfg.agy.model,
       effort: loopCfg.agy.effort,
       allowBuiltinTools: loopCfg.agy.allowBuiltinTools,
+      allowedReadonlyPaths: this.resolveAllowedReadonlyPaths(hatoConfig),
       initialSessionId: savedSession?.sessionId ?? null,
       onSessionId: (sid) => {
         this.repo.setRuntimeSetting(RUNTIME_SETTING_AGY_SESSION_ID, { sessionId: sid });
@@ -168,6 +169,18 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       getProxyEnv: () => this.proxyRouter.getWorkerProxyEnv("llm-calling"),
       customEnv: loopCfg.agy.env,
     });
+  }
+
+  private resolveAllowedReadonlyPaths(config: HatoConfig): string[] {
+    const loopCfg = resolvePersonaLoopConfig(config);
+    if (loopCfg.agy.builtinReadonlyPaths !== undefined) {
+      return loopCfg.agy.builtinReadonlyPaths;
+    }
+    return [
+      this.workspaceDir,
+      config.paths.workspaces_dir,
+      join(dirname(config.paths.sqlite), "media"),
+    ];
   }
 
   private reloadPromptAndWorkspace(): void {
@@ -269,6 +282,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       model: loopCfg.agy.model,
       effort: loopCfg.agy.effort,
       allowBuiltinTools: loopCfg.agy.allowBuiltinTools,
+      allowedReadonlyPaths: this.resolveAllowedReadonlyPaths(nextConfig),
       customEnv: loopCfg.agy.env,
     });
     this.reloadPromptAndWorkspace();
@@ -522,6 +536,50 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
           outcome = await turnState.inFlightSteerPromises.shift()!;
           this.flushSteer(turnState);
         }
+
+        if (
+          !turnState.abortedByStop &&
+          !signal.aborted &&
+          outcome &&
+          !outcome.timedOut &&
+          !outcome.error &&
+          outcome.stopReason !== "cancelled" &&
+          turnState.sentBubbles.length === 0 &&
+          !turnState.noReplyCalled
+        ) {
+          const deniedList = outcome.deniedBuiltinTools;
+          const nudgeText =
+            deniedList.length > 0
+              ? `[system_notice] 你刚才尝试调用的内置工具（${deniedList.join(", ")}）已被权限策略拒绝，且你本轮尚未调用 \`reply\` 或 \`no_reply\`。请不要再重试被拒绝的内置工具；如需修改自身配置请用 \`self_config\`，需执行命令请用 \`delegate\`。现在请立即调用 \`reply\` 简短告知用户受限原因或当前进展（若确实无需回复则调用 \`no_reply\`）。`
+              : "[system_notice] 你本轮未调用 `reply` 或 `no_reply` 工具，直接输出的纯文本不会发送给用户。请立即调用 `reply` 发送你的回复（若确实无需回复则调用 `no_reply`）。";
+          logWarn(
+            "PERSONA",
+            `agy turn ended without reply/no_reply (denied=${deniedList.join(",") || "none"}); sending 1-time compliance nudge`,
+          );
+          const nudgeOutcome = await this.acpSession.sendPrompt([{ type: "text", text: nudgeText }], {
+            silentTimeoutMs: Math.min(loopCfg.agy.silentTimeoutMs, 45_000),
+          });
+          outcome = {
+            ...nudgeOutcome,
+            deniedBuiltinTools: [
+              ...new Set([...deniedList, ...nudgeOutcome.deniedBuiltinTools]),
+            ],
+            usage: {
+              inputTokens: outcome.usage.inputTokens + nudgeOutcome.usage.inputTokens,
+              outputTokens: outcome.usage.outputTokens + nudgeOutcome.usage.outputTokens,
+              cachedReadTokens: outcome.usage.cachedReadTokens + nudgeOutcome.usage.cachedReadTokens,
+              cachedWriteTokens: outcome.usage.cachedWriteTokens + nudgeOutcome.usage.cachedWriteTokens,
+              thoughtTokens: outcome.usage.thoughtTokens + nudgeOutcome.usage.thoughtTokens,
+              totalTokens: outcome.usage.totalTokens + nudgeOutcome.usage.totalTokens,
+              costTotal: outcome.usage.costTotal + nudgeOutcome.usage.costTotal,
+            },
+          };
+          this.flushSteer(turnState);
+          while (turnState.inFlightSteerPromises.length) {
+            outcome = await turnState.inFlightSteerPromises.shift()!;
+            this.flushSteer(turnState);
+          }
+        }
       }
     } catch (err) {
       if (!turnState.abortedByStop) throw err;
@@ -612,6 +670,13 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
           err: "agy_no_reply_tool_invoked",
         },
       );
+      if (options?.sendBubblesToUser && !options.shouldSuppressSend?.()) {
+        const fallbackNotice =
+          outcome.deniedBuiltinTools.length > 0
+            ? "（刚才有操作触发了工具权限限制，未能自动执行；如需调整配置或排查问题，请换种方式告诉我或手动处理。）"
+            : "（刚才这轮回复未能正常发出，你可以再发一次或换个说法试试。）";
+        await options.sendBubblesToUser([fallbackNotice]);
+      }
     }
 
     const totalIn =

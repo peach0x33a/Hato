@@ -14,6 +14,7 @@ export const AGY_CORE_TOOL_NAMES = new Set([
   "inspect_tickets",
   "cancel_ticket",
   "send_file",
+  "self_config",
   "agy_usage",
 ]);
 
@@ -76,6 +77,7 @@ export class HatoToolsHttpMcpServer {
     this.server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 0,
       fetch: (req) => this.handleHttpRequest(req),
     });
   }
@@ -113,6 +115,20 @@ export class HatoToolsHttpMcpServer {
     return all.filter((tool) => AGY_CORE_TOOL_NAMES.has(tool.name));
   }
 
+  private finalizeHttpResponse(req: Request, res: Response): Response {
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (req.method !== "GET" && !contentType.includes("text/event-stream")) {
+      const headers = new Headers(res.headers);
+      headers.set("Connection", "close");
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
+    return res;
+  }
+
   async handleHttpRequest(req: Request): Promise<Response> {
     const auth = req.headers.get("authorization");
     if (auth !== `Bearer ${this.bearerToken}`) {
@@ -121,11 +137,13 @@ export class HatoToolsHttpMcpServer {
 
     const sid = req.headers.get("mcp-session-id");
     if (sid && this.transports.has(sid)) {
-      return this.transports.get(sid)!.handleRequest(req);
+      const res = await this.transports.get(sid)!.handleRequest(req);
+      return this.finalizeHttpResponse(req, res);
     }
 
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
+      enableJsonResponse: true,
       onsessioninitialized: (newSid) => {
         this.transports.set(newSid, transport);
       },
@@ -135,7 +153,8 @@ export class HatoToolsHttpMcpServer {
     });
     const mcp = this.createMcpServerInstance();
     await mcp.connect(transport);
-    return transport.handleRequest(req);
+    const res = await transport.handleRequest(req);
+    return this.finalizeHttpResponse(req, res);
   }
 
   private createMcpServerInstance(): Server {

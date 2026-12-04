@@ -20,9 +20,11 @@ import type { InboundBatch, InboundMessage } from "../src/gateway/types.js";
 import { spawn } from "node:child_process";
 import {
   buildCleanAgyEnv,
+  evaluateAcpPermissionRequest,
   isHatoToolsPermissionRequest,
   PersonaAcpSession,
 } from "../src/persona/agy/acp-session.js";
+import { renderAgyPersonaAgentsMd } from "../src/persona/agy/agent-profile.js";
 import { HatoToolsHttpMcpServer } from "../src/persona/agy/mcp-server.js";
 import { AgyPersonaRuntime } from "../src/persona/agy/runtime.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
@@ -84,7 +86,7 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
 
     const nonLoopback = structuredClone(base);
     nonLoopback.web!.console!.host = "0.0.0.0";
-    expect(() => assertAgyPersonaCompliance(nonLoopback)).toThrow(/non-loopback/);
+    expect(() => assertAgyPersonaCompliance(nonLoopback)).not.toThrow();
 
     const multiUser = structuredClone(base);
     multiUser.owner.channels.tg.user_ids = [1001, 1002];
@@ -114,6 +116,138 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
     expect(isHatoToolsPermissionRequest({ title: "Read /etc/hosts", kind: "read" })).toBe(false);
   });
 
+  test("evaluateAcpPermissionRequest enforces tiered readonly paths, sensitive file blocklist, and exec/write denial", () => {
+    const ws = makeTempDir("hato-perm-ws-");
+    const allowedDir = join(ws, "allowed");
+    const outsideDir = makeTempDir("hato-perm-outside-");
+    mkdirSync(allowedDir, { recursive: true });
+    writeFileSync(join(allowedDir, "report.md"), "ok", "utf8");
+    writeFileSync(join(allowedDir, ".env"), "SECRET=1", "utf8");
+    writeFileSync(join(allowedDir, "hato.toml"), "", "utf8");
+    writeFileSync(join(allowedDir, "hato.db"), "", "utf8");
+    writeFileSync(join(allowedDir, "antigravity-oauth-token"), "", "utf8");
+    writeFileSync(join(outsideDir, "secret.txt"), "nope", "utf8");
+
+    const baseOpts = {
+      allowBuiltinTools: false,
+      allowedReadonlyPaths: [allowedDir],
+      workspaceDir: ws,
+    };
+
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: { title: "Run mcp_hato_tools_reply", kind: "other" },
+      }).allowed,
+    ).toBe(true);
+
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "Read report.md",
+          name: "read_file",
+          kind: "read",
+          locations: [{ path: join(allowedDir, "report.md") }],
+        },
+      }).allowed,
+    ).toBe(true);
+
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "List dir",
+          name: "list_dir",
+          kind: "search",
+          rawInput: { DirectoryPath: allowedDir },
+        },
+      }).allowed,
+    ).toBe(true);
+
+    // Path outside allowedReadonlyPaths or via .. traversal is denied
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "Read outside",
+          name: "read_file",
+          kind: "read",
+          locations: [{ path: join(outsideDir, "secret.txt") }],
+        },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "Traversal",
+          name: "read_file",
+          kind: "read",
+          rawInput: { path: join(allowedDir, "..", "..", "etc", "passwd") },
+        },
+      }).allowed,
+    ).toBe(false);
+
+    // Sensitive files are denied even inside allowedReadonlyPaths
+    for (const sensitive of [".env", "hato.toml", "hato.db", "antigravity-oauth-token"]) {
+      expect(
+        evaluateAcpPermissionRequest({
+          ...baseOpts,
+          toolCall: {
+            title: `Read ${sensitive}`,
+            name: "read_file",
+            kind: "read",
+            locations: [{ path: join(allowedDir, sensitive) }],
+          },
+        }).allowed,
+      ).toBe(false);
+    }
+
+    // Mutating / execute tools are denied when allowBuiltinTools=false
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "Run ps aux",
+          name: "run_command",
+          kind: "execute",
+          rawInput: { path: join(allowedDir, "report.md") },
+        },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        toolCall: {
+          title: "Write file",
+          name: "write_file",
+          kind: "edit",
+          locations: [{ path: join(allowedDir, "report.md") }],
+        },
+      }).allowed,
+    ).toBe(false);
+
+    // allowBuiltinTools=true permits everything
+    expect(
+      evaluateAcpPermissionRequest({
+        ...baseOpts,
+        allowBuiltinTools: true,
+        toolCall: { title: "Run ps aux", name: "run_command", kind: "execute" },
+      }).allowed,
+    ).toBe(true);
+  });
+
+  test("renderAgyPersonaAgentsMd includes self_config and delegate routing guidance", () => {
+    const md = renderAgyPersonaAgentsMd({
+      basePersonaPrompt: "Test persona",
+      personalSkillsIndexText: "",
+    });
+    expect(md).toContain("self_config");
+    expect(md).toContain("delegate");
+    expect(md).toContain("run_command");
+  });
+
   test("HatoToolsHttpMcpServer authenticates requests, filters core tools, streams reply, and bridges AgentTool", async () => {
     const replies: string[] = [];
     let noReplyReason: string | undefined;
@@ -128,6 +262,13 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
           content: [{ type: "text", text: `recalled:${params.query ?? ""}` }],
           details: {},
         }),
+      },
+      {
+        name: "self_config",
+        label: "self_config",
+        description: "Self config tool",
+        parameters: { type: "object", properties: {} } as any,
+        execute: async () => ({ content: [{ type: "text", text: "configured" }], details: {} }),
       },
       {
         name: "notebook_save",
@@ -155,6 +296,29 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
       const unauth = await fetch(mcpServer.getUrl(), { method: "POST" });
       expect(unauth.status).toBe(401);
 
+      const rawInitRes = await fetch(mcpServer.getUrl(), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${mcpServer.getBearerToken()}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "raw-probe", version: "1.0.0" },
+          },
+        }),
+      });
+      expect(rawInitRes.status).toBe(200);
+      expect(rawInitRes.headers.get("connection")?.toLowerCase()).toBe("close");
+      expect(rawInitRes.headers.get("content-type")?.toLowerCase()).toContain("application/json");
+      await rawInitRes.body?.cancel();
+
       const transport = new StreamableHTTPClientTransport(new URL(mcpServer.getUrl()), {
         requestInit: {
           headers: { Authorization: `Bearer ${mcpServer.getBearerToken()}` },
@@ -168,6 +332,7 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
       expect(names).toContain("reply");
       expect(names).toContain("no_reply");
       expect(names).toContain("recall_memory");
+      expect(names).toContain("self_config");
       expect(names).not.toContain("notebook_save");
 
       await client.callTool({ name: "reply", arguments: { text: "气泡1" } });
@@ -209,6 +374,14 @@ let mcpSpec: { url: string; headers?: Array<{ name: string; value: string }> } |
 let sessionCounter = 0;
 let cancelled = false;
 let mcpClient: Client | null = null;
+let nextReqId = 1000;
+const pendingRpcResponses = new Map<number, (msg: any) => void>();
+
+function waitForRpcResponse(id: number): Promise<any> {
+  return new Promise((resolve) => {
+    pendingRpcResponses.set(id, resolve);
+  });
+}
 
 async function ensureMcp() {
   if (mcpClient || !mcpSpec) return;
@@ -229,6 +402,12 @@ const rl = createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && pendingRpcResponses.has(msg.id)) {
+    const resolve = pendingRpcResponses.get(msg.id)!;
+    pendingRpcResponses.delete(msg.id);
+    resolve(msg);
+    return;
+  }
   if (msg.method === "initialize") {
     send({
       jsonrpc: "2.0",
@@ -334,6 +513,58 @@ rl.on("line", async (line) => {
     if (text.includes("STEER_SECOND")) {
       await mcpClient!.callTool({ name: "reply", arguments: { text: "收到插话" } });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("DENIED_THEN_NUDGE")) {
+      const permId = ++nextReqId;
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params?.sessionId,
+          toolCall: { toolCallId: "tc-denied-1", title: "ps aux", name: "run_command", kind: "execute" },
+          options: [
+            { optionId: "allow", kind: "allow_once", name: "Allow" },
+            { optionId: "reject", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      });
+      await waitForRpcResponse(permId);
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 } },
+      });
+      return;
+    }
+
+    if (text.includes("ALWAYS_DROP_REPLY")) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } },
+      });
+      return;
+    }
+
+    if (text.includes("[system_notice]") && seenPrompts.some((p) => p.includes("DENIED_THEN_NUDGE")) && !seenPrompts.some((p) => p.includes("ALWAYS_DROP_REPLY"))) {
+      await mcpClient!.callTool({ name: "reply", arguments: { text: "抱歉，刚才权限受限没能执行。" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 15, outputTokens: 8, totalTokens: 23 } },
+      });
+      return;
+    }
+
+    if (text.includes("[system_notice]")) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } },
+      });
       return;
     }
 
@@ -745,6 +976,39 @@ hindsight_llm = "faux-provider/faux-persona-1"
       await runtime.dispose();
       await browserRuntime.dispose();
       dbHandle.close();
+    }
+  });
+
+  test("compliance nudge recovers when model omits reply after denied builtin tool, and static fallback fires if nudge is ignored", async () => {
+    const { runtime, seenPromptsPath, close } = makeRuntime();
+    try {
+      // 1. Denied builtin tool + omitted reply -> 1-time compliance nudge recovers reply
+      const bubbles1: string[] = [];
+      const out1 = await runtime.handleUserBatch(makeBatch("DENIED_THEN_NUDGE", "m-nudge-1"), [], {
+        sendBubblesToUser: async (b) => {
+          bubbles1.push(...b);
+        },
+      });
+      expect(out1.silent).toBe(false);
+      expect(bubbles1).toEqual(["抱歉，刚才权限受限没能执行。"]);
+      expect(bubbles1.join("\n")).not.toContain("RAW_UNPROXIED_TEXT");
+      expect(out1.usage.input).toBe(35);
+      const seenAfter1: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      expect(seenAfter1.some((p) => p.includes("[system_notice]") && p.includes("ps aux"))).toBe(true);
+
+      // 2. Both initial turn and 1-time nudge omit reply/no_reply -> static fallback notice sent, no raw text
+      const bubbles2: string[] = [];
+      const out2 = await runtime.handleUserBatch(makeBatch("ALWAYS_DROP_REPLY", "m-nudge-2"), [], {
+        sendBubblesToUser: async (b) => {
+          bubbles2.push(...b);
+        },
+      });
+      expect(out2.silent).toBe(true);
+      expect(bubbles2.length).toBe(1);
+      expect(bubbles2[0]).toContain("未能正常发出");
+      expect(bubbles2[0]).not.toContain("RAW_UNPROXIED_TEXT");
+    } finally {
+      await close();
     }
   });
 });

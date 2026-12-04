@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   AGENT_METHODS,
@@ -124,6 +126,184 @@ export function isHatoToolsPermissionRequest(toolCall: Record<string, unknown>):
   );
 }
 
+const READONLY_PATH_INPUT_KEYS = [
+  "path",
+  "Path",
+  "AbsolutePath",
+  "DirectoryPath",
+  "SearchPath",
+  "TargetFile",
+  "file_path",
+  "dir_path",
+  "filePath",
+  "dirPath",
+] as const;
+
+const MUTATING_OR_EXEC_TOOL_RE =
+  /run_command|write_file|edit_file|replace_file|delete|remove|bash|shell|exec|terminal/i;
+
+const READONLY_TOOL_NAME_RE =
+  /^(?:read_file|view_file|list_dir|find_by_name|grep_search|glob|ls)\b/i;
+
+const READONLY_TOOL_TITLE_RE = /^(?:read|view|list|search|find)\s+/i;
+
+function isSensitiveBasename(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (lower === ".env" || lower.startsWith(".env.")) return true;
+  if (
+    lower.endsWith(".db") ||
+    lower.endsWith(".db-wal") ||
+    lower.endsWith(".db-shm") ||
+    lower.endsWith(".sqlite") ||
+    lower.endsWith(".sqlite3")
+  ) {
+    return true;
+  }
+  if (lower === "hato.toml" || lower === "models.toml" || lower === "antigravity-oauth-token") {
+    return true;
+  }
+  if (
+    lower === "id_rsa" ||
+    lower.startsWith("id_rsa.") ||
+    lower === "id_ed25519" ||
+    lower.startsWith("id_ed25519.")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveForContainment(targetPath: string, baseDir: string): string {
+  const abs = resolve(baseDir, targetPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  return abs;
+}
+
+function isWithinAllowedRoot(targetAbs: string, rootAbs: string): boolean {
+  const rel = relative(rootAbs, targetAbs);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function extractPermissionToolLabel(toolCall: Record<string, unknown>): string {
+  for (const key of ["title", "name", "toolName"] as const) {
+    const val = toolCall[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "unknown";
+}
+
+function extractPermissionTargetPaths(toolCall: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  if (Array.isArray(toolCall.locations)) {
+    for (const loc of toolCall.locations) {
+      if (loc && typeof loc === "object") {
+        const p = (loc as { path?: unknown }).path;
+        if (typeof p === "string" && p.trim()) {
+          paths.push(p.trim());
+        }
+      }
+    }
+  }
+  if (toolCall.rawInput && typeof toolCall.rawInput === "object" && !Array.isArray(toolCall.rawInput)) {
+    const raw = toolCall.rawInput as Record<string, unknown>;
+    for (const key of READONLY_PATH_INPUT_KEYS) {
+      const val = raw[key];
+      if (typeof val === "string" && val.trim()) {
+        paths.push(val.trim());
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+
+/**
+ * Evaluates an ACP `session/request_permission` request against Hato's tiered policy:
+ * - `hato_tools` MCP calls are always allowed.
+ * - Built-in tools are all allowed when `allowBuiltinTools` is true.
+ * - Otherwise, read-only file/dir tools are allowed only if every target path resolves
+ *   inside `allowedReadonlyPaths` and is not a sensitive file.
+ */
+export function evaluateAcpPermissionRequest(params: {
+  toolCall: Record<string, unknown>;
+  allowBuiltinTools: boolean;
+  allowedReadonlyPaths: readonly string[];
+  workspaceDir: string;
+}): { allowed: boolean; reason: string; toolLabel: string } {
+  const { toolCall, allowBuiltinTools, allowedReadonlyPaths, workspaceDir } = params;
+  const toolLabel = extractPermissionToolLabel(toolCall);
+
+  if (isHatoToolsPermissionRequest(toolCall)) {
+    return { allowed: true, reason: "hato_tools", toolLabel };
+  }
+  if (allowBuiltinTools) {
+    return { allowed: true, reason: "allow_builtin_tools", toolLabel };
+  }
+
+  const kind = typeof toolCall.kind === "string" ? toolCall.kind.toLowerCase() : "";
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const name = typeof toolCall.name === "string" ? toolCall.name.trim() : "";
+  const toolName = typeof toolCall.toolName === "string" ? toolCall.toolName.trim() : "";
+  const combinedLabel = `${title} ${name} ${toolName}`.trim();
+
+  if (
+    kind === "execute" ||
+    kind === "edit" ||
+    kind === "delete" ||
+    kind === "move" ||
+    kind === "fetch" ||
+    MUTATING_OR_EXEC_TOOL_RE.test(combinedLabel)
+  ) {
+    return { allowed: false, reason: "builtin_denied", toolLabel };
+  }
+
+  const isReadonlyCandidate =
+    kind === "read" ||
+    kind === "search" ||
+    READONLY_TOOL_NAME_RE.test(name) ||
+    READONLY_TOOL_NAME_RE.test(toolName) ||
+    READONLY_TOOL_NAME_RE.test(title) ||
+    READONLY_TOOL_TITLE_RE.test(title);
+
+  if (!isReadonlyCandidate || allowedReadonlyPaths.length === 0) {
+    return { allowed: false, reason: "builtin_denied", toolLabel };
+  }
+
+  const targetPaths = extractPermissionTargetPaths(toolCall);
+  if (targetPaths.length === 0) {
+    return { allowed: false, reason: "builtin_denied", toolLabel };
+  }
+
+  const resolvedRoots = allowedReadonlyPaths
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => resolveForContainment(p, workspaceDir));
+
+  if (resolvedRoots.length === 0) {
+    return { allowed: false, reason: "builtin_denied", toolLabel };
+  }
+
+  for (const rawPath of targetPaths) {
+    const resolvedTarget = resolveForContainment(rawPath, workspaceDir);
+    if (isSensitiveBasename(basename(resolvedTarget))) {
+      return { allowed: false, reason: "builtin_denied", toolLabel };
+    }
+    const inAnyRoot = resolvedRoots.some((root) => isWithinAllowedRoot(resolvedTarget, root));
+    if (!inAnyRoot) {
+      return { allowed: false, reason: "builtin_denied", toolLabel };
+    }
+  }
+
+  return { allowed: true, reason: "builtin_readonly_path", toolLabel };
+}
+
 export type AcpPromptBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
@@ -145,6 +325,7 @@ export interface AcpPromptOutcome {
   usage: AcpUsageSnapshot;
   supersededBySteer: boolean;
   timedOut: boolean;
+  deniedBuiltinTools: string[];
   error?: string;
 }
 
@@ -156,6 +337,7 @@ export interface PersonaAcpSessionOptions {
   model: string;
   effort?: string;
   allowBuiltinTools: boolean;
+  allowedReadonlyPaths?: string[];
   initialSessionId?: string | null;
   onSessionId?: (sessionId: string) => void;
   spawnProcess?: typeof spawn;
@@ -211,9 +393,11 @@ export class PersonaAcpSession {
   private inFlightCount = 0;
   private lastActivityAt = 0;
   private textDeltasBySeq = new Map<number, string[]>();
+  private deniedToolsBySeq = new Map<number, string[]>();
   private model: string;
   private effort?: string;
   private allowBuiltinTools: boolean;
+  private allowedReadonlyPaths: string[];
   private customEnv: Record<string, string>;
 
   constructor(private readonly options: PersonaAcpSessionOptions) {
@@ -221,6 +405,7 @@ export class PersonaAcpSession {
     this.model = options.model;
     this.effort = options.effort;
     this.allowBuiltinTools = options.allowBuiltinTools;
+    this.allowedReadonlyPaths = [...(options.allowedReadonlyPaths ?? [])];
     this.customEnv = { ...(options.customEnv ?? {}) };
   }
 
@@ -228,11 +413,15 @@ export class PersonaAcpSession {
     model?: string;
     effort?: string;
     allowBuiltinTools?: boolean;
+    allowedReadonlyPaths?: string[];
     customEnv?: Record<string, string>;
   }): void {
     if (next.model !== undefined) this.model = next.model;
     if ("effort" in next) this.effort = next.effort;
     if (next.allowBuiltinTools !== undefined) this.allowBuiltinTools = next.allowBuiltinTools;
+    if (next.allowedReadonlyPaths !== undefined) {
+      this.allowedReadonlyPaths = [...next.allowedReadonlyPaths];
+    }
     if (next.customEnv !== undefined) this.customEnv = { ...next.customEnv };
   }
 
@@ -310,13 +499,24 @@ export class PersonaAcpSession {
       .onRequest(CLIENT_METHODS.session_request_permission, async (ctx) => {
         this.lastActivityAt = Date.now();
         const tc = ctx.params.toolCall as unknown as Record<string, unknown>;
-        const allowed = this.allowBuiltinTools || isHatoToolsPermissionRequest(tc);
-        if (allowed) {
+        const decision = evaluateAcpPermissionRequest({
+          toolCall: tc,
+          allowBuiltinTools: this.allowBuiltinTools,
+          allowedReadonlyPaths: this.allowedReadonlyPaths,
+          workspaceDir: this.options.workspaceDir,
+        });
+        if (decision.allowed) {
           const allowOpt =
             ctx.params.options.find((o) => o.kind === "allow_once") ??
             ctx.params.options.find((o) => o.kind === "allow_always");
           if (allowOpt) {
             return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
+          }
+        } else {
+          logWarn("PERSONA", `ACP denied builtin tool (${decision.toolLabel})`);
+          const denied = this.deniedToolsBySeq.get(this.activePromptSeq);
+          if (denied && !denied.includes(decision.toolLabel)) {
+            denied.push(decision.toolLabel);
           }
         }
         const rejectOpt = ctx.params.options.find((o) => o.kind === "reject_once");
@@ -471,6 +671,7 @@ export class PersonaAcpSession {
     this.inFlightCount += 1;
     this.lastActivityAt = Date.now();
     this.textDeltasBySeq.set(seq, []);
+    this.deniedToolsBySeq.set(seq, []);
 
     const controller = new AbortController();
     let timedOut = false;
@@ -502,6 +703,7 @@ export class PersonaAcpSession {
         usage: parseAcpUsage(res),
         supersededBySteer: seq !== this.activePromptSeq,
         timedOut,
+        deniedBuiltinTools: [...(this.deniedToolsBySeq.get(seq) ?? [])],
       };
     } catch (err) {
       const rawText = (this.textDeltasBySeq.get(seq) ?? []).join("");
@@ -511,11 +713,13 @@ export class PersonaAcpSession {
         usage: emptyUsage(),
         supersededBySteer: seq !== this.activePromptSeq,
         timedOut,
+        deniedBuiltinTools: [...(this.deniedToolsBySeq.get(seq) ?? [])],
         error: timedOut ? "ACP silent timeout" : summarizeError(err),
       };
     } finally {
       clearInterval(pollInterval);
       this.textDeltasBySeq.delete(seq);
+      this.deniedToolsBySeq.delete(seq);
       this.inFlightCount = Math.max(0, this.inFlightCount - 1);
     }
   }

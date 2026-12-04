@@ -185,6 +185,7 @@ export const HatoConfigSchema = Type.Object({
           steer_debounce_ms: Type.Optional(Type.Number({ minimum: 0, maximum: 15_000 })),
           silent_timeout_ms: Type.Optional(Type.Number({ minimum: 5_000 })),
           allow_builtin_tools: Type.Optional(Type.Boolean()),
+          builtin_readonly_paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           core_tools_only: Type.Optional(Type.Boolean()),
           env: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.String())),
         }),
@@ -912,6 +913,7 @@ export interface ResolvedPersonaLoopConfig {
     steerDebounceMs: number;
     silentTimeoutMs: number;
     allowBuiltinTools: boolean;
+    builtinReadonlyPaths?: string[];
     coreToolsOnly: boolean;
     env: Record<string, string>;
   };
@@ -930,6 +932,10 @@ export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoo
       steerDebounceMs: agy?.steer_debounce_ms ?? 1500,
       silentTimeoutMs: agy?.silent_timeout_ms ?? 120_000,
       allowBuiltinTools: agy?.allow_builtin_tools ?? false,
+      builtinReadonlyPaths:
+        agy?.builtin_readonly_paths !== undefined
+          ? agy.builtin_readonly_paths.map((v) => v.trim()).filter(Boolean)
+          : undefined,
       coreToolsOnly: agy?.core_tools_only ?? true,
       env: Object.fromEntries(
         Object.entries(agy?.env ?? {})
@@ -941,19 +947,11 @@ export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoo
 }
 
 /**
- * Enforces Antigravity ToS local single-user compliance when `persona.loop = "agy"`.
+ * Enforces Antigravity ToS single-user compliance when `persona.loop = "agy"`.
  */
 export function assertAgyPersonaCompliance(config: HatoConfig): void {
   if (resolvePersonaLoopConfig(config).loop !== "agy") {
     return;
-  }
-  const webConsole = config.web?.console;
-  if (webConsole?.enabled) {
-    if (!isLoopbackHost(webConsole.host)) {
-      throw new Error(
-        `Compliance error: persona.loop="agy" is restricted to local single-user use and cannot be enabled when web.console.host="${webConsole.host}" is non-loopback.`,
-      );
-    }
   }
   if (config.owner.channels.tg.user_ids.length > 1 || config.owner.channels.qq.open_ids.length > 1) {
     throw new Error(
