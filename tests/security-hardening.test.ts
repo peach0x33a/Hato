@@ -259,6 +259,14 @@ hindsight_llm = "faux-provider/faux-persona-1"
       `${baseUrl}/api/stickers/stk_missing/image?token=${encodeURIComponent(secretToken)}`,
     );
     assert.equal(stickerQueryAuth.status, 404);
+
+    // 7. Chat media accepts ?token= when auth is enabled (returns 404 for missing msgId, NOT 401)
+    const chatMediaUnauth = await fetch(`${baseUrl}/api/chat/media?msgId=msg_missing&index=0`);
+    assert.equal(chatMediaUnauth.status, 401);
+    const chatMediaQueryAuth = await fetch(
+      `${baseUrl}/api/chat/media?msgId=msg_missing&index=0&token=${encodeURIComponent(secretToken)}`,
+    );
+    assert.equal(chatMediaQueryAuth.status, 404);
   } finally {
     delete process.env[tokenEnvName];
     delete process.env.HATO_SEC_EXFIL_SECRET;

@@ -1228,10 +1228,11 @@ export class WebConsoleServer {
     const requiredToken = policy.token;
     if (!requiredToken) return false;
 
-    // Support query token exclusively for image <img> tags on sticker & notebook thumbnails.
+    // Support query token exclusively for image <img> tags on chat media, sticker & notebook thumbnails.
     if (
       (req.method ?? "GET").toUpperCase() === "GET" &&
-      (/^\/api\/stickers\/[^/]+\/image$/.test(pathname) ||
+      (pathname === "/api/chat/media" ||
+        /^\/api\/stickers\/[^/]+\/image$/.test(pathname) ||
         /^\/api\/notebook\/[^/]+\/image$/.test(pathname))
     ) {
       const queryToken = parsedUrl.searchParams.get("token")?.trim() ?? "";

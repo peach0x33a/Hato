@@ -48,6 +48,7 @@ import { PromptInput } from "@/components/agents/prompt-input";
 import { ApiBadge, ConsoleSelect, SlotBadge } from "@/components/console/ConsolePrimitives";
 import { TicketInspectorDrawer } from "@/components/console/TicketInspectorDrawer";
 import { useDismiss } from "@/lib/hooks/use-dismiss";
+import { cn } from "@/lib/utils";
 import { MarkdownContent } from "@/components/console/MarkdownContent";
 import { StaticsPanel } from "@/components/console/StaticsPanel";
 import { TrajectoryPanel } from "@/components/console/TrajectoryPanel";
@@ -61,7 +62,13 @@ import {
 } from "@/components/motion/alert";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button";
-import { MorphingLightbox, type LightboxImage } from "@/components/motion/morphing-lightbox";
+import {
+  ImageViewerContent,
+  ImageViewerGallery,
+  ImageViewerThumbnail,
+  MorphingLightbox,
+  type LightboxImage,
+} from "@/components/motion/morphing-lightbox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 
 interface UiChatItem {
@@ -1344,11 +1351,29 @@ export function ChatPanel({
                   )}
 
                   {lightboxImages.length > 0 && (
-                    <MorphingLightbox
-                      images={lightboxImages}
-                      className="mt-1 max-w-md"
-                      thumbnailClassName="max-h-56 rounded-lg object-contain ring-1 ring-border/50"
-                    />
+                    <MorphingLightbox images={lightboxImages}>
+                      <ImageViewerGallery
+                        className={cn(
+                          "mt-1 flex flex-wrap gap-2",
+                          lightboxImages.length === 1 ? "w-fit" : "max-w-md",
+                          item.role === "user" && "ml-auto justify-end",
+                        )}
+                      >
+                        {lightboxImages.map((img) => (
+                          <ImageViewerThumbnail
+                            key={img.id}
+                            imageId={img.id}
+                            className="w-fit rounded-xl bg-transparent"
+                            imageClassName={
+                              lightboxImages.length === 1
+                                ? "h-auto w-auto max-h-56 max-w-[240px] rounded-xl object-contain"
+                                : "h-auto w-auto max-h-44 max-w-[180px] rounded-xl object-contain"
+                            }
+                          />
+                        ))}
+                      </ImageViewerGallery>
+                      <ImageViewerContent />
+                    </MorphingLightbox>
                   )}
 
                   {isLastStreaming && (
