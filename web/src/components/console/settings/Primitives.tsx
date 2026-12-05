@@ -1,5 +1,6 @@
 import {
   Bot,
+  Cpu,
   Eye,
   FastForward,
   FilePenLine,
@@ -7,6 +8,7 @@ import {
   Laptop,
   Monitor,
   Moon,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sun,
@@ -14,8 +16,12 @@ import {
 } from "lucide-react";
 import { motion } from "motion/react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { HatoConfig } from "@/api";
-import { ConsoleInput, type ConsoleInputProps } from "@/components/console/ConsolePrimitives";
+import type { ExternalCliModelOption, HatoConfig } from "@/api";
+import {
+  ConsoleInput,
+  type ConsoleInputProps,
+  ConsoleSelect,
+} from "@/components/console/ConsolePrimitives";
 import { isWorkerBackendEnabledInConfig } from "@/components/console/settings/types";
 import { cn } from "@/lib/utils";
 
@@ -177,5 +183,119 @@ export function NumericConsoleInput({
         onBlur?.(e);
       }}
     />
+  );
+}
+
+const CLI_MODEL_DEFAULT_VALUE = "__default__";
+const CLI_MODEL_CUSTOM_VALUE = "__custom__";
+
+export interface CliModelSelectorProps {
+  value: string;
+  models: ExternalCliModelOption[];
+  onChange: (next: string | undefined) => void;
+  onRefresh: () => void;
+  loading?: boolean;
+  refreshDisabled?: boolean;
+  defaultLabel?: string;
+  allowCustomInput?: boolean;
+  customPlaceholder?: string;
+  refreshAriaLabel?: string;
+  className?: string;
+}
+
+export function CliModelSelector({
+  value,
+  models,
+  onChange,
+  onRefresh,
+  loading = false,
+  refreshDisabled = false,
+  defaultLabel = "跟随本机",
+  allowCustomInput = true,
+  customPlaceholder = "输入自定义模型 ID",
+  refreshAriaLabel = "刷新可用模型列表",
+  className,
+}: CliModelSelectorProps) {
+  const [forceCustom, setForceCustom] = useState(false);
+  const trimmed = value.trim();
+  const inModels = trimmed.length > 0 && models.some((m) => m.id === trimmed);
+
+  const selectValue = forceCustom
+    ? CLI_MODEL_CUSTOM_VALUE
+    : trimmed.length === 0
+      ? CLI_MODEL_DEFAULT_VALUE
+      : trimmed;
+
+  const options = [
+    {
+      value: CLI_MODEL_DEFAULT_VALUE,
+      label: defaultLabel,
+      icon: <Laptop className="size-3.5 text-muted-foreground" />,
+    },
+    ...models.map((m) => ({
+      value: m.id,
+      label: m.label && m.label !== m.id ? m.label : m.id,
+      icon: <Cpu className="size-3.5 text-muted-foreground" />,
+    })),
+    ...(trimmed.length > 0 && !inModels && !forceCustom
+      ? [
+          {
+            value: trimmed,
+            label: trimmed,
+            icon: <Cpu className="size-3.5 text-muted-foreground" />,
+          },
+        ]
+      : []),
+    ...(allowCustomInput
+      ? [
+          {
+            value: CLI_MODEL_CUSTOM_VALUE,
+            label: "自定义输入...",
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <div className={cn("flex w-full min-w-0 flex-col gap-1.5 sm:w-64", className)}>
+      <div className="flex min-w-0 items-center gap-1.5">
+        <button
+          type="button"
+          disabled={loading || refreshDisabled}
+          onClick={onRefresh}
+          title={refreshAriaLabel}
+          aria-label={refreshAriaLabel}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+        >
+          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
+        </button>
+        <ConsoleSelect
+          size="sm"
+          className="min-w-0 flex-1"
+          value={selectValue}
+          options={options}
+          onValueChange={(next) => {
+            if (next === CLI_MODEL_CUSTOM_VALUE) {
+              setForceCustom(true);
+            } else if (next === CLI_MODEL_DEFAULT_VALUE) {
+              setForceCustom(false);
+              onChange(undefined);
+            } else {
+              setForceCustom(false);
+              onChange(next);
+            }
+          }}
+        />
+      </div>
+      {forceCustom && allowCustomInput ? (
+        <ConsoleInput
+          size="sm"
+          value={value}
+          onChange={(v) => onChange(v)}
+          placeholder={customPlaceholder}
+          className="font-mono"
+        />
+      ) : null}
+    </div>
   );
 }

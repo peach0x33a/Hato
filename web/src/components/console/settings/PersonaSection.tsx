@@ -1,8 +1,9 @@
-import { AlertTriangle, Bot, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { AlertTriangle, Bot, Plus, Terminal, Trash2 } from "lucide-react";
 import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import type { ExternalCliProbeEntry, HatoConfig } from "@/api";
 import { ConsoleInput, ConsoleSelect } from "@/components/console/ConsolePrimitives";
 import {
+  CliModelSelector,
   NumericConsoleInput,
   SettingsCardGroup,
   SettingsRow,
@@ -34,17 +35,6 @@ const LOOP_OPTIONS = [
     icon: <Terminal className="size-3.5 text-muted-foreground" />,
   },
 ];
-
-const EFFORT_OPTIONS = [
-  { value: "__default__", label: "默认（跟随 CLI）" },
-  { value: "low", label: "low" },
-  { value: "medium", label: "medium" },
-  { value: "high", label: "high" },
-  { value: "xhigh", label: "xhigh" },
-  { value: "max", label: "max" },
-];
-
-const CUSTOM_MODEL_OPTION = "__custom__";
 
 export function PersonaSection({
   draft,
@@ -89,15 +79,6 @@ export function PersonaSection({
       };
     });
   };
-
-  const [forceCustomModel, setForceCustomModel] = useState(false);
-
-  const detectedModels = agyProbe?.models ?? [];
-  const currentModel = agy.model?.trim() || "gemini-4-hydrogen-low";
-  const modelInList = detectedModels.some((m) => m.id === currentModel);
-  const showCustomInput = detectedModels.length === 0 || forceCustomModel || !modelInList;
-  const modelSelectValue =
-    forceCustomModel || !modelInList ? CUSTOM_MODEL_OPTION : currentModel;
 
   const readonlyPathsText = (agy.builtin_readonly_paths ?? []).join(", ");
   const acpArgsText = (agy.acp_args ?? []).join(" ");
@@ -221,84 +202,19 @@ export function PersonaSection({
 
           <SettingsRow
             title="主对话模型 (model)"
-            description="用于 Antigravity ACP 会话的模型 ID（默认 gemini-4-hydrogen-low）。"
-            alignTop={showCustomInput && detectedModels.length > 0}
+            description="用于 Antigravity ACP 会话的完整模型 ID（思考强度由模型后缀决定，如 -low / -medium / -high / -xhigh，默认 gemini-4-hydrogen-low）。"
           >
-            <div className="flex w-full min-w-0 flex-col gap-2 sm:w-72">
-              {detectedModels.length > 0 ? (
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <ConsoleSelect
-                    size="sm"
-                    value={modelSelectValue}
-                    onValueChange={(next) => {
-                      if (next === CUSTOM_MODEL_OPTION) {
-                        setForceCustomModel(true);
-                      } else {
-                        setForceCustomModel(false);
-                        patchAgy({ model: next });
-                      }
-                    }}
-                    options={[
-                      ...detectedModels.map((m) => ({
-                        value: m.id,
-                        label: m.label && m.label !== m.id ? m.label : m.id,
-                      })),
-                      { value: CUSTOM_MODEL_OPTION, label: "自定义输入..." },
-                    ]}
-                    className="min-w-0 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={onRefreshAgyModels}
-                    disabled={loadingAgyModels}
-                    title="刷新 agy 可用模型列表"
-                  >
-                    <RefreshCw className={`size-3.5 ${loadingAgyModels ? "animate-spin" : ""}`} />
-                  </Button>
-                </div>
-              ) : null}
-              {showCustomInput ? (
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <ConsoleInput
-                    size="sm"
-                    value={agy.model ?? ""}
-                    onChange={(val) => patchAgy({ model: val })}
-                    placeholder="gemini-4-hydrogen-low"
-                    className="min-w-0 flex-1 font-mono"
-                  />
-                  {detectedModels.length === 0 ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="shrink-0"
-                      onClick={onRefreshAgyModels}
-                      disabled={loadingAgyModels}
-                      title="拉取 agy 可用模型列表"
-                    >
-                      <RefreshCw className={`size-3.5 ${loadingAgyModels ? "animate-spin" : ""}`} />
-                    </Button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </SettingsRow>
-
-          <SettingsRow
-            title="思考强度 (effort)"
-            description="传递给 ACP 会话的推理强度（若模型支持）。"
-          >
-            <ConsoleSelect
-              size="sm"
-              value={agy.effort?.trim() || "__default__"}
-              onValueChange={(next) =>
-                patchAgy({ effort: next === "__default__" ? undefined : next })
-              }
-              options={EFFORT_OPTIONS}
-              className="w-48"
+            <CliModelSelector
+              value={agy.model?.trim() ?? ""}
+              models={agyProbe?.models ?? []}
+              defaultLabel="默认 (gemini-4-hydrogen-low)"
+              customPlaceholder="gemini-4-hydrogen-low"
+              loading={loadingAgyModels}
+              refreshDisabled={agyProbe ? !agyProbe.installed : false}
+              refreshAriaLabel="刷新 agy 可用模型列表"
+              onRefresh={onRefreshAgyModels}
+              onChange={(next) => patchAgy({ model: next })}
+              className="sm:w-64"
             />
           </SettingsRow>
 

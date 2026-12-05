@@ -1548,15 +1548,29 @@ export class WebConsoleServer {
   }
 
   private buildSlotViews(registry: ModelRegistry) {
-    return registry.listSlots().map((s) => ({
-      slot: s.slot,
-      target: s.target,
-      api: String(s.model.api),
-      baseUrl: s.model.baseUrl,
-      thinkingLevel: registry.resolveSlotThinkingLevel(s.slot),
-      supportedThinkingLevels: getSupportedThinkingLevels(s.model),
-      reasoning: Boolean(s.model.reasoning),
-    }));
+    const personaLoopCfg = resolvePersonaLoopConfig(this.deps.getConfig());
+    return registry.listSlots().map((s) => {
+      if (s.slot === "persona" && personaLoopCfg.loop === "agy") {
+        return {
+          slot: s.slot,
+          target: `agy/${personaLoopCfg.agy.model}`,
+          api: "agy-acp",
+          baseUrl: "",
+          thinkingLevel: undefined,
+          supportedThinkingLevels: [],
+          reasoning: false,
+        };
+      }
+      return {
+        slot: s.slot,
+        target: s.target,
+        api: String(s.model.api),
+        baseUrl: s.model.baseUrl,
+        thinkingLevel: registry.resolveSlotThinkingLevel(s.slot),
+        supportedThinkingLevels: getSupportedThinkingLevels(s.model),
+        reasoning: Boolean(s.model.reasoning),
+      };
+    });
   }
 
   private buildPromptLayersSnapshot(hatoConfig: HatoConfig) {

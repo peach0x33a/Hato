@@ -1,5 +1,4 @@
 import {
-  Cpu,
   FileText,
   Laptop,
   Layers,
@@ -17,6 +16,7 @@ import type {
 import { ConsoleInput, ConsoleSelect } from "@/components/console/ConsolePrimitives";
 import {
   CLI_CHOICE_ICONS,
+  CliModelSelector,
   listEnabledBackendOptions,
   NumericConsoleInput,
   PERMISSION_PRESET_OPTIONS,
@@ -644,66 +644,22 @@ export function WorkerSection({
                   );
                 })}
 
-                {(() => {
-                  const configuredModel =
-                    typeof backendCfg.model === "string" ? backendCfg.model.trim() : "";
-                  const probedModels = probe.models ?? [];
-                  const hasConfiguredInList =
-                    configuredModel.length > 0 &&
-                    probedModels.some((m) => m.id === configuredModel);
-                  const modelSelectOptions = [
-                    {
-                      value: FOLLOW_PRESET_VALUE,
-                      label: "跟随本机",
-                      icon: <Laptop className="size-3.5 text-muted-foreground" />,
-                    },
-                    ...probedModels.map((m) => ({
-                      value: m.id,
-                      label: m.label && m.label !== m.id ? m.label : m.id,
-                      icon: <Cpu className="size-3.5 text-muted-foreground" />,
-                    })),
-                    ...(configuredModel && !hasConfiguredInList
-                      ? [
-                          {
-                            value: configuredModel,
-                            label: configuredModel,
-                            icon: <Cpu className="size-3.5 text-muted-foreground" />,
-                          },
-                        ]
-                      : []),
-                  ];
-                  const modelBusy = Boolean(loadingModelsByBackend[probe.backend]);
-                  return (
-                    <div className="flex h-12 items-center justify-between gap-4 px-4">
-                      <span className="text-[13px] font-medium text-foreground">
-                        模型
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={modelBusy || !probe.installed}
-                          onClick={() => void refreshBackendModels(probe.backend)}
-                          title="实时刷新可用模型列表"
-                          aria-label={`刷新 ${BACKEND_DISPLAY_NAMES[probe.backend]} 模型列表`}
-                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-                        >
-                          <RefreshCw className={`size-3.5 ${modelBusy ? "animate-spin" : ""}`} />
-                        </button>
-                        <ConsoleSelect
-                          size="sm"
-                          className="w-48 shrink-0"
-                          value={configuredModel || FOLLOW_PRESET_VALUE}
-                          options={modelSelectOptions}
-                          onValueChange={(next) =>
-                            patchBackendConfig(probe.backend, {
-                              model: next === FOLLOW_PRESET_VALUE ? undefined : next,
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  );
-                })()}
+                <div className="flex min-h-12 items-center justify-between gap-4 px-4 py-2">
+                  <span className="shrink-0 text-[13px] font-medium text-foreground">
+                    模型
+                  </span>
+                  <CliModelSelector
+                    value={typeof backendCfg.model === "string" ? backendCfg.model.trim() : ""}
+                    models={probe.models ?? []}
+                    defaultLabel="跟随本机"
+                    loading={Boolean(loadingModelsByBackend[probe.backend])}
+                    refreshDisabled={!probe.installed}
+                    refreshAriaLabel={`刷新 ${BACKEND_DISPLAY_NAMES[probe.backend]} 模型列表`}
+                    onRefresh={() => void refreshBackendModels(probe.backend)}
+                    onChange={(next) => patchBackendConfig(probe.backend, { model: next })}
+                    className="sm:w-56"
+                  />
+                </div>
 
                 <div className="flex h-12 items-center justify-between gap-4 px-4">
                   <span className="text-[13px] font-medium text-foreground">

@@ -81,7 +81,7 @@ export type ProbeAcpFn = (params: {
 }) => Promise<AcpHandshakeProbeResult>;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
-const MODEL_PROBE_TIMEOUT_MS = 6000;
+const MODEL_PROBE_TIMEOUT_MS = 15000;
 
 /**
  * Build subprocess environment for probing external worker CLIs, merging
@@ -707,17 +707,21 @@ export async function probeAllExternalClis(
           choices: ["yolo", "auto_safe", "read_only", "follow_host", "custom"],
           effectiveHatoValue: backendPreset,
         },
-        {
-          key: "effort",
-          label: "思考强度",
-          kind: "enum",
-          choices:
-            spec.backend === "codex-cli"
-              ? readCodexSupportedEfforts(homeDir, launch.desiredModel)
-              : ["low", "medium", "high", "xhigh", "max"],
-          hostDefault: hostDefaults.defaults.effort,
-          effectiveHatoValue: launch.desiredEffort,
-        },
+        ...(spec.backend === "antigravity-cli"
+          ? []
+          : [
+              {
+                key: "effort",
+                label: "思考强度",
+                kind: "enum" as const,
+                choices:
+                  spec.backend === "codex-cli"
+                    ? readCodexSupportedEfforts(homeDir, launch.desiredModel)
+                    : ["low", "medium", "high", "xhigh", "max"],
+                hostDefault: hostDefaults.defaults.effort,
+                effectiveHatoValue: launch.desiredEffort,
+              },
+            ]),
       ];
 
       return {

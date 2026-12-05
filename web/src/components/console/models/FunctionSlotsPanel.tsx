@@ -42,6 +42,11 @@ interface TargetMeta {
   keyMissing: boolean;
 }
 
+function inferAgyEffortFromModel(model: string): string | null {
+  const m = model.trim().toLowerCase().match(/-(low|medium|high|xhigh|max)$/);
+  return m ? m[1] : null;
+}
+
 function SlotStatusBadge({
   isMissing,
   matched,
@@ -273,7 +278,7 @@ export function FunctionSlotsPanel({
                       </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono whitespace-nowrap text-zinc-500 dark:text-zinc-400">
-                      {personaAgy.effort || "默认（跟随 CLI）"}
+                      {inferAgyEffortFromModel(personaAgy.model) ?? "随模型内置"}
                     </td>
                     <td className="px-3 py-2.5 font-mono whitespace-nowrap text-zinc-500 dark:text-zinc-400">
                       antigravity-cli (ACP)
@@ -485,7 +490,7 @@ export function FunctionSlotsPanel({
                   ) : null}
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <span>思考强度：{personaAgy.effort || "默认（跟随 CLI）"}</span>
+                  <span>思考强度：{inferAgyEffortFromModel(personaAgy.model) ?? "随模型内置"}</span>
                   <span className="font-mono">antigravity-cli (ACP)</span>
                 </div>
               </div>
