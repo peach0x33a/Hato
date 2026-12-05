@@ -611,7 +611,7 @@ export class PersonaAcpSession {
           AGENT_METHODS.initialize,
           {
             protocolVersion: PROTOCOL_VERSION,
-            clientInfo: { name: "hato-persona", version: "0.1.10" },
+            clientInfo: { name: "hato-persona", version: "0.1.11" },
             clientCapabilities: {},
           },
           {

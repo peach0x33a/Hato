@@ -374,7 +374,7 @@ export class AcpSessionConnection {
         AGENT_METHODS.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
-          clientInfo: { name: "hato", version: "0.1.10" },
+          clientInfo: { name: "hato", version: "0.1.11" },
           clientCapabilities: {},
         },
         { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
