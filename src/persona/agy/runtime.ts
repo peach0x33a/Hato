@@ -557,8 +557,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
           const deniedList = outcome.deniedBuiltinTools;
           const nudgeText =
             deniedList.length > 0
-              ? `[system_notice] 你刚才尝试调用的内置工具（${deniedList.join(", ")}）已被权限策略拒绝，且你本轮尚未调用 \`reply\` 或 \`no_reply\`。请不要再重试被拒绝的内置工具；如需修改自身配置请用 \`self_config\`，需执行命令请用 \`delegate\`。现在请立即调用 \`reply\` 简短告知用户受限原因或当前进展（若确实无需回复则调用 \`no_reply\`）。`
-              : "[system_notice] 你本轮未调用 `reply` 或 `no_reply` 工具，直接输出的纯文本不会发送给用户。请立即调用 `reply` 发送你的回复（若确实无需回复则调用 `no_reply`）。";
+              ? `[system_notice] Your built-in tool call (${deniedList.join(", ")}) was denied by the permission policy, and you have not called \`reply\` or \`no_reply\` yet. Do not retry denied built-in tools; use \`self_config\` for Hato settings or \`delegate\` to run commands. Call \`reply\` now to briefly inform the user (or call \`no_reply\` if no reply is needed).`
+              : "[system_notice] You did not call `reply` or `no_reply` in this turn; plain text output is never delivered to the user. Call `reply` now to send your message (or call `no_reply` if no reply is needed).";
           logWarn(
             "PERSONA",
             `agy turn ended without reply/no_reply (denied=${deniedList.join(",") || "none"}); sending 1-time compliance nudge`,
