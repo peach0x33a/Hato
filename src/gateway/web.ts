@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { HatoRepository } from "../db/repo.js";
@@ -86,19 +87,37 @@ export class WebChatGateway {
         ),
     );
 
-    const messages = visibleMessages.map((m) => ({
-      ...m,
-      bubbles:
-        m.role === "assistant"
-          ? this.deps.splitBubbles(m.content, {
-              enabled: bubbleCfg.enabled,
-              maxPerTurn: bubbleCfg.maxPerTurn,
-              delimiter: bubbleCfg.delimiter,
-            })
-          : m.content
-            ? [m.content]
-            : [],
-    }));
+    const messages = visibleMessages.map((m) => {
+      const images: string[] = [];
+      m.attachments.forEach((att, idx) => {
+        if (
+          (att.kind === "image" || att.kind === "sticker") &&
+          typeof att.localPath === "string" &&
+          att.localPath.trim().length > 0 &&
+          existsSync(att.localPath)
+        ) {
+          images.push(`/api/chat/media?msgId=${encodeURIComponent(m.id)}&index=${idx}`);
+        }
+      });
+      const fallbackBubbles =
+        m.role !== "assistant" && !m.content && images.length === 0 && m.attachments.length > 0
+          ? [m.attachments.map((a) => a.summary || `[${a.kind}]`).join(" ")]
+          : [];
+      return {
+        ...m,
+        images,
+        bubbles:
+          m.role === "assistant"
+            ? this.deps.splitBubbles(m.content, {
+                enabled: bubbleCfg.enabled,
+                maxPerTurn: bubbleCfg.maxPerTurn,
+                delimiter: bubbleCfg.delimiter,
+              })
+            : m.content
+              ? [m.content]
+              : fallbackBubbles,
+      };
+    });
 
     this.deps.sendJson(res, 200, {
       ok: true,

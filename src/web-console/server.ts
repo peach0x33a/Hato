@@ -1016,6 +1016,10 @@ export class WebConsoleServer {
           await this.webChatGateway.handleHistory(parsedUrl, res);
           return;
         }
+        if (pathname === "/api/chat/media" && method === "GET") {
+          this.handleChatMedia(parsedUrl, res);
+          return;
+        }
         if (pathname === "/api/chat/send" && method === "POST") {
           await this.handleChatSend(req, res);
           return;
@@ -1558,6 +1562,44 @@ export class WebConsoleServer {
     const repo = this.deps.getRepo();
     const sessions = repo.listChatSessions(hato.owner.canonical_user_id, 50);
     sendJson(res, 200, { ok: true, sessions });
+  }
+
+  private handleChatMedia(parsedUrl: URL, res: ServerResponse): void {
+    const msgId = parsedUrl.searchParams.get("msgId")?.trim() ?? "";
+    const rawIdx = parsedUrl.searchParams.get("index") ?? "";
+    const index = Number.parseInt(rawIdx, 10);
+    if (!msgId || !Number.isInteger(index) || index < 0) {
+      sendJson(res, 400, { ok: false, error: "Invalid media query parameters" });
+      return;
+    }
+    const uid = this.deps.getConfig().owner.canonical_user_id;
+    const msg = this.deps.getRepo().getRawMessageById(uid, msgId);
+    const att = msg?.attachments?.[index];
+    if (
+      !att ||
+      (att.kind !== "image" && att.kind !== "sticker") ||
+      typeof att.localPath !== "string" ||
+      !att.localPath.trim() ||
+      !existsSync(att.localPath)
+    ) {
+      sendJson(res, 404, { ok: false, error: "Media not found" });
+      return;
+    }
+    const lowerPath = att.localPath.toLowerCase();
+    const fallbackMime = lowerPath.endsWith(".webp")
+      ? "image/webp"
+      : lowerPath.endsWith(".png")
+        ? "image/png"
+        : lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg")
+          ? "image/jpeg"
+          : lowerPath.endsWith(".gif")
+            ? "image/gif"
+            : "application/octet-stream";
+    res.writeHead(200, {
+      "Content-Type": att.mimeType || fallbackMime,
+      "Cache-Control": "private, max-age=300",
+    });
+    res.end(readFileSync(att.localPath));
   }
 
   private buildSlotViews(registry: ModelRegistry) {

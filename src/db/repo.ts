@@ -425,6 +425,15 @@ export class HatoRepository {
     return rows.map(toRawMessageRecord);
   }
 
+  getRawMessageById(canonicalUserId: string, msgId: string): RawMessageRecord | null {
+    const row = this.db
+      .select()
+      .from(rawMessages)
+      .where(and(eq(rawMessages.canonicalUserId, canonicalUserId), eq(rawMessages.id, msgId)))
+      .get();
+    return row ? toRawMessageRecord(row) : null;
+  }
+
   getLastUserMessage(canonicalUserId: string): RawMessageRecord | null {
     const resetMeta = this.getRuntimeSetting<{ resetAt?: number }>(
       `session_reset_at:${canonicalUserId}`,

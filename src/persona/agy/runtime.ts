@@ -507,9 +507,15 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.mcpServer.setTurnSink({
       onReply: async (text) => {
         const trimmed = text.trim();
-        if (!trimmed || turnState.abortedByStop) return;
+        if (!trimmed) return;
+        if (turnState.abortedByStop) {
+          return { suppressed: true, reason: "aborted_by_user" };
+        }
+        if (options?.shouldSuppressSend?.()) {
+          return { suppressed: true, reason: "superseded_by_new_user_message" };
+        }
         turnState.sentBubbles.push(trimmed);
-        if (options?.sendBubblesToUser && !options.shouldSuppressSend?.()) {
+        if (options?.sendBubblesToUser) {
           await options.sendBubblesToUser([trimmed]);
         }
       },
@@ -540,6 +546,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         if (
           !turnState.abortedByStop &&
           !signal.aborted &&
+          !options?.shouldSuppressSend?.() &&
           outcome &&
           !outcome.timedOut &&
           !outcome.error &&
@@ -664,7 +671,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         content: turnState.sentBubbles.join(delimiter),
         createdAt: Math.max(Date.now(), turnState.lastUserCreatedAt + 1),
       });
-    } else if (!turnState.noReplyCalled) {
+    } else if (!turnState.noReplyCalled && !options?.shouldSuppressSend?.()) {
       logWarn(
         "PERSONA",
         `agy turn ended without calling reply or no_reply (stopReason=${outcome.stopReason ?? "unknown"}); suppressing raw text per compliance guardrail`,

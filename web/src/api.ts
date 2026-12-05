@@ -56,6 +56,7 @@ export interface StoredMessageRecord {
   role: "user" | "assistant" | "system" | "executed_event";
   content: string;
   bubbles?: string[];
+  images?: string[];
   createdAt: number;
 }
 
@@ -1217,6 +1218,11 @@ export interface NotebookReindexResponse {
 }
 
 export const api = {
+  withAuthToken: (url: string) => {
+    const token = getStoredToken();
+    if (!token || url.startsWith("data:") || url.startsWith("blob:")) return url;
+    return `${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  },
   getHealth: () => fetch("/api/health").then((r) => r.json() as Promise<HealthResponse>),
   getOverview: () => requestJson<OverviewResponse>("/api/overview"),
   listStickers: (q?: string) =>

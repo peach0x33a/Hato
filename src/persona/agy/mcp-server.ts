@@ -19,7 +19,12 @@ export const AGY_CORE_TOOL_NAMES = new Set([
 ]);
 
 export interface HatoToolsTurnSink {
-  onReply: (text: string) => Promise<void> | void;
+  onReply: (
+    text: string,
+  ) =>
+    | Promise<void | { suppressed?: boolean; reason?: string }>
+    | void
+    | { suppressed?: boolean; reason?: string };
   onNoReply: (reason?: string) => Promise<void> | void;
 }
 
@@ -211,7 +216,14 @@ export class HatoToolsHttpMcpServer {
             isError: true,
           };
         }
-        await this.turnSink?.onReply(text);
+        const outcome = await this.turnSink?.onReply(text);
+        if (outcome?.suppressed) {
+          const msg =
+            outcome.reason === "aborted_by_user"
+              ? "[not_sent] This reply was cancelled because the user stopped the current turn. The user did not see it."
+              : "[not_sent] This reply was not delivered because the user sent a follow-up message before it was sent. The user did not see it; incorporate the user's latest message before replying.";
+          return { content: [{ type: "text", text: msg }] };
+        }
         return { content: [{ type: "text", text: "ok" }] };
       }
 

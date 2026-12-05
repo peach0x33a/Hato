@@ -103,6 +103,10 @@ function mapStoredToUi(records: StoredMessageRecord[]): UiChatItem[] {
         : rec.content
           ? [rec.content]
           : [],
+    images:
+      rec.images && rec.images.length > 0
+        ? rec.images.map((url) => api.withAuthToken(url))
+        : undefined,
     createdAt: rec.createdAt,
   }));
 }
