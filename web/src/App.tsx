@@ -855,6 +855,16 @@ function ConsoleShell() {
                       initialConfig={configSnap.modelsConfig}
                       secretStates={configSnap.secretStates}
                       hindsightEnabled={configSnap.hatoConfig.memory?.provider === "hindsight"}
+                      personaAgy={{
+                        active: (configSnap.hatoConfig.persona?.loop ?? "builtin") === "agy",
+                        model:
+                          configSnap.hatoConfig.persona?.agy?.model?.trim() ||
+                          "gemini-4-hydrogen-low",
+                        effort: configSnap.hatoConfig.persona?.agy?.effort?.trim() || undefined,
+                      }}
+                      onOpenPersonaSettings={() =>
+                        navigateToTab("settings", { settingsSection: "persona" })
+                      }
                       onDirtyChange={setModelsDirty}
                       onToast={notify}
                       onSaved={(next) => {

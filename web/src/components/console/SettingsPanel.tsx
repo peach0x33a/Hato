@@ -65,6 +65,7 @@ export function SettingsPanel({
   const [vmConfirmOpen, setVmConfirmOpen] = useState(false);
   const reduceMotion = useReducedMotion();
   const [searchQuery, setSearchQuery] = useState("");
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [draft, setDraft] = useState<HatoConfig>(() => structuredClone(initialConfig));
   const [saveState, setSaveState] = useState<ButtonState>("idle");
   const [lastProxyUrls, setLastProxyUrls] = useState<Record<string, string>>({});
@@ -858,27 +859,56 @@ export function SettingsPanel({
         transition={reduceMotion ? { duration: 0 } : { duration: 0.24, ease: EASE_OUT }}
         className="flex w-full shrink-0 flex-col border-b border-border/80 bg-muted/20 md:w-56 md:border-r md:border-b-0"
       >
-        <div className="flex flex-col gap-3 px-3 pt-3.5 pb-3">
-          {onBack ? (
+        <div className="flex flex-col gap-2 px-3 pt-2.5 pb-2 md:gap-3 md:pt-3.5 md:pb-3">
+          <div className="flex items-center justify-between gap-2 md:flex-col md:items-stretch md:gap-3">
+            <div className="flex min-w-0 items-center gap-2 md:flex-col md:items-stretch md:gap-3">
+              {onBack ? (
+                <button
+                  type="button"
+                  onClick={handleBack}
+                  className="flex h-7 w-fit shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+                >
+                  <ArrowLeft className="size-3.5" />
+                  <span className="hidden sm:inline">返回控制台</span>
+                  <span className="sm:hidden">返回</span>
+                </button>
+              ) : null}
+              <div className="flex items-center justify-between gap-2 px-1">
+                <h2 className="text-base font-semibold tracking-tight text-foreground">设置</h2>
+                {isDirty && (
+                  <AnimatedBadge status="warning" size="sm">
+                    未保存
+                  </AnimatedBadge>
+                )}
+              </div>
+            </div>
             <button
               type="button"
-              onClick={handleBack}
-              className="flex h-7 w-fit items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+              aria-label={mobileSearchOpen || searchQuery ? "收起搜索" : "搜索设置"}
+              onClick={() => {
+                if (mobileSearchOpen || searchQuery) {
+                  setSearchQuery("");
+                  setMobileSearchOpen(false);
+                } else {
+                  setMobileSearchOpen(true);
+                }
+              }}
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-background/80 text-muted-foreground transition-colors hover:text-foreground md:hidden"
             >
-              <ArrowLeft className="size-3.5" />
-              <span>返回控制台</span>
+              {mobileSearchOpen || searchQuery ? (
+                <X className="size-3.5" />
+              ) : (
+                <Search className="size-3.5" />
+              )}
             </button>
-          ) : null}
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-base font-semibold tracking-tight text-foreground">设置</h2>
-            {isDirty && (
-              <AnimatedBadge status="warning" size="sm">
-                未保存
-              </AnimatedBadge>
-            )}
           </div>
 
-          <div className="relative">
+          <div
+            className={cn(
+              "relative",
+              mobileSearchOpen || searchQuery ? "block" : "hidden md:block",
+            )}
+          >
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <input
               type="text"
@@ -907,9 +937,9 @@ export function SettingsPanel({
           </div>
         </div>
 
-        <nav className="flex flex-1 flex-wrap gap-1 px-2.5 pb-3 md:flex-col md:flex-nowrap md:overflow-y-auto md:pb-5">
+        <nav className="flex flex-nowrap items-center gap-1 overflow-x-auto px-2.5 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex-1 md:flex-col md:items-stretch md:overflow-x-visible md:overflow-y-auto md:pb-5">
           {matchingNavItems.length === 0 ? (
-            <div className="px-2.5 py-4 text-xs text-muted-foreground">无匹配设置分类</div>
+            <div className="px-2.5 py-2 text-xs text-muted-foreground md:py-4">无匹配设置分类</div>
           ) : (
             SETTINGS_GROUPS.map((group) => {
               const items = matchingNavItems.filter((item) => item.group === group.id);
@@ -917,7 +947,7 @@ export function SettingsPanel({
               return (
                 <div
                   key={group.id}
-                  className="flex flex-wrap items-center gap-1 md:mb-3 md:flex-col md:flex-nowrap md:items-stretch md:gap-0.5"
+                  className="contents md:mb-3 md:flex md:flex-col md:items-stretch md:gap-0.5"
                 >
                   <div className="hidden px-2.5 py-1 text-[11px] font-medium text-muted-foreground/85 md:block">
                     {group.label}
@@ -966,7 +996,7 @@ export function SettingsPanel({
 
       {/* Right Settings Content Pane */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[880px] flex-col gap-7 px-5 py-7 sm:px-8">
+        <div className="mx-auto flex w-full max-w-[880px] flex-col gap-7 px-4 py-4 sm:px-8 md:py-7">
           {isSearching ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">

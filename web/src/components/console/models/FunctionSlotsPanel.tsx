@@ -1,4 +1,4 @@
-import { AlertTriangle, Brain, ChevronDown, Eye, KeyRound } from "lucide-react";
+import { AlertTriangle, Brain, ChevronDown, Eye, KeyRound, Terminal } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useMemo, useState } from "react";
 import type { ModelsFileConfig, SecretState, SlotThinkingMap, ThinkingLevel } from "@/api";
@@ -22,6 +22,12 @@ interface FunctionSlotsPanelProps {
   secretStates: SecretState[];
   pendingSecrets: Record<string, string>;
   hindsightEnabled?: boolean;
+  personaAgy?: {
+    active: boolean;
+    model: string;
+    effort?: string;
+  };
+  onOpenPersonaSettings?: () => void;
   onChangeSlot: (slotKey: SlotKey, value: string) => void;
   onChangeSlotThinking: (slotKey: SlotKey, value: ThinkingLevel | undefined) => void;
   onConfigureProvider?: (providerUid: string) => void;
@@ -96,6 +102,8 @@ export function FunctionSlotsPanel({
   secretStates,
   pendingSecrets,
   hindsightEnabled = false,
+  personaAgy,
+  onOpenPersonaSettings,
   onChangeSlot,
   onChangeSlotThinking,
   onConfigureProvider,
@@ -227,6 +235,65 @@ export function FunctionSlotsPanel({
               const visionUnsupported =
                 slot.key === "vision" && Boolean(matched && !matched.model.supportsVision);
               const personaLabel = targetMap.get(slots.persona ?? "")?.label;
+              const isAgyPersona = slot.key === "persona" && Boolean(personaAgy?.active);
+
+              if (isAgyPersona && personaAgy) {
+                return (
+                  <tr
+                    key={slot.key}
+                    className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                  >
+                    <td className="px-5 py-2.5 whitespace-nowrap">
+                      <span
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${slot.pillClass}`}
+                      >
+                        {slot.key}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap text-zinc-700 dark:text-zinc-300">
+                      {slot.label}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex w-60 items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-2.5 py-1.5 text-xs">
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-zinc-800 dark:text-zinc-200">
+                          <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+                          <span className="truncate" title={personaAgy.model}>
+                            {personaAgy.model}
+                          </span>
+                        </span>
+                        {onOpenPersonaSettings ? (
+                          <button
+                            type="button"
+                            onClick={onOpenPersonaSettings}
+                            className="shrink-0 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                          >
+                            前往设置
+                          </button>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 font-mono whitespace-nowrap text-zinc-500 dark:text-zinc-400">
+                      {personaAgy.effort || "默认（跟随 CLI）"}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono whitespace-nowrap text-zinc-500 dark:text-zinc-400">
+                      antigravity-cli (ACP)
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap text-zinc-500 dark:text-zinc-400">
+                      由 AGY ACP 接管
+                    </td>
+                    <td className="px-5 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={onOpenPersonaSettings}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                        <span>已由 AGY ACP 接管</span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              }
 
               return (
                 <tr
@@ -377,6 +444,53 @@ export function FunctionSlotsPanel({
           const visionUnsupported =
             slot.key === "vision" && Boolean(matched && !matched.model.supportsVision);
           const personaLabel = targetMap.get(slots.persona ?? "")?.label;
+          const isAgyPersona = slot.key === "persona" && Boolean(personaAgy?.active);
+
+          if (isAgyPersona && personaAgy) {
+            return (
+              <div key={slot.key} className="flex flex-col gap-2 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${slot.pillClass}`}
+                    >
+                      {slot.key}
+                    </span>
+                    <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                      {slot.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenPersonaSettings}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                    <span>已由 AGY ACP 接管</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-zinc-800 dark:text-zinc-200">
+                    <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+                    <span className="truncate">{personaAgy.model}</span>
+                  </span>
+                  {onOpenPersonaSettings ? (
+                    <button
+                      type="button"
+                      onClick={onOpenPersonaSettings}
+                      className="shrink-0 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                    >
+                      前往设置
+                    </button>
+                  ) : null}
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <span>思考强度：{personaAgy.effort || "默认（跟随 CLI）"}</span>
+                  <span className="font-mono">antigravity-cli (ACP)</span>
+                </div>
+              </div>
+            );
+          }
 
           return (
             <div key={slot.key} className="flex flex-col gap-2 px-4 py-3">

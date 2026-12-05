@@ -90,10 +90,14 @@ export function PersonaSection({
     });
   };
 
+  const [forceCustomModel, setForceCustomModel] = useState(false);
+
   const detectedModels = agyProbe?.models ?? [];
   const currentModel = agy.model?.trim() || "gemini-4-hydrogen-low";
   const modelInList = detectedModels.some((m) => m.id === currentModel);
-  const modelSelectValue = modelInList ? currentModel : CUSTOM_MODEL_OPTION;
+  const showCustomInput = detectedModels.length === 0 || forceCustomModel || !modelInList;
+  const modelSelectValue =
+    forceCustomModel || !modelInList ? CUSTOM_MODEL_OPTION : currentModel;
 
   const readonlyPathsText = (agy.builtin_readonly_paths ?? []).join(", ");
   const acpArgsText = (agy.acp_args ?? []).join(" ");
@@ -150,6 +154,7 @@ export function PersonaSection({
         >
           <div className="flex flex-wrap items-center gap-2">
             <ConsoleSelect
+              size="sm"
               value={loop}
               onValueChange={(next) =>
                 setDraft((prev) => ({
@@ -206,41 +211,47 @@ export function PersonaSection({
             }
           >
             <ConsoleInput
+              size="sm"
               value={agy.command ?? ""}
               onChange={(val) => patchAgy({ command: val })}
               placeholder="agy"
-              className="w-64 font-mono"
+              className="w-full font-mono sm:w-64"
             />
           </SettingsRow>
 
           <SettingsRow
             title="主对话模型 (model)"
             description="用于 Antigravity ACP 会话的模型 ID（默认 gemini-4-hydrogen-low）。"
-            alignTop
+            alignTop={showCustomInput && detectedModels.length > 0}
           >
-            <div className="flex w-72 flex-col gap-2">
+            <div className="flex w-full min-w-0 flex-col gap-2 sm:w-72">
               {detectedModels.length > 0 ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
                   <ConsoleSelect
+                    size="sm"
                     value={modelSelectValue}
                     onValueChange={(next) => {
-                      if (next !== CUSTOM_MODEL_OPTION) {
+                      if (next === CUSTOM_MODEL_OPTION) {
+                        setForceCustomModel(true);
+                      } else {
+                        setForceCustomModel(false);
                         patchAgy({ model: next });
                       }
                     }}
                     options={[
                       ...detectedModels.map((m) => ({
                         value: m.id,
-                        label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id,
+                        label: m.label && m.label !== m.id ? m.label : m.id,
                       })),
                       { value: CUSTOM_MODEL_OPTION, label: "自定义输入..." },
                     ]}
-                    className="flex-1"
+                    className="min-w-0 flex-1"
                   />
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
+                    className="shrink-0"
                     onClick={onRefreshAgyModels}
                     disabled={loadingAgyModels}
                     title="刷新 agy 可用模型列表"
@@ -249,26 +260,30 @@ export function PersonaSection({
                   </Button>
                 </div>
               ) : null}
-              <div className="flex items-center gap-1.5">
-                <ConsoleInput
-                  value={agy.model ?? ""}
-                  onChange={(val) => patchAgy({ model: val })}
-                  placeholder="gemini-4-hydrogen-low"
-                  className="flex-1 font-mono"
-                />
-                {detectedModels.length === 0 ? (
-                  <Button
-                    type="button"
-                    variant="outline"
+              {showCustomInput ? (
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <ConsoleInput
                     size="sm"
-                    onClick={onRefreshAgyModels}
-                    disabled={loadingAgyModels}
-                    title="拉取 agy 可用模型列表"
-                  >
-                    <RefreshCw className={`size-3.5 ${loadingAgyModels ? "animate-spin" : ""}`} />
-                  </Button>
-                ) : null}
-              </div>
+                    value={agy.model ?? ""}
+                    onChange={(val) => patchAgy({ model: val })}
+                    placeholder="gemini-4-hydrogen-low"
+                    className="min-w-0 flex-1 font-mono"
+                  />
+                  {detectedModels.length === 0 ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      onClick={onRefreshAgyModels}
+                      disabled={loadingAgyModels}
+                      title="拉取 agy 可用模型列表"
+                    >
+                      <RefreshCw className={`size-3.5 ${loadingAgyModels ? "animate-spin" : ""}`} />
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </SettingsRow>
 
@@ -277,6 +292,7 @@ export function PersonaSection({
             description="传递给 ACP 会话的推理强度（若模型支持）。"
           >
             <ConsoleSelect
+              size="sm"
               value={agy.effort?.trim() || "__default__"}
               onValueChange={(next) =>
                 patchAgy({ effort: next === "__default__" ? undefined : next })
@@ -291,10 +307,11 @@ export function PersonaSection({
             description="传递给 agy acp --app-data-dir。默认 hato-persona（与本机 IDE 隔离）；若要直接复用宿主机登录态与配置，可填 antigravity-cli。"
           >
             <ConsoleInput
+              size="sm"
               value={agy.app_data_dir ?? ""}
               onChange={(val) => patchAgy({ app_data_dir: val })}
               placeholder="hato-persona"
-              className="w-64 font-mono"
+              className="w-full font-mono sm:w-64"
             />
           </SettingsRow>
 
@@ -323,6 +340,7 @@ export function PersonaSection({
             description="逗号分隔的路径列表；留空则使用默认路径（Hato 数据目录、prompts、skills 等）。"
           >
             <ConsoleInput
+              size="sm"
               value={readonlyPathsText}
               onChange={(val) => {
                 const items = val
@@ -332,7 +350,7 @@ export function PersonaSection({
                 patchAgy({ builtin_readonly_paths: items.length > 0 ? items : undefined });
               }}
               placeholder="留空使用默认只读目录，多路径用逗号分隔"
-              className="w-72 font-mono"
+              className="w-full font-mono sm:w-72"
             />
           </SettingsRow>
 
@@ -341,6 +359,7 @@ export function PersonaSection({
             description="主对话执行期间收到新消息时的合并防抖毫秒数（0 - 15000，默认 1500）。"
           >
             <NumericConsoleInput
+              size="sm"
               value={agy.steer_debounce_ms ?? 1500}
               fallback={1500}
               min={0}
@@ -355,6 +374,7 @@ export function PersonaSection({
             description="ACP 回合无输出超时判定毫秒数（最低 5000，默认 120000）。"
           >
             <NumericConsoleInput
+              size="sm"
               value={agy.silent_timeout_ms ?? 120000}
               fallback={120000}
               min={5000}
@@ -368,6 +388,7 @@ export function PersonaSection({
             description="附加到 agy acp 命令行后的额外参数，用空格分隔。"
           >
             <ConsoleInput
+              size="sm"
               value={acpArgsText}
               onChange={(val) => {
                 const args = val
@@ -377,7 +398,7 @@ export function PersonaSection({
                 patchAgy({ acp_args: args.length > 0 ? args : undefined });
               }}
               placeholder="例如：--disable-telemetry"
-              className="w-72 font-mono"
+              className="w-full font-mono sm:w-72"
             />
           </SettingsRow>
 

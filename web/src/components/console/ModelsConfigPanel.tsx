@@ -81,6 +81,12 @@ export interface ModelsConfigPanelProps {
   initialConfig: ModelsFileConfig;
   secretStates?: SecretState[];
   hindsightEnabled?: boolean;
+  personaAgy?: {
+    active: boolean;
+    model: string;
+    effort?: string;
+  };
+  onOpenPersonaSettings?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onSaved: (next: ModelsFileConfig, changes?: string[]) => void;
   onSecretsUpdated?: (nextStates: SecretState[]) => void;
@@ -178,6 +184,8 @@ export function ModelsConfigPanel({
   initialConfig,
   secretStates = [],
   hindsightEnabled = false,
+  personaAgy,
+  onOpenPersonaSettings,
   onDirtyChange,
   onSaved,
   onSecretsUpdated,
@@ -1211,6 +1219,8 @@ export function ModelsConfigPanel({
                 secretStates={secretStates}
                 pendingSecrets={pendingSecrets}
                 hindsightEnabled={hindsightEnabled}
+                personaAgy={personaAgy}
+                onOpenPersonaSettings={onOpenPersonaSettings}
                 onChangeSlot={handleChangeSlot}
                 onChangeSlotThinking={handleChangeSlotThinking}
                 onConfigureProvider={(providerUid) => setActivePane(providerUid)}

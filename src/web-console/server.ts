@@ -1496,6 +1496,9 @@ export class WebConsoleServer {
     const slots = registry.listSlots();
     const personaTarget = slots.find((s) => s.slot === "persona")?.target ?? "";
     const routerTarget = slots.find((s) => s.slot === "router")?.target ?? "";
+    const personaLoopCfg = resolvePersonaLoopConfig(hato);
+    const effectivePersonaModel =
+      personaLoopCfg.loop === "agy" ? `agy / ${personaLoopCfg.agy.model}` : personaTarget;
     const homes = {
       ...resolveAllHomeBindings(hato, repo),
       lastActiveChannel: repo.getLastActiveImChannel(hato.owner.canonical_user_id),
@@ -1524,8 +1527,8 @@ export class WebConsoleServer {
       },
       ...dbStats,
       runtime: {
-        personaModel: personaTarget,
-        personaLoop: resolvePersonaLoopConfig(hato).loop,
+        personaModel: effectivePersonaModel,
+        personaLoop: personaLoopCfg.loop,
         routerModel: routerTarget,
         workerBackend: hato.worker.default_backend,
         workerRoutingMode: hato.worker.routing_mode ?? "smart",
