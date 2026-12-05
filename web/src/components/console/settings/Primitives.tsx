@@ -257,7 +257,7 @@ export function CliModelSelector({
   ];
 
   return (
-    <div className={cn("flex w-full min-w-0 flex-col gap-1.5 sm:w-64", className)}>
+    <div className={cn("flex w-full min-w-0 flex-col gap-1.5 sm:w-72", className)}>
       <div className="flex min-w-0 items-center gap-1.5">
         <button
           type="button"

@@ -270,7 +270,7 @@ export function PersonaSection({
               refreshAriaLabel="刷新 agy 可用模型列表"
               onRefresh={() => void loadPersonaAgyModels(true)}
               onChange={(next) => patchAgy({ model: next })}
-              className="sm:w-64"
+              className="sm:w-72"
             />
           </SettingsRow>
 

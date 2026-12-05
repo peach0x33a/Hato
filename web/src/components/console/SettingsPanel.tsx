@@ -443,7 +443,6 @@ export function SettingsPanel({
       setSaveState("success");
       setDraft(nextDraft);
       onSavedConfig(nextDraft, res.changes);
-      void loadCliProbes(true);
       const restartReasons: string[] = [];
       if (consoleChanged) restartReasons.push("Web 控制台监听设置需重启服务生效");
       if (personaLoopChanged) restartReasons.push("主对话引擎切换需重启服务生效");

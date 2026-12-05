@@ -715,7 +715,7 @@ export function WorkerSection({
                   );
                 })}
 
-                <div className="flex min-h-12 items-center justify-between gap-4 px-4 py-2">
+                <div className="flex flex-col gap-2 px-4 py-2.5 sm:min-h-12 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                   <span className="shrink-0 text-[13px] font-medium text-foreground">
                     模型
                   </span>
@@ -728,7 +728,7 @@ export function WorkerSection({
                     refreshAriaLabel={`刷新 ${BACKEND_DISPLAY_NAMES[probe.backend]} 模型列表`}
                     onRefresh={() => void refreshBackendModels(probe.backend)}
                     onChange={(next) => patchBackendConfig(probe.backend, { model: next })}
-                    className="sm:w-56"
+                    className="sm:w-72"
                   />
                 </div>
 

@@ -136,6 +136,9 @@ import {
   type PersonaAgyModelsProbeResult,
 } from "../worker/cli-probe.js";
 
+const RUNTIME_SETTING_WORKER_CLI_PROBES = "console.worker_cli_probes_cache";
+const RUNTIME_SETTING_PERSONA_AGY_MODELS = "console.persona_agy_models_cache";
+
 function consoleAuthPolicy(cfg: ReturnType<typeof resolveWebConsoleConfig>, boundHost: string) {
   return {
     required: Boolean(cfg.authTokenEnv) || !isLoopbackHost(cfg.host) || !isLoopbackHost(boundHost),
@@ -1674,8 +1677,6 @@ export class WebConsoleServer {
       throw new HttpStatusError(400, "Set the Web Console token before saving this authentication or bind configuration.");
     }
     const writeRes = await this.configMutation.writeHatoConfigAndReload(validated, { backup: true });
-    this.cachedCliProbes = null;
-    this.cachedPersonaAgyModels = null;
     sendJson(res, 200, {
       ok: true,
       path: writeRes.path,
@@ -2429,6 +2430,20 @@ export class WebConsoleServer {
   ): Promise<void> {
     const config = this.deps.getConfig();
     const forceRefresh = method === "POST" || parsedUrl.searchParams.get("refresh") === "1";
+    const repo = this.deps.getRepo?.();
+    if (!forceRefresh && !this.cachedCliProbes) {
+      try {
+        const persisted = repo?.getRuntimeSetting?.<ExternalCliProbeEntry[]>(
+          RUNTIME_SETTING_WORKER_CLI_PROBES,
+        );
+        if (Array.isArray(persisted) && persisted.length > 0) {
+          this.cachedCliProbes = persisted;
+        }
+      } catch {
+        // ignore persisted cache read errors
+      }
+    }
+
     let probes: ExternalCliProbeEntry[];
     if (!forceRefresh && this.cachedCliProbes) {
       probes = this.cachedCliProbes;
@@ -2439,6 +2454,11 @@ export class WebConsoleServer {
           ? this.cliProbeInFlight
           : probeFn(config).then((result) => {
               this.cachedCliProbes = result;
+              try {
+                repo?.setRuntimeSetting?.(RUNTIME_SETTING_WORKER_CLI_PROBES, result);
+              } catch {
+                // ignore persisted cache write errors
+              }
               return result;
             });
       this.cliProbeInFlight = run;
@@ -2471,6 +2491,13 @@ export class WebConsoleServer {
       this.cachedCliProbes = this.cachedCliProbes.map((p) =>
         p.backend === backend ? { ...p, models } : p,
       );
+      try {
+        this.deps
+          .getRepo?.()
+          ?.setRuntimeSetting?.(RUNTIME_SETTING_WORKER_CLI_PROBES, this.cachedCliProbes);
+      } catch {
+        // ignore persisted cache write errors
+      }
     }
     sendJson(res, 200, { ok: true, backend, models });
   }
@@ -2479,6 +2506,21 @@ export class WebConsoleServer {
     const config = this.deps.getConfig();
     const loopCfg = resolvePersonaLoopConfig(config);
     const forceRefresh = url.searchParams.get("refresh") === "1";
+    const repo = this.deps.getRepo?.();
+    if (!forceRefresh && !this.cachedPersonaAgyModels) {
+      try {
+        const persisted = repo?.getRuntimeSetting?.<{
+          command: string;
+          result: PersonaAgyModelsProbeResult;
+        }>(RUNTIME_SETTING_PERSONA_AGY_MODELS);
+        if (persisted?.result && persisted.command === loopCfg.agy.command) {
+          this.cachedPersonaAgyModels = persisted;
+        }
+      } catch {
+        // ignore persisted cache read errors
+      }
+    }
+
     let result: PersonaAgyModelsProbeResult;
     if (
       !forceRefresh &&
@@ -2492,7 +2534,13 @@ export class WebConsoleServer {
         !forceRefresh && this.personaAgyModelsInFlight
           ? this.personaAgyModelsInFlight
           : probePersonaAgyModels(config, { proxyEnv }).then((probeRes) => {
-              this.cachedPersonaAgyModels = { command: loopCfg.agy.command, result: probeRes };
+              const payload = { command: loopCfg.agy.command, result: probeRes };
+              this.cachedPersonaAgyModels = payload;
+              try {
+                repo?.setRuntimeSetting?.(RUNTIME_SETTING_PERSONA_AGY_MODELS, payload);
+              } catch {
+                // ignore persisted cache write errors
+              }
               return probeRes;
             });
       this.personaAgyModelsInFlight = run;
