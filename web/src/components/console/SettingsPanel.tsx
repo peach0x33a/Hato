@@ -42,6 +42,7 @@ import {
   type SettingsSectionId,
   VALID_SETTINGS_SECTIONS,
 } from "@/components/console/settings/types";
+import { PersonaSection } from "@/components/console/settings/PersonaSection";
 import { WorkerSection } from "@/components/console/settings/WorkerSection";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button, StatefulButton, type ButtonState } from "@/components/motion/button";
@@ -352,27 +353,106 @@ export function SettingsPanel({
     if (saveState === "loading") return;
     setSaveState("loading");
     const effectiveBackend = resolveEffectiveDefaultBackendInDraft(draft);
-    const nextDraft: HatoConfig =
+    let nextDraft: HatoConfig =
       effectiveBackend !== draft.worker.default_backend
         ? { ...draft, worker: { ...draft.worker, default_backend: effectiveBackend } }
         : draft;
+    if (nextDraft.persona?.agy) {
+      const sanitizedAgy = { ...nextDraft.persona.agy };
+      for (const k of ["command", "model", "effort", "app_data_dir"] as const) {
+        if (typeof sanitizedAgy[k] === "string" && sanitizedAgy[k].trim() === "") {
+          delete sanitizedAgy[k];
+        }
+      }
+      if (Array.isArray(sanitizedAgy.builtin_readonly_paths)) {
+        const cleaned = sanitizedAgy.builtin_readonly_paths.map((s) => s.trim()).filter(Boolean);
+        if (cleaned.length > 0) sanitizedAgy.builtin_readonly_paths = cleaned;
+        else delete sanitizedAgy.builtin_readonly_paths;
+      }
+      if (Array.isArray(sanitizedAgy.acp_args)) {
+        const cleaned = sanitizedAgy.acp_args.map((s) => s.trim()).filter(Boolean);
+        if (cleaned.length > 0) sanitizedAgy.acp_args = cleaned;
+        else delete sanitizedAgy.acp_args;
+      }
+      if (sanitizedAgy.env) {
+        const cleanedEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(sanitizedAgy.env)) {
+          const cleanKey = k.trim();
+          if (cleanKey) cleanedEnv[cleanKey] = v;
+        }
+        if (Object.keys(cleanedEnv).length > 0) sanitizedAgy.env = cleanedEnv;
+        else delete sanitizedAgy.env;
+      }
+      nextDraft = {
+        ...nextDraft,
+        persona: {
+          ...nextDraft.persona,
+          agy: sanitizedAgy,
+        },
+      };
+    }
+    if (typeof nextDraft.paths.skills_dir === "string" && nextDraft.paths.skills_dir.trim() === "") {
+      const nextPaths = { ...nextDraft.paths };
+      delete nextPaths.skills_dir;
+      nextDraft = { ...nextDraft, paths: nextPaths };
+    }
+    if (
+      nextDraft.web?.browser &&
+      typeof nextDraft.web.browser.novnc_hint === "string" &&
+      nextDraft.web.browser.novnc_hint.trim() === ""
+    ) {
+      const nextBrowser = { ...nextDraft.web.browser };
+      delete nextBrowser.novnc_hint;
+      nextDraft = { ...nextDraft, web: { ...nextDraft.web, browser: nextBrowser } };
+    }
+    const extCli = nextDraft.worker.external_cli;
+    const sanitizedExtCli = { ...extCli };
+    for (const cfgKey of [
+      "codex_cli",
+      "antigravity_cli",
+      "opencode_v2",
+      "external_pi",
+      "claude_code",
+    ] as const) {
+      const section = sanitizedExtCli[cfgKey];
+      if (section && Array.isArray(section.acp_args)) {
+        const cleaned = section.acp_args.map((s) => s.trim()).filter(Boolean);
+        const nextSection = { ...section };
+        if (cleaned.length > 0) nextSection.acp_args = cleaned;
+        else delete nextSection.acp_args;
+        (sanitizedExtCli as Record<string, unknown>)[cfgKey] = nextSection;
+      }
+    }
+    nextDraft = { ...nextDraft, worker: { ...nextDraft.worker, external_cli: sanitizedExtCli } };
     try {
       const consoleChanged =
         nextDraft.web?.console?.enabled !== initialConfig.web?.console?.enabled ||
         nextDraft.web?.console?.host !== initialConfig.web?.console?.host ||
         nextDraft.web?.console?.port !== initialConfig.web?.console?.port;
+      const personaLoopChanged =
+        (nextDraft.persona?.loop ?? "builtin") !== (initialConfig.persona?.loop ?? "builtin");
+      const pathsChanged =
+        nextDraft.paths.sqlite !== initialConfig.paths.sqlite ||
+        nextDraft.paths.workspaces_dir !== initialConfig.paths.workspaces_dir ||
+        nextDraft.paths.prompts_dir !== initialConfig.paths.prompts_dir ||
+        (nextDraft.paths.skills_dir ?? "") !== (initialConfig.paths.skills_dir ?? "");
       const res = await api.saveHatoConfig(nextDraft);
       setSaveState("success");
       setDraft(nextDraft);
       onSavedConfig(nextDraft, res.changes);
       void loadCliProbes(true);
+      const restartReasons: string[] = [];
+      if (consoleChanged) restartReasons.push("Web 控制台监听设置需重启服务生效");
+      if (personaLoopChanged) restartReasons.push("主对话引擎切换需重启服务生效");
+      if (pathsChanged) restartReasons.push("路径配置变更需重启服务生效");
       onToast({
         title: "设置已保存",
-        description: consoleChanged
-          ? "配置已保存（Web 控制台监听设置需重启服务生效）"
-          : res.changes?.length
-            ? res.changes.join("；")
-            : "配置已生效",
+        description:
+          restartReasons.length > 0
+            ? `配置已保存（${restartReasons.join("；")}）`
+            : res.changes?.length
+              ? res.changes.join("；")
+              : "配置已生效",
         status: "success",
       });
       setTimeout(() => setSaveState("idle"), 1600);
@@ -469,7 +549,7 @@ export function SettingsPanel({
 
   const patchBackendConfig = (
     backend: ExternalCliProbeEntry["backend"],
-    patch: Record<string, string | boolean | undefined>,
+    patch: Record<string, string | boolean | string[] | undefined>,
   ) => {
     const cfgKey = BACKEND_CONFIG_KEYS[backend];
     setDraft((prev) => {
@@ -644,6 +724,18 @@ export function SettingsPanel({
             handleRemoveTgWhitelistId={handleRemoveTgWhitelistId}
             theme={theme}
             setTheme={setTheme}
+          />
+        );
+
+      case "persona":
+        return (
+          <PersonaSection
+            draft={draft}
+            setDraft={setDraft}
+            initialLoop={initialConfig.persona?.loop ?? "builtin"}
+            agyProbe={cliProbes.find((p) => p.backend === "antigravity-cli")}
+            onRefreshAgyModels={() => void refreshBackendModels("antigravity-cli")}
+            loadingAgyModels={Boolean(loadingModelsByBackend["antigravity-cli"])}
           />
         );
 

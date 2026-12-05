@@ -15,6 +15,7 @@ import type { BrowserRuntime } from "../browser/runtime.js";
 import type { ActorLock } from "../bus/actor-bus.js";
 import { tryExecuteSlashCommand, type SlashCommandDeps } from "../commands/slash.js";
 import {
+  assertAgyPersonaCompliance,
   loadHatoConfig,
   resolveHindsightConfig,
   resolveMemoryEchoConfig,
@@ -1635,6 +1636,11 @@ export class WebConsoleServer {
   private async handleSaveHato(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const payload = (await readJsonBody(req)) as { config?: unknown };
     const validated = validateHatoConfigObject(payload.config, this.deps.hatoConfigPath);
+    try {
+      assertAgyPersonaCompliance(validated);
+    } catch (err) {
+      throw new HttpStatusError(400, err instanceof Error ? err.message : String(err));
+    }
     const cfg = resolveWebConsoleConfig(validated);
     const auth = consoleAuthPolicy(cfg, this.boundAddress?.host ?? cfg.host);
     if (cfg.enabled && auth.required && !auth.token) {

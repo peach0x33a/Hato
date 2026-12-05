@@ -330,6 +330,14 @@ export interface HatoConfig {
   network?: {
     proxies?: ProxyRuleConfig[];
   };
+  llm_retry?: {
+    max_retries?: number;
+    initial_delay_ms?: number;
+    backoff_multiplier?: number;
+    max_delay_ms?: number;
+    jitter?: boolean;
+    notify_after_retry?: number;
+  };
   web?: {
     max_tool_calls_per_turn?: number;
     max_consecutive_failures?: number;
@@ -408,6 +416,22 @@ export interface HatoConfig {
       max_hours: number;
     };
   };
+  persona?: {
+    loop?: "builtin" | "agy";
+    agy?: {
+      command?: string;
+      model?: string;
+      effort?: string;
+      app_data_dir?: string;
+      acp_args?: string[];
+      steer_debounce_ms?: number;
+      silent_timeout_ms?: number;
+      allow_builtin_tools?: boolean;
+      builtin_readonly_paths?: string[];
+      core_tools_only?: boolean;
+      env?: Record<string, string>;
+    };
+  };
   memory: {
     provider?: "none" | "memoryecho" | "hindsight";
     hindsight: {
@@ -435,7 +459,7 @@ export interface HatoConfig {
     execution_mode?: "isolated" | "vm_unrestricted";
     vm_workdir?: string;
     workspace_ttl_days: number;
-    sandbox: {
+    sandbox?: {
       image: string;
       memory_limit: string;
       cpus: string;
@@ -452,6 +476,7 @@ export interface HatoConfig {
       codex_cli?: {
         enabled?: boolean;
         command?: string;
+        acp_args?: string[];
         sandbox?: string;
         approval?: string;
         effort?: string;
@@ -460,6 +485,7 @@ export interface HatoConfig {
       antigravity_cli?: {
         enabled?: boolean;
         command?: string;
+        acp_args?: string[];
         mode?: string;
         skip_permissions?: boolean;
         sandbox?: boolean;
@@ -469,6 +495,7 @@ export interface HatoConfig {
       opencode_v2?: {
         enabled?: boolean;
         command?: string;
+        acp_args?: string[];
         permission_mode?: string;
         auto?: boolean;
         agent?: string;
@@ -478,18 +505,26 @@ export interface HatoConfig {
       external_pi?: {
         enabled?: boolean;
         command?: string;
+        acp_args?: string[];
         effort?: string;
         model?: string;
       };
       claude_code?: {
         enabled?: boolean;
         command?: string;
+        acp_args?: string[];
         permission_mode?: string;
         skip_permissions?: boolean;
         effort?: string;
         model?: string;
       };
     };
+  };
+  updates?: {
+    check_enabled?: boolean;
+    channel?: "stable" | "nightly";
+    im_notify_enabled?: boolean;
+    check_interval_hours?: number;
   };
 }
 

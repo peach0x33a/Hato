@@ -1,4 +1,5 @@
 import {
+  Bot,
   Compass,
   Globe,
   KeyRound,
@@ -11,6 +12,7 @@ import type { ExternalCliProbeEntry, HatoConfig, SecretState } from "@/api";
 
 export type SettingsSectionId =
   | "general"
+  | "persona"
   | "gateway"
   | "worker"
   | "proxy"
@@ -20,6 +22,7 @@ export type SettingsSectionId =
 
 export const VALID_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   "general",
+  "persona",
   "gateway",
   "worker",
   "proxy",
@@ -71,6 +74,48 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
       "端口",
       "令牌",
       "auth",
+      "proactive_channel",
+      "主动推送",
+      "quiet_hours",
+      "免打扰",
+      "llm_retry",
+      "模型重试",
+      "updates",
+      "版本更新",
+      "nightly",
+      "lookback",
+      "open_loops",
+      "paths",
+      "路径",
+      "skills_dir",
+      "workspaces_dir",
+      "prompts_dir",
+      "sqlite",
+    ],
+  },
+  {
+    id: "persona",
+    group: "basic",
+    label: "主对话 (Persona)",
+    icon: Bot,
+    keywords: [
+      "persona",
+      "主对话",
+      "agy",
+      "antigravity",
+      "acp",
+      "builtin",
+      "loop",
+      "引擎",
+      "模型",
+      "app_data_dir",
+      "只读",
+      "工具",
+      "core_tools_only",
+      "steer_debounce_ms",
+      "silent_timeout_ms",
+      "env",
+      "环境变量",
     ],
   },
   {
@@ -97,6 +142,10 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
       "bubbles",
       "max_per_turn",
       "分段",
+      "debounce_ms",
+      "防抖",
+      "delimiter",
+      "分隔符",
     ],
   },
   {
@@ -121,6 +170,13 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
       "复用本机配置",
       "mcp",
       "cli",
+      "workspace_ttl_days",
+      "allowed_repos",
+      "host_mcp_allowlist",
+      "timeout_ms",
+      "acp_args",
+      "pids_limit",
+      "memory_limit",
     ],
   },
   {
@@ -158,6 +214,9 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
       "profile",
       "步数",
       "回收",
+      "model_slot",
+      "novnc_hint",
+      "noVNC",
     ],
   },
   {

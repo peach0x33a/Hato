@@ -25,7 +25,7 @@ import { loadMcpConfig, type McpConfig } from "./config/mcp.js";
 import { ModelRegistry } from "./config/models.js";
 import { ScopedProxyRouter } from "./config/proxy.js";
 import { getOptionalSecret, loadSecretEnv, reloadSecretEnv, requireSecret } from "./config/secrets.js";
-import { ensureHatoHomeConfig, resolveSystemHomeDir } from "./config/paths.js";
+import { augmentPathWithUserBins, ensureHatoHomeConfig, resolveSystemHomeDir } from "./config/paths.js";
 import { ConfigMutationService } from "./config/mutation.js";
 import {
   bindQqHomeChannel,
@@ -196,7 +196,7 @@ async function main(): Promise<void> {
     getMemoryStore: () => memoryStore,
     filterAvailableBackends: (backends, cfg) => {
       const customEnv = resolveExternalCliCustomEnv(cfg);
-      const searchPath = customEnv.PATH ?? process.env.PATH;
+      const searchPath = augmentPathWithUserBins(customEnv.PATH ?? process.env.PATH);
       return backends.filter((backend) => {
         if (backend === "builtin-pi") return true;
         const cmd = resolveBackendCommand(backend, cfg);

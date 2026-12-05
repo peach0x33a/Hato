@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { augmentPathWithUserBins } from "../src/config/paths.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
+import { probeAcpHandshake } from "../src/worker/acp/client.js";
 import {
+  buildExternalCliProbeEnv,
   parseAgyModelsOutput,
   parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
@@ -133,5 +136,96 @@ test("readHostCliDefaults, verifyExternalCliBackend, and probeAllExternalClis wo
     assert.ok(codexModels.some((m) => m.id === "gpt-5.4"));
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("augmentPathWithUserBins appends existing user-local bin dirs without overriding PATH", () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "hato-path-home-"));
+  try {
+    const localBin = join(fakeHome, ".local", "bin");
+    mkdirSync(localBin, { recursive: true });
+
+    const out = augmentPathWithUserBins("/usr/local/bin:/usr/bin", fakeHome);
+    const parts = out.split(":");
+    assert.equal(parts[0], "/usr/local/bin");
+    assert.equal(parts[1], "/usr/bin");
+    assert.ok(parts.includes(localBin));
+    assert.equal(parts.filter((p) => p === "/usr/local/bin").length, 1);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("buildExternalCliProbeEnv and probeAllExternalClis forward custom env, HOME, and augmented PATH", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "hato-probe-env-"));
+  try {
+    const localBin = join(fakeHome, ".local", "bin");
+    mkdirSync(localBin, { recursive: true });
+    const config = createDefaultHatoConfig();
+    config.worker.external_cli.env = {
+      CUSTOM_PROBE_VAR: "hello-probe",
+      HOME: fakeHome,
+      PATH: "/custom/bin:/usr/bin",
+    };
+
+    const builtEnv = buildExternalCliProbeEnv(config, fakeHome);
+    assert.equal(builtEnv.CUSTOM_PROBE_VAR, "hello-probe");
+    assert.ok((builtEnv.PATH ?? "").startsWith("/custom/bin:/usr/bin"));
+    assert.ok((builtEnv.PATH ?? "").split(":").includes(localBin));
+
+    const seenEnvs: Array<Record<string, string> | undefined> = [];
+    await probeAllExternalClis(config, {
+      homeDir: fakeHome,
+      exec: async () => ({ ok: true, stdout: "", stderr: "" }),
+      probeAcp: async (p) => {
+        seenEnvs.push(p.env);
+        return { ok: true, installed: true, protocolVersion: 1 };
+      },
+    });
+    assert.equal(seenEnvs.length, 5);
+    assert.ok(seenEnvs.every((e) => e?.CUSTOM_PROBE_VAR === "hello-probe"));
+    assert.ok(seenEnvs.every((e) => e?.PATH?.split(":").includes(localBin)));
+
+    let verifyEnv: Record<string, string> | undefined;
+    await verifyExternalCliBackend("antigravity-cli", config, {
+      force: true,
+      probeAcp: async (p) => {
+        verifyEnv = p.env;
+        return { ok: true, installed: true, protocolVersion: 1 };
+      },
+    });
+    assert.equal(verifyEnv?.CUSTOM_PROBE_VAR, "hello-probe");
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("probeAcpHandshake honors params.env.PATH in Bun.which pre-check", async () => {
+  const fakeDir = mkdtempSync(join(tmpdir(), "hato-acp-which-"));
+  try {
+    const binName = "hato-fake-acp-cli-test";
+    const binPath = join(fakeDir, binName);
+    writeFileSync(binPath, "#!/bin/sh\nexit 1\n", "utf8");
+    chmodSync(binPath, 0o755);
+
+    const missingRes = await probeAcpHandshake({
+      command: binName,
+      args: ["acp"],
+      env: { PATH: "/usr/bin:/bin", HOME: fakeDir },
+      timeoutMs: 1000,
+    });
+    assert.equal(missingRes.installed, false);
+    assert.match(missingRes.error ?? "", /command not found/);
+
+    const foundRes = await probeAcpHandshake({
+      command: binName,
+      args: ["acp"],
+      env: { PATH: `${fakeDir}:/usr/bin:/bin`, HOME: fakeDir },
+      timeoutMs: 1000,
+    });
+    assert.equal(foundRes.installed, true);
+    assert.equal(foundRes.ok, false);
+  } finally {
+    rmSync(fakeDir, { recursive: true, force: true });
   }
 });

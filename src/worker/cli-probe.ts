@@ -6,9 +6,11 @@ import { promisify } from "node:util";
 import { parse as parseToml } from "smol-toml";
 import {
   resolveBackendPermissionPreset,
+  resolveExternalCliCustomEnv,
   resolveWorkerExternalCliConfig,
   type HatoConfig,
 } from "../config/app.js";
+import { augmentPathWithUserBins, resolveSystemHomeDir } from "../config/paths.js";
 import { probeAcpHandshake } from "./acp/client.js";
 import { ACP_BACKEND_PROFILES, resolveAcpLaunchSpec } from "./acp/profiles.js";
 import type { AcpHandshakeProbeResult } from "./acp/types.js";
@@ -74,22 +76,52 @@ export type ExecCommandFn = (
 export type ProbeAcpFn = (params: {
   command: string;
   args: string[];
+  env?: Record<string, string>;
   timeoutMs?: number;
 }) => Promise<AcpHandshakeProbeResult>;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
 const MODEL_PROBE_TIMEOUT_MS = 6000;
 
+/**
+ * Build subprocess environment for probing external worker CLIs, merging
+ * `worker.external_cli.env`, a system `HOME` fallback, and user-local bin paths.
+ */
+export function buildExternalCliProbeEnv(
+  config: HatoConfig,
+  homeDir?: string,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (typeof val === "string") {
+      env[key] = val;
+    }
+  }
+  const customEnv = resolveExternalCliCustomEnv(config);
+  for (const [key, val] of Object.entries(customEnv)) {
+    env[key] = val;
+  }
+  if (!env.HOME?.trim()) {
+    const fallbackHome = homeDir?.trim() || resolveSystemHomeDir();
+    if (fallbackHome) {
+      env.HOME = fallbackHome;
+    }
+  }
+  env.PATH = augmentPathWithUserBins(env.PATH, env.HOME);
+  return env;
+}
+
 async function defaultExecCommand(
   command: string,
   args: string[],
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  env: Record<string, string> = process.env as Record<string, string>,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
   try {
     const res = await execFileAsync(command, args, {
       timeout: timeoutMs,
       maxBuffer: 512 * 1024,
-      env: process.env,
+      env,
     });
     return {
       ok: true,
@@ -428,8 +460,11 @@ export async function probeExternalCliModels(
   config: HatoConfig,
   options?: { exec?: ExecCommandFn; homeDir?: string },
 ): Promise<ExternalCliModelOption[]> {
-  const exec = options?.exec ?? defaultExecCommand;
   const homeDir = options?.homeDir ?? homedir();
+  const probeEnv = buildExternalCliProbeEnv(config, homeDir);
+  const exec: ExecCommandFn =
+    options?.exec ??
+    ((command, args, timeoutMs) => defaultExecCommand(command, args, timeoutMs, probeEnv));
   const ext = config.worker.external_cli;
   const hostDefaults = readHostCliDefaults(backend, homeDir);
 
@@ -525,18 +560,21 @@ export async function verifyExternalCliBackend(
     }
   }
 
+  const probeEnv = buildExternalCliProbeEnv(config);
   const probeFn =
     deps?.probeAcp ??
-    ((p: { command: string; args: string[]; timeoutMs?: number }) =>
+    ((p: { command: string; args: string[]; env?: Record<string, string>; timeoutMs?: number }) =>
       probeAcpHandshake({
         command: p.command,
         args: p.args,
+        env: p.env,
         timeoutMs: p.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
       }));
 
   const handshake = await probeFn({
     command: launch.command,
     args: launch.args,
+    env: probeEnv,
     timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
   });
 
@@ -568,8 +606,9 @@ export async function probeAllExternalClis(
     homeDir?: string;
   },
 ): Promise<ExternalCliProbeEntry[]> {
-  const exec = deps?.exec ?? defaultExecCommand;
+  const exec = deps?.exec;
   const homeDir = deps?.homeDir ?? homedir();
+  const probeEnv = buildExternalCliProbeEnv(config, homeDir);
   const now = Date.now();
   const ext = config.worker.external_cli;
   const executionMode =
@@ -577,10 +616,11 @@ export async function probeAllExternalClis(
 
   const probeFn =
     deps?.probeAcp ??
-    ((p: { command: string; args: string[]; timeoutMs?: number }) =>
+    ((p: { command: string; args: string[]; env?: Record<string, string>; timeoutMs?: number }) =>
       probeAcpHandshake({
         command: p.command,
         args: p.args,
+        env: p.env,
         timeoutMs: p.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
       }));
 
@@ -625,6 +665,7 @@ export async function probeAllExternalClis(
       const handshake = await probeFn({
         command: launch.command,
         args: launch.args,
+        env: probeEnv,
         timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
       });
 
@@ -639,7 +680,9 @@ export async function probeAllExternalClis(
       }
 
       const resolvedPath =
-        resolveBinaryPath && installed ? await resolveBinaryLocation(launch.command) : undefined;
+        resolveBinaryPath && installed
+          ? await resolveBinaryLocation(launch.command, probeEnv)
+          : undefined;
 
       const models = available
         ? await probeExternalCliModels(spec.backend, config, { exec, homeDir }).catch(() => [])
@@ -706,14 +749,17 @@ export async function probeAllExternalClis(
   );
 }
 
-async function resolveBinaryLocation(command: string): Promise<string | undefined> {
+async function resolveBinaryLocation(
+  command: string,
+  env: Record<string, string> = process.env as Record<string, string>,
+): Promise<string | undefined> {
   if (!command.trim()) return undefined;
   const locator = process.platform === "win32" ? "where" : "which";
   try {
     const res = await execFileAsync(locator, [command], {
       timeout: 1500,
       maxBuffer: 64 * 1024,
-      env: process.env,
+      env,
     });
     const first = String(res.stdout ?? "")
       .split(/\r?\n/)

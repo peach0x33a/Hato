@@ -235,6 +235,42 @@ export function BrowserSection({ browserCfg, setBrowserCfg }: BrowserSectionProp
             />
           </div>
         </SettingsRow>
+        <SettingsRow
+          title="视觉辅助槽位 (model_slot)"
+          description="浏览器自动化需要识别页面截图或做动作规划时使用的模型槽位"
+        >
+          <div className="w-full sm:w-44">
+            <ConsoleSelect
+              size="sm"
+              value={browserCfg.model_slot ?? "persona"}
+              onValueChange={(v) =>
+                setBrowserCfg({
+                  model_slot: v as "persona" | "worker" | "router" | "curator",
+                })
+              }
+              options={[
+                { value: "persona", label: "persona（主对话）" },
+                { value: "worker", label: "worker" },
+                { value: "router", label: "router" },
+                { value: "curator", label: "curator" },
+              ]}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="noVNC 接管提示地址 (novnc_hint)"
+          description="可选：当浏览器请求人工接管时附带的 noVNC 访问提示 URL，留空不附带"
+        >
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={browserCfg.novnc_hint ?? ""}
+              onChange={(v) => setBrowserCfg({ novnc_hint: v.trim() || undefined })}
+              placeholder="例如 http://127.0.0.1:6080/vnc.html"
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
       </SettingsCardGroup>
     </div>
   );

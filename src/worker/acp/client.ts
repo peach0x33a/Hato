@@ -17,6 +17,7 @@ import {
   type SessionConfigOption,
   type SessionModeState,
 } from "@agentclientprotocol/sdk";
+import { augmentPathWithUserBins, resolveSystemHomeDir } from "../../config/paths.js";
 import { logInfo, logWarn, summarizeError } from "../../utils/logger.js";
 import { AcpEventMapper } from "./event-mapper.js";
 import type { AcpClientCallbacks, AcpHandshakeProbeResult } from "./types.js";
@@ -796,9 +797,28 @@ export async function probeAcpHandshake(params: {
   timeoutMs?: number;
   spawnProcess?: typeof spawn;
 }): Promise<AcpHandshakeProbeResult> {
+  const effectiveEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params.env ?? process.env)) {
+    if (typeof v === "string") {
+      effectiveEnv[k] = v;
+    }
+  }
+  if (!effectiveEnv.HOME?.trim()) {
+    const fallbackHome = resolveSystemHomeDir();
+    if (fallbackHome) {
+      effectiveEnv.HOME = fallbackHome;
+    }
+  }
+  effectiveEnv.PATH = augmentPathWithUserBins(effectiveEnv.PATH, effectiveEnv.HOME);
+
   if (!params.spawnProcess) {
-    const bunWhich = (globalThis as { Bun?: { which?: (cmd: string) => string | null } }).Bun?.which;
-    if (typeof bunWhich === "function" && !bunWhich(params.command)) {
+    const bunWhich = (
+      globalThis as { Bun?: { which?: (cmd: string, opts?: { PATH?: string }) => string | null } }
+    ).Bun?.which;
+    if (
+      typeof bunWhich === "function" &&
+      !bunWhich(params.command, { PATH: effectiveEnv.PATH })
+    ) {
       return {
         ok: false,
         installed: false,
@@ -812,7 +832,7 @@ export async function probeAcpHandshake(params: {
       command: params.command,
       args: params.args,
       cwd: params.cwd ?? process.cwd(),
-      env: params.env ?? (process.env as Record<string, string>),
+      env: effectiveEnv,
       spawnProcess: params.spawnProcess,
     });
     activeProbeConnections.add(conn);

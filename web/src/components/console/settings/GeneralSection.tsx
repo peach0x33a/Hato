@@ -72,6 +72,91 @@ export function GeneralSection({
             />
           </div>
         </SettingsRow>
+        <SettingsRow
+          title="主动消息通道 (proactive_channel)"
+          description="定时提醒或后台任务主动推送给主人时优先使用的通道"
+        >
+          <div className="w-full sm:w-64">
+            <ConsoleSelect
+              size="sm"
+              value={draft.owner.proactive_channel}
+              onValueChange={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  owner: {
+                    ...p.owner,
+                    proactive_channel: v as "tg" | "qq" | "last_active",
+                  },
+                }))
+              }
+              options={[
+                { value: "last_active", label: "最近活跃通道 (last_active)" },
+                { value: "tg", label: "Telegram (tg)" },
+                { value: "qq", label: "QQ (qq)" },
+              ]}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="免打扰时段 (quiet_hours)"
+          description="在此时间段内暂缓非紧急主动推送（HH:MM 格式，例如 23:00 - 08:00）"
+        >
+          <div className="flex w-full items-center gap-2 sm:w-64">
+            <ConsoleInput
+              size="sm"
+              value={draft.owner.quiet_hours.start}
+              onChange={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  owner: {
+                    ...p.owner,
+                    quiet_hours: { ...p.owner.quiet_hours, start: v },
+                  },
+                }))
+              }
+              onBlur={() => {
+                if (!/^\d{1,2}:\d{2}$/.test(draft.owner.quiet_hours.start.trim())) {
+                  setDraft((p) => ({
+                    ...p,
+                    owner: {
+                      ...p.owner,
+                      quiet_hours: { ...p.owner.quiet_hours, start: "23:00" },
+                    },
+                  }));
+                }
+              }}
+              placeholder="23:00"
+              className="font-mono"
+            />
+            <span className="text-xs text-muted-foreground">至</span>
+            <ConsoleInput
+              size="sm"
+              value={draft.owner.quiet_hours.end}
+              onChange={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  owner: {
+                    ...p.owner,
+                    quiet_hours: { ...p.owner.quiet_hours, end: v },
+                  },
+                }))
+              }
+              onBlur={() => {
+                if (!/^\d{1,2}:\d{2}$/.test(draft.owner.quiet_hours.end.trim())) {
+                  setDraft((p) => ({
+                    ...p,
+                    owner: {
+                      ...p.owner,
+                      quiet_hours: { ...p.owner.quiet_hours, end: "08:00" },
+                    },
+                  }));
+                }
+              }}
+              placeholder="08:00"
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
       </SettingsCardGroup>
 
       <SettingsCardGroup
@@ -229,6 +314,197 @@ export function GeneralSection({
             </SettingsRow>
           </>
         )}
+      </SettingsCardGroup>
+
+      <SettingsCardGroup
+        title="上下文与记忆高级阈值"
+        description="控制热区消息水位、时间分割标记、历史回看窗口及 Open Loops 触发策略"
+      >
+        <SettingsRow
+          title="热区高水位 (hot_messages_high_watermark)"
+          description="热区消息数达到该值时触发压缩（最低 4）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.context.hot_messages_high_watermark}
+              fallback={40}
+              min={4}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  context: { ...p.context, hot_messages_high_watermark: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="压缩后保留消息数 (hot_messages_keep_after_compact)"
+          description="每次压缩后保留在热区的最近消息条数（最低 1）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.context.hot_messages_keep_after_compact}
+              fallback={12}
+              min={1}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  context: { ...p.context, hot_messages_keep_after_compact: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="触发压缩最小消息数 (min_messages_to_compact)"
+          description="待压缩区间至少包含的消息条数（最低 2）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.context.min_messages_to_compact}
+              fallback={8}
+              min={2}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  context: { ...p.context, min_messages_to_compact: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="对话间隔标记阈值 (gap_marker_threshold_minutes)"
+          description="两条消息间隔超过该分钟数时在上下文中插入时间间隔标记（最低 1）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.context.gap_marker_threshold_minutes}
+              fallback={30}
+              min={1}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  context: { ...p.context, gap_marker_threshold_minutes: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="历史回看限制 (lookback)"
+          description="单次热区回看的最大步数、总消息数与小时跨度"
+        >
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <span>步数</span>
+              <NumericConsoleInput
+                size="sm"
+                className="w-20"
+                value={draft.context.lookback.max_step_count}
+                fallback={10}
+                min={1}
+                onCommit={(v) =>
+                  setDraft((p) => ({
+                    ...p,
+                    context: {
+                      ...p.context,
+                      lookback: { ...p.context.lookback, max_step_count: v },
+                    },
+                  }))
+                }
+              />
+            </div>
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <span>消息</span>
+              <NumericConsoleInput
+                size="sm"
+                className="w-20"
+                value={draft.context.lookback.max_total_messages}
+                fallback={80}
+                min={1}
+                onCommit={(v) =>
+                  setDraft((p) => ({
+                    ...p,
+                    context: {
+                      ...p.context,
+                      lookback: { ...p.context.lookback, max_total_messages: v },
+                    },
+                  }))
+                }
+              />
+            </div>
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <span>小时</span>
+              <NumericConsoleInput
+                size="sm"
+                className="w-20"
+                value={draft.context.lookback.max_hours}
+                fallback={24}
+                min={1}
+                onCommit={(v) =>
+                  setDraft((p) => ({
+                    ...p,
+                    context: {
+                      ...p.context,
+                      lookback: { ...p.context.lookback, max_hours: v },
+                    },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="Open Loops 延迟与连发上限"
+          description="聊天结束后延迟多少分钟跟进（min 0），以及连续未回复时的最大追问次数（min 1）"
+        >
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <span>延迟(分)</span>
+              <NumericConsoleInput
+                size="sm"
+                className="w-24"
+                value={draft.memory.open_loops.defer_after_chat_minutes}
+                fallback={30}
+                min={0}
+                onCommit={(v) =>
+                  setDraft((p) => ({
+                    ...p,
+                    memory: {
+                      ...p.memory,
+                      open_loops: { ...p.memory.open_loops, defer_after_chat_minutes: v },
+                    },
+                  }))
+                }
+              />
+            </div>
+            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <span>上限</span>
+              <NumericConsoleInput
+                size="sm"
+                className="w-20"
+                value={draft.memory.open_loops.max_unanswered_streak}
+                fallback={2}
+                min={1}
+                onCommit={(v) =>
+                  setDraft((p) => ({
+                    ...p,
+                    memory: {
+                      ...p.memory,
+                      open_loops: { ...p.memory.open_loops, max_unanswered_streak: v },
+                    },
+                  }))
+                }
+              />
+            </div>
+          </div>
+        </SettingsRow>
       </SettingsCardGroup>
 
       <SettingsCardGroup
@@ -404,6 +680,243 @@ export function GeneralSection({
               value={consoleCfg.auth_token_env ?? ""}
               onChange={(v) => setConsoleCfg({ auth_token_env: v.trim() || undefined })}
               placeholder="例如 HATO_CONSOLE_TOKEN"
+            />
+          </div>
+        </SettingsRow>
+      </SettingsCardGroup>
+
+      <SettingsCardGroup
+        title="LLM 调用重试 (llm_retry)"
+        description="主对话与功能模型调用遇到临时错误或限流时的指数退避重试策略"
+      >
+        <SettingsRow title="最大重试次数 (max_retries)" description="允许重试的次数上限（0 - 10，默认 5）">
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.llm_retry?.max_retries ?? 5}
+              fallback={5}
+              min={0}
+              max={10}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  llm_retry: { ...p.llm_retry, max_retries: Math.min(10, Math.max(0, v)) },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="初始延迟 (initial_delay_ms)" description="首次重试前的等待毫秒数（默认 1000）">
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.llm_retry?.initial_delay_ms ?? 1000}
+              fallback={1000}
+              min={0}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  llm_retry: { ...p.llm_retry, initial_delay_ms: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="退避倍数 (backoff_multiplier)" description="每次重试延迟的指数倍增系数（最低 1，默认 2）">
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.llm_retry?.backoff_multiplier ?? 2}
+              fallback={2}
+              min={1}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  llm_retry: { ...p.llm_retry, backoff_multiplier: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="最大退避延迟 (max_delay_ms)" description="单次重试等待的最大毫秒数（默认 15000）">
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.llm_retry?.max_delay_ms ?? 15000}
+              fallback={15000}
+              min={0}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  llm_retry: { ...p.llm_retry, max_delay_ms: v },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="启用随机抖动 (jitter)" description="在重试等待时间中加入随机抖动，避免并发雪崩">
+          <Switch
+            ariaLabel="启用随机抖动"
+            checked={draft.llm_retry?.jitter ?? true}
+            onCheckedChange={(on) =>
+              setDraft((p) => ({
+                ...p,
+                llm_retry: { ...p.llm_retry, jitter: on },
+              }))
+            }
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="重试提示阈值 (notify_after_retry)"
+          description="连续重试达到第 N 次时通知用户正在重试（0 - 10，设为 0 关闭提示，默认 3）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.llm_retry?.notify_after_retry ?? 3}
+              fallback={3}
+              min={0}
+              max={10}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  llm_retry: {
+                    ...p.llm_retry,
+                    notify_after_retry: Math.min(10, Math.max(0, v)),
+                  },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+      </SettingsCardGroup>
+
+      <SettingsCardGroup
+        title="版本更新检查 (updates)"
+        description="自动检查 Hato 新版本发布并决定是否通过 IM 通知"
+      >
+        <SettingsRow title="自动检查更新 (check_enabled)" description="定期检查 GitHub Release 是否有新版本">
+          <Switch
+            ariaLabel="自动检查更新"
+            checked={draft.updates?.check_enabled ?? true}
+            onCheckedChange={(on) =>
+              setDraft((p) => ({
+                ...p,
+                updates: { ...p.updates, check_enabled: on },
+              }))
+            }
+          />
+        </SettingsRow>
+        <SettingsRow title="更新通道 (channel)" description="选择 stable（正式版）或 nightly（每日构建）">
+          <div className="w-full sm:w-48">
+            <ConsoleSelect
+              size="sm"
+              value={draft.updates?.channel ?? "stable"}
+              onValueChange={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  updates: {
+                    ...p.updates,
+                    channel: v === "nightly" ? "nightly" : "stable",
+                  },
+                }))
+              }
+              options={[
+                { value: "stable", label: "stable（正式版）" },
+                { value: "nightly", label: "nightly（每日构建）" },
+              ]}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="IM 更新推送 (im_notify_enabled)" description="发现新版本时主动通过聊天通道提醒主人">
+          <Switch
+            ariaLabel="IM 更新推送"
+            checked={draft.updates?.im_notify_enabled ?? false}
+            onCheckedChange={(on) =>
+              setDraft((p) => ({
+                ...p,
+                updates: { ...p.updates, im_notify_enabled: on },
+              }))
+            }
+          />
+        </SettingsRow>
+        <SettingsRow title="检查间隔小时 (check_interval_hours)" description="两次检查之间的间隔小时数（1 - 168，默认 24）">
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.updates?.check_interval_hours ?? 24}
+              fallback={24}
+              min={1}
+              max={168}
+              onCommit={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  updates: {
+                    ...p.updates,
+                    check_interval_hours: Math.min(168, Math.max(1, v)),
+                  },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+      </SettingsCardGroup>
+
+      <SettingsCardGroup
+        title="数据与目录路径 (paths)"
+        description="底层存储与目录位置（修改后需重启 Hato 服务生效，请确保目标路径存在或可写）"
+      >
+        <SettingsRow title="SQLite 数据库 (sqlite)" description="主数据库文件路径">
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={draft.paths.sqlite}
+              onChange={(v) =>
+                setDraft((p) => ({ ...p, paths: { ...p.paths, sqlite: v } }))
+              }
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="工作区目录 (workspaces_dir)" description="Worker 隔离/任务工作区根目录">
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={draft.paths.workspaces_dir}
+              onChange={(v) =>
+                setDraft((p) => ({ ...p, paths: { ...p.paths, workspaces_dir: v } }))
+              }
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="提示词目录 (prompts_dir)" description="系统与角色提示词目录">
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={draft.paths.prompts_dir}
+              onChange={(v) =>
+                setDraft((p) => ({ ...p, paths: { ...p.paths, prompts_dir: v } }))
+              }
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="技能目录 (skills_dir)" description="可选自定义 Skills 根目录；留空使用默认路径">
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={draft.paths.skills_dir ?? ""}
+              onChange={(v) =>
+                setDraft((p) => {
+                  const nextPaths = { ...p.paths };
+                  if (v.trim() === "") delete nextPaths.skills_dir;
+                  else nextPaths.skills_dir = v;
+                  return { ...p, paths: nextPaths };
+                })
+              }
+              placeholder="默认 ~/.hato/skills"
+              className="font-mono"
             />
           </div>
         </SettingsRow>

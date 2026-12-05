@@ -18,6 +18,7 @@ import { ConsoleInput, ConsoleSelect } from "@/components/console/ConsolePrimiti
 import {
   CLI_CHOICE_ICONS,
   listEnabledBackendOptions,
+  NumericConsoleInput,
   PERMISSION_PRESET_OPTIONS,
   SettingsCardGroup,
   SettingsRow,
@@ -61,7 +62,7 @@ export interface WorkerSectionProps {
   refreshBackendModels: (backend: ExternalCliProbeEntry["backend"]) => Promise<void>;
   patchBackendConfig: (
     backend: ExternalCliProbeEntry["backend"],
-    patch: Record<string, string | boolean | undefined>,
+    patch: Record<string, string | boolean | string[] | undefined>,
   ) => void;
 }
 
@@ -218,6 +219,173 @@ export function WorkerSection({
             checked={extCliCfg.inherit_host_mcp ?? false}
             onCheckedChange={(on) => setExtCliCfg({ inherit_host_mcp: on })}
           />
+        </SettingsRow>
+        <SettingsRow
+          title="本机 MCP 白名单 (host_mcp_allowlist)"
+          description="仅继承指定名称的本机 MCP 服务（逗号分隔，留空表示不限制）"
+        >
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={(extCliCfg.host_mcp_allowlist ?? []).join(", ")}
+              onChange={(v) => {
+                const items = v
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                setExtCliCfg({ host_mcp_allowlist: items.length > 0 ? items : undefined });
+              }}
+              placeholder="例如 github, fetch"
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="允许访问的仓库白名单 (allowed_repos)"
+          description="允许外部 CLI Worker 挂载或操作的仓库目录列表（逗号分隔）"
+        >
+          <div className="w-full sm:w-72">
+            <ConsoleInput
+              size="sm"
+              value={(extCliCfg.allowed_repos ?? []).join(", ")}
+              onChange={(v) => {
+                const items = v
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                setExtCliCfg({ allowed_repos: items });
+              }}
+              placeholder="留空表示不额外放行"
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="外部 CLI 超时毫秒 (timeout_ms)"
+          description="外部 CLI 单次任务执行的默认超时时间（最低 1000，默认 600000）"
+        >
+          <div className="w-full sm:w-36">
+            <NumericConsoleInput
+              size="sm"
+              value={extCliCfg.timeout_ms ?? 600000}
+              fallback={600000}
+              min={1000}
+              onCommit={(timeout_ms) => setExtCliCfg({ timeout_ms })}
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title="工作区保留天数 (workspace_ttl_days)"
+          description="隔离任务工作区自动清理前的保留天数（最低 1，默认 7）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.worker.workspace_ttl_days}
+              fallback={7}
+              min={1}
+              onCommit={(workspace_ttl_days) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  worker: { ...prev.worker, workspace_ttl_days },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
+      </SettingsCardGroup>
+
+      <SettingsCardGroup
+        title="内置沙箱资源限制 (worker.sandbox)"
+        description="isolated 模式下 Docker 容器沙箱的镜像与资源配额"
+      >
+        <SettingsRow title="沙箱镜像 (image)" description="Docker 镜像名称">
+          <div className="w-full sm:w-64">
+            <ConsoleInput
+              size="sm"
+              value={draft.worker.sandbox?.image ?? "hato-sandbox:latest"}
+              onChange={(image) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  worker: {
+                    ...prev.worker,
+                    sandbox: {
+                      image: image || "hato-sandbox:latest",
+                      memory_limit: prev.worker.sandbox?.memory_limit ?? "2g",
+                      cpus: prev.worker.sandbox?.cpus ?? "2",
+                      pids_limit: prev.worker.sandbox?.pids_limit ?? 256,
+                    },
+                  },
+                }))
+              }
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+        <SettingsRow title="内存 / CPU / PID 上限" description="容器资源配额（memory_limit / cpus / pids_limit）">
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <ConsoleInput
+              size="sm"
+              className="w-20 font-mono"
+              value={draft.worker.sandbox?.memory_limit ?? "2g"}
+              onChange={(memory_limit) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  worker: {
+                    ...prev.worker,
+                    sandbox: {
+                      image: prev.worker.sandbox?.image ?? "hato-sandbox:latest",
+                      memory_limit: memory_limit || "2g",
+                      cpus: prev.worker.sandbox?.cpus ?? "2",
+                      pids_limit: prev.worker.sandbox?.pids_limit ?? 256,
+                    },
+                  },
+                }))
+              }
+              placeholder="2g"
+            />
+            <ConsoleInput
+              size="sm"
+              className="w-16 font-mono"
+              value={draft.worker.sandbox?.cpus ?? "2"}
+              onChange={(cpus) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  worker: {
+                    ...prev.worker,
+                    sandbox: {
+                      image: prev.worker.sandbox?.image ?? "hato-sandbox:latest",
+                      memory_limit: prev.worker.sandbox?.memory_limit ?? "2g",
+                      cpus: cpus || "2",
+                      pids_limit: prev.worker.sandbox?.pids_limit ?? 256,
+                    },
+                  },
+                }))
+              }
+              placeholder="2"
+            />
+            <NumericConsoleInput
+              size="sm"
+              className="w-24"
+              value={draft.worker.sandbox?.pids_limit ?? 256}
+              fallback={256}
+              min={1}
+              onCommit={(pids_limit) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  worker: {
+                    ...prev.worker,
+                    sandbox: {
+                      image: prev.worker.sandbox?.image ?? "hato-sandbox:latest",
+                      memory_limit: prev.worker.sandbox?.memory_limit ?? "2g",
+                      cpus: prev.worker.sandbox?.cpus ?? "2",
+                      pids_limit,
+                    },
+                  },
+                }))
+              }
+            />
+          </div>
         </SettingsRow>
       </SettingsCardGroup>
 
@@ -536,6 +704,31 @@ export function WorkerSection({
                     </div>
                   );
                 })()}
+
+                <div className="flex h-12 items-center justify-between gap-4 px-4">
+                  <span className="text-[13px] font-medium text-foreground">
+                    额外 ACP 参数
+                  </span>
+                  <ConsoleInput
+                    size="sm"
+                    className="w-56 font-mono"
+                    value={
+                      Array.isArray(backendCfg.acp_args)
+                        ? backendCfg.acp_args.join(" ")
+                        : ""
+                    }
+                    placeholder="空格分隔，如 --disable-telemetry"
+                    onChange={(val) => {
+                      const args = val
+                        .split(/\s+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      patchBackendConfig(probe.backend, {
+                        acp_args: args.length > 0 ? args : undefined,
+                      });
+                    }}
+                  />
+                </div>
               </div>
             );
           })}

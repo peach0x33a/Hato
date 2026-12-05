@@ -41,6 +41,46 @@ export function resolveSystemHomeDir(): string | undefined {
 }
 
 /**
+ * Append common user-local binary directories (e.g. `~/.local/bin`) to `PATH`
+ * when running under non-login shells such as systemd or launchd, without
+ * overriding directories already present in `currentPath`.
+ */
+export function augmentPathWithUserBins(
+  currentPath?: string,
+  homeDir = resolveSystemHomeDir(),
+  checkExists: (p: string) => boolean = existsSync,
+): string {
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  const parts = (currentPath ?? "")
+    .split(delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const seen = new Set(parts);
+
+  if (process.platform !== "win32") {
+    const candidates: string[] = [];
+    if (homeDir?.trim()) {
+      const cleanHome = homeDir.trim();
+      candidates.push(
+        join(cleanHome, ".local", "bin"),
+        join(cleanHome, ".bun", "bin"),
+        join(cleanHome, ".cargo", "bin"),
+      );
+    }
+    candidates.push("/usr/local/bin");
+
+    for (const dir of candidates) {
+      if (!seen.has(dir) && checkExists(dir)) {
+        seen.add(dir);
+        parts.push(dir);
+      }
+    }
+  }
+
+  return parts.join(delimiter);
+}
+
+/**
  * Resolve the user's Hato home directory (defaults to `~/.hato`, overridable via `HATO_HOME`).
  */
 export function resolveHatoHomeDir(): string {

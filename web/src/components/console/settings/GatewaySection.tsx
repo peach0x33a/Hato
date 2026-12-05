@@ -291,6 +291,61 @@ export function GatewaySection({ draft, setDraft, retryCfg }: GatewaySectionProp
             />
           </div>
         </SettingsRow>
+        <SettingsRow
+          title="气泡分隔符 (delimiter)"
+          description="模型输出中用于拆分多条气泡的标记（默认 |||，不能为空）"
+        >
+          <div className="w-full sm:w-44">
+            <ConsoleInput
+              size="sm"
+              value={draft.gateway.bubbles.delimiter}
+              onChange={(v) =>
+                setDraft((p) => ({
+                  ...p,
+                  gateway: {
+                    ...p.gateway,
+                    bubbles: { ...p.gateway.bubbles, delimiter: v },
+                  },
+                }))
+              }
+              onBlur={() => {
+                if (draft.gateway.bubbles.delimiter.trim() === "") {
+                  setDraft((p) => ({
+                    ...p,
+                    gateway: {
+                      ...p.gateway,
+                      bubbles: { ...p.gateway.bubbles, delimiter: "|||" },
+                    },
+                  }));
+                }
+              }}
+              placeholder="|||"
+              className="font-mono"
+            />
+          </div>
+        </SettingsRow>
+      </SettingsCardGroup>
+
+      <SettingsCardGroup title="消息聚合 (debounce)" description="合并用户短时间内连续发送的多条消息">
+        <SettingsRow
+          title="入站消息防抖 (debounce_ms)"
+          description="收到一条消息后等待多少毫秒合并后续连续消息再交给主对话（0 表示不合并，默认 1500）"
+        >
+          <div className="w-full sm:w-32">
+            <NumericConsoleInput
+              size="sm"
+              value={draft.gateway.debounce_ms}
+              fallback={1500}
+              min={0}
+              onCommit={(debounce_ms) =>
+                setDraft((p) => ({
+                  ...p,
+                  gateway: { ...p.gateway, debounce_ms },
+                }))
+              }
+            />
+          </div>
+        </SettingsRow>
       </SettingsCardGroup>
 
       <SettingsCardGroup title="断线重连策略" description="各消息网关共用的重试与退避配置">
