@@ -207,6 +207,9 @@ export function ChatPanel({
   const prevActiveCountRef = useRef(0);
   const streamingRef = useRef(false);
   streamingRef.current = streaming;
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+  const streamingAssistantRef = useRef<UiChatItem | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeTurnIdRef = useRef<string | null>(null);
   const stopFallbackTimerRef = useRef<number | null>(null);
@@ -265,8 +268,19 @@ export function ChatPanel({
     setHistoryError("");
     try {
       const res = await api.getChatHistory(targetSessionId);
+      if (selectedSessionIdRef.current !== targetSessionId) return;
       setReadonlySession(res.readonly ? (res.session ?? null) : null);
-      setItems(mapStoredToUi(res.messages));
+      const loaded = mapStoredToUi(res.messages);
+      const activeStreaming = streamingAssistantRef.current;
+      if (
+        !targetSessionId &&
+        streamingRef.current &&
+        activeStreaming &&
+        !loaded.some((m) => m.id === activeStreaming.id)
+      ) {
+        loaded.push(activeStreaming);
+      }
+      setItems(loaded);
       setSlots(res.slots);
       setSummaryText(res.summaryText || "");
       onPendingTakeoverChange(res.pendingTakeover);
@@ -293,7 +307,19 @@ export function ChatPanel({
 
       if (forceHistory || nextActive.length > 0 || hadActive) {
         const h = await api.getChatHistory(null);
-        setItems((prev) => mergeStoredWithLocalImages(mapStoredToUi(h.messages), prev));
+        if (selectedSessionIdRef.current !== null) return;
+        setItems((prev) => {
+          const merged = mergeStoredWithLocalImages(mapStoredToUi(h.messages), prev);
+          const activeStreaming = streamingAssistantRef.current;
+          if (
+            streamingRef.current &&
+            activeStreaming &&
+            !merged.some((m) => m.id === activeStreaming.id)
+          ) {
+            merged.push(activeStreaming);
+          }
+          return merged;
+        });
         setSlots(h.slots);
         setSummaryText(h.summaryText || "");
         onPendingTakeoverChange(h.pendingTakeover);
@@ -604,24 +630,45 @@ export function ChatPanel({
 
     const userMsgId = `local-user-${Date.now()}`;
     const assistantMsgId = `local-assistant-${Date.now()}`;
+    const assistantPlaceholder: UiChatItem = {
+      id: assistantMsgId,
+      role: "assistant",
+      bubbles: [],
+      images: [],
+      createdAt: Date.now(),
+    };
+    streamingAssistantRef.current = assistantPlaceholder;
 
-    setItems((prev) => [
-      ...prev,
-      {
-        id: userMsgId,
-        role: "user",
-        bubbles: text ? [text] : ["[图片消息]"],
-        images: userPreviewUrls,
-        createdAt: Date.now(),
-      },
-      {
-        id: assistantMsgId,
-        role: "assistant",
-        bubbles: [],
-        images: [],
-        createdAt: Date.now(),
-      },
-    ]);
+    const applyToStreamingAssistant = (updater: (cur: UiChatItem) => UiChatItem | null) => {
+      const cur = streamingAssistantRef.current;
+      if (!cur || cur.id !== assistantMsgId) return;
+      const updated = updater(cur);
+      streamingAssistantRef.current = updated;
+      if (selectedSessionIdRef.current !== null) return;
+      setItems((prev) => {
+        if (!updated) {
+          return prev.filter((m) => m.id !== assistantMsgId);
+        }
+        const exists = prev.some((m) => m.id === assistantMsgId);
+        return exists
+          ? prev.map((m) => (m.id === assistantMsgId ? updated : m))
+          : [...prev, updated];
+      });
+    };
+
+    if (selectedSessionIdRef.current === null) {
+      setItems((prev) => [
+        ...prev,
+        {
+          id: userMsgId,
+          role: "user",
+          bubbles: text ? [text] : ["[图片消息]"],
+          images: userPreviewUrls,
+          createdAt: Date.now(),
+        },
+        assistantPlaceholder,
+      ]);
+    }
 
     const controller = new AbortController();
     const turnId =
@@ -637,72 +684,44 @@ export function ChatPanel({
         (evt: ChatSseEvent) => {
           if (evt.type === "early_bubbles") {
             setEarlyStatus("正在执行操作…");
-            setItems((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, bubbles: [...m.bubbles, ...evt.bubbles] }
-                  : m,
-              ),
-            );
+            applyToStreamingAssistant((m) => ({
+              ...m,
+              bubbles: [...m.bubbles, ...evt.bubbles],
+            }));
           } else if (evt.type === "photo") {
-            setItems((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      images: [...(m.images ?? []), evt.dataUrl],
-                      ...(evt.caption ? { bubbles: [...m.bubbles, evt.caption] } : {}),
-                    }
-                  : m,
-              ),
-            );
+            applyToStreamingAssistant((m) => ({
+              ...m,
+              images: [...(m.images ?? []), evt.dataUrl],
+              ...(evt.caption ? { bubbles: [...m.bubbles, evt.caption] } : {}),
+            }));
           } else if (evt.type === "assistant_bubbles") {
-            setItems((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      bubbles: [...m.bubbles, ...evt.bubbles],
-                      telemetry: evt.telemetry,
-                    }
-                  : m,
-              ),
-            );
+            applyToStreamingAssistant((m) => ({
+              ...m,
+              bubbles: [...m.bubbles, ...evt.bubbles],
+              telemetry: evt.telemetry,
+            }));
           } else if (evt.type === "aborted") {
             setEarlyStatus("");
-            setItems((prev) =>
-              prev.filter(
-                (m) =>
-                  m.id !== assistantMsgId ||
-                  m.bubbles.length > 0 ||
-                  (m.images && m.images.length > 0),
-              ),
+            applyToStreamingAssistant((m) =>
+              m.bubbles.length > 0 || (m.images && m.images.length > 0) ? m : null,
             );
           } else if (evt.type === "done") {
             onPendingTakeoverChange(evt.pendingTakeover);
             setSessionEpoch((n) => n + 1);
-            void syncTicketsAndHistory(selectedSessionId);
+            void syncTicketsAndHistory(selectedSessionIdRef.current);
           } else if (evt.type === "error") {
             onToast({ title: "消息发送失败", description: evt.message, status: "error" });
-            setItems((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, bubbles: [...m.bubbles, `错误：${evt.message}`] }
-                  : m,
-              ),
-            );
+            applyToStreamingAssistant((m) => ({
+              ...m,
+              bubbles: [...m.bubbles, `错误：${evt.message}`],
+            }));
           }
         },
         controller.signal,
       );
     } catch (err) {
-      setItems((prev) =>
-        prev.filter(
-          (m) =>
-            m.id !== assistantMsgId ||
-            m.bubbles.length > 0 ||
-            (m.images && m.images.length > 0),
-        ),
+      applyToStreamingAssistant((m) =>
+        m.bubbles.length > 0 || (m.images && m.images.length > 0) ? m : null,
       );
       if (!controller.signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -719,6 +738,7 @@ export function ChatPanel({
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
+      streamingAssistantRef.current = null;
       setStreaming(false);
     }
   };
@@ -1245,9 +1265,12 @@ export function ChatPanel({
             </div>
           )}
 
-          {items.map((item, idx) => {
+          {items.map((item) => {
             const isLastStreaming =
-              streaming && idx === items.length - 1 && item.role === "assistant";
+              !selectedSessionId &&
+              !readonlySession &&
+              streaming &&
+              streamingAssistantRef.current?.id === item.id;
 
             if (item.role === "system") {
               return (

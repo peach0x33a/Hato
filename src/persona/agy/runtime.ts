@@ -625,6 +625,17 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       throw new Error(outcome.error ?? "agy acp silent timeout");
     }
 
+    const ttftMs =
+      typeof outcome?.ttftMs === "number"
+        ? Math.min(latencyMs, Math.max(0, outcome.ttftMs))
+        : latencyMs;
+    const genDurationMs = Math.max(1, latencyMs - ttftMs);
+    const outputTokens = outcome?.usage.outputTokens ?? 0;
+    const tps =
+      outputTokens > 0
+        ? Math.round((outputTokens / (genDurationMs / 1000)) * 10) / 10
+        : null;
+
     if (!outcome || turnState.abortedByStop || outcome.stopReason === "cancelled") {
       return {
         rawText: "",
@@ -636,9 +647,9 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         usage,
         toolCalls: turnState.toolCalls,
         latencyMs,
-        ttftMs: latencyMs,
+        ttftMs,
         cacheHitRate: 0,
-        tps: null,
+        tps,
       };
     }
 
@@ -694,8 +705,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         cacheReadTokens: outcome.usage.cachedReadTokens,
         cacheWriteTokens: outcome.usage.cachedWriteTokens,
         cacheHitRate,
-        ttftMs: latencyMs,
-        tps: null,
+        ttftMs,
+        tps,
         userPreview: batch.combinedText.replace(/\s+/g, " ").trim().slice(0, 60),
         recalledIds: [...this.activeTurnRecalledIds],
         timeCardText: ephemeral.tailText,
@@ -718,9 +729,9 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       usage,
       toolCalls: turnState.toolCalls,
       latencyMs,
-      ttftMs: latencyMs,
+      ttftMs,
       cacheHitRate,
-      tps: null,
+      tps,
     };
   }
 

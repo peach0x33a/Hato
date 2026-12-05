@@ -1,5 +1,5 @@
 import { AlertTriangle, Bot, Plus, Terminal, Trash2 } from "lucide-react";
-import { type Dispatch, type SetStateAction, useCallback, useEffect, useState } from "react";
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from "react";
 import { api, type ExternalCliModelOption, type HatoConfig } from "@/api";
 import { ConsoleInput, ConsoleSelect } from "@/components/console/ConsolePrimitives";
 import {
@@ -38,6 +38,40 @@ const LOOP_OPTIONS = [
   },
 ];
 
+const PERSONA_AGY_CACHE_KEY = "hato.personaAgyProbeCache";
+
+type CachedPersonaAgyProbe = {
+  command: string;
+  installed: boolean;
+  resolvedPath?: string;
+  models: ExternalCliModelOption[];
+  error?: string;
+};
+
+function readStoredPersonaAgyCache(): CachedPersonaAgyProbe | null {
+  try {
+    const raw = window.localStorage.getItem(PERSONA_AGY_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedPersonaAgyProbe;
+    return parsed && typeof parsed.command === "string" && Array.isArray(parsed.models)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPersonaAgyCache(value: CachedPersonaAgyProbe): void {
+  try {
+    window.localStorage.setItem(PERSONA_AGY_CACHE_KEY, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+let cachedPersonaAgyProbe: CachedPersonaAgyProbe | null =
+  typeof window !== "undefined" ? readStoredPersonaAgyCache() : null;
+
 export function PersonaSection({
   draft,
   setDraft,
@@ -47,6 +81,10 @@ export function PersonaSection({
   const loop = draft.persona?.loop ?? "builtin";
   const agy = draft.persona?.agy ?? {};
   const loopChanged = loop !== initialLoop;
+  const effectiveCommand = agy.command?.trim() || "agy";
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const syncedOnceRef = useRef(false);
 
   const [agyProbeState, setAgyProbeState] = useState<{
     loading: boolean;
@@ -54,51 +92,74 @@ export function PersonaSection({
     resolvedPath?: string;
     models: ExternalCliModelOption[];
     error?: string;
-  }>({
-    loading: false,
-    installed: true,
-    models: [],
+  }>(() => {
+    if (cachedPersonaAgyProbe && cachedPersonaAgyProbe.command === effectiveCommand) {
+      return {
+        loading: false,
+        installed: cachedPersonaAgyProbe.installed,
+        resolvedPath: cachedPersonaAgyProbe.resolvedPath,
+        models: cachedPersonaAgyProbe.models,
+        error: cachedPersonaAgyProbe.error,
+      };
+    }
+    return {
+      loading: false,
+      installed: true,
+      models: [],
+    };
   });
 
-  const loadPersonaAgyModels = useCallback(
-    async (refresh = false) => {
+  const loadPersonaAgyModels = useCallback(async (refresh = false) => {
+    const showLoading = refresh || !cachedPersonaAgyProbe;
+    if (showLoading) {
       setAgyProbeState((prev) => ({ ...prev, loading: true }));
-      try {
-        const res = await api.getPersonaAgyModels(refresh);
-        setAgyProbeState({
-          loading: false,
-          installed: res.installed,
-          resolvedPath: res.resolvedPath,
-          models: res.models,
-          error: res.error,
+    }
+    try {
+      const res = await api.getPersonaAgyModels(refresh);
+      const nextCache: CachedPersonaAgyProbe = {
+        command: res.command,
+        installed: res.installed,
+        resolvedPath: res.resolvedPath,
+        models: res.models,
+        error: res.error,
+      };
+      cachedPersonaAgyProbe = nextCache;
+      writeStoredPersonaAgyCache(nextCache);
+      setAgyProbeState({
+        loading: false,
+        installed: res.installed,
+        resolvedPath: res.resolvedPath,
+        models: res.models,
+        error: res.error,
+      });
+      if (refresh) {
+        onToastRef.current?.({
+          title: "Antigravity 模型列表已刷新",
+          description: `共发现 ${res.models.length} 个可用模型`,
+          status: "success",
         });
-        if (refresh) {
-          onToast?.({
-            title: "Antigravity 模型列表已刷新",
-            description: `共发现 ${res.models.length} 个可用模型`,
-            status: "success",
-          });
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setAgyProbeState((prev) => ({ ...prev, loading: false, error: msg }));
-        if (refresh) {
-          onToast?.({
-            title: "刷新 Antigravity 模型失败",
-            description: msg,
-            status: "error",
-          });
-        }
       }
-    },
-    [onToast],
-  );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgyProbeState((prev) => ({ ...prev, loading: false, error: msg }));
+      if (refresh) {
+        onToastRef.current?.({
+          title: "刷新 Antigravity 模型失败",
+          description: msg,
+          status: "error",
+        });
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    if (loop === "agy") {
+    if (loop !== "agy") return;
+    if (syncedOnceRef.current) return;
+    syncedOnceRef.current = true;
+    if (!cachedPersonaAgyProbe || cachedPersonaAgyProbe.command !== effectiveCommand) {
       void loadPersonaAgyModels(false);
     }
-  }, [loop, loadPersonaAgyModels]);
+  }, [effectiveCommand, loop, loadPersonaAgyModels]);
 
   const tgCount = draft.owner.channels.tg.user_ids.length;
   const qqCount = draft.owner.channels.qq.open_ids.length;

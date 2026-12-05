@@ -51,6 +51,30 @@ import { cn } from "@/lib/utils";
 
 export { type SettingsPanelProps, type SettingsSectionId, VALID_SETTINGS_SECTIONS };
 
+const WORKER_PROBES_CACHE_KEY = "hato.workerCliProbesCache";
+
+function readStoredWorkerProbes(): ExternalCliProbeEntry[] | null {
+  try {
+    const raw = window.localStorage.getItem(WORKER_PROBES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ExternalCliProbeEntry[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWorkerProbes(probes: ExternalCliProbeEntry[]): void {
+  try {
+    window.localStorage.setItem(WORKER_PROBES_CACHE_KEY, JSON.stringify(probes));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+let cachedWorkerCliProbes: ExternalCliProbeEntry[] | null =
+  typeof window !== "undefined" ? readStoredWorkerProbes() : null;
+
 export function SettingsPanel({
   initialConfig,
   secretStates,
@@ -72,7 +96,9 @@ export function SettingsPanel({
   const [proxyIds, setProxyIds] = useState<string[]>(() =>
     (initialConfig.network?.proxies ?? []).map(() => makeProxyId()),
   );
-  const [cliProbes, setCliProbes] = useState<ExternalCliProbeEntry[]>([]);
+  const [cliProbes, setCliProbes] = useState<ExternalCliProbeEntry[]>(
+    () => cachedWorkerCliProbes ?? [],
+  );
   const [probingClis, setProbingClis] = useState(false);
   const [loadingModelsByBackend, setLoadingModelsByBackend] = useState<Record<string, boolean>>({});
   const [diagBackend, setDiagBackend] = useState<ExternalCliProbeEntry["backend"] | null>(null);
@@ -115,9 +141,13 @@ export function SettingsPanel({
 
   const loadCliProbes = useCallback(
     async (refresh = false) => {
-      setProbingClis(true);
+      if (refresh || !cachedWorkerCliProbes) {
+        setProbingClis(true);
+      }
       try {
         const res = await api.probeWorkerClis(refresh);
+        cachedWorkerCliProbes = res.probes;
+        writeStoredWorkerProbes(res.probes);
         setCliProbes(res.probes);
       } catch (err) {
         if (refresh) {
@@ -139,9 +169,12 @@ export function SettingsPanel({
       setLoadingModelsByBackend((prev) => ({ ...prev, [backend]: true }));
       try {
         const res = await api.getWorkerCliModels(backend);
-        setCliProbes((prev) =>
-          prev.map((p) => (p.backend === backend ? { ...p, models: res.models } : p)),
-        );
+        setCliProbes((prev) => {
+          const next = prev.map((p) => (p.backend === backend ? { ...p, models: res.models } : p));
+          cachedWorkerCliProbes = next;
+          writeStoredWorkerProbes(next);
+          return next;
+        });
         onToast({
           title: `${BACKEND_DISPLAY_NAMES[backend]} 模型列表已刷新`,
           description: `共发现 ${res.models.length} 个可用模型`,
@@ -168,7 +201,12 @@ export function SettingsPanel({
   }, [initialConfig]);
 
   useEffect(() => {
-    if (activeSection === "worker" && cliProbes.length === 0 && !probingClis) {
+    if (
+      activeSection === "worker" &&
+      !cachedWorkerCliProbes &&
+      cliProbes.length === 0 &&
+      !probingClis
+    ) {
       void loadCliProbes(false);
     }
   }, [activeSection, cliProbes.length, loadCliProbes, probingClis]);

@@ -228,9 +228,7 @@ export function ModelsConfigPanel({
     providerUid: string | null;
     modelUid: string | null;
   }>(() => resolveInitialSelection(toUiProviders(initialConfig)));
-  const [activePane, setActivePane] = useState<"slots" | string>(
-    () => toUiProviders(initialConfig)[0]?.uid ?? "slots",
-  );
+  const [activePane, setActivePane] = useState<"slots" | string>("slots");
   const [editingModelRef, setEditingModelRef] = useState<{
     providerUid: string;
     modelUid: string;

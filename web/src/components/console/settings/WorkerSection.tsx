@@ -28,6 +28,7 @@ import {
   BACKEND_DISPLAY_NAMES,
   CLI_CHOICE_LABELS,
   FOLLOW_PRESET_VALUE,
+  isWorkerBackendEnabledInConfig,
   resolveEffectiveDefaultBackendInDraft,
 } from "@/components/console/settings/types";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
@@ -104,19 +105,20 @@ export function WorkerSection({
   const enabledBackendOptions = listEnabledBackendOptions(draft);
   const effectiveDefaultBackend = resolveEffectiveDefaultBackendInDraft(draft);
 
-  const { displayProbes, readyCount, isInitialProbing } = useMemo(() => {
+  const { displayProbes, unaddedBackends, readyCount, isInitialProbing } = useMemo(() => {
+    const addedSet = new Set(
+      ALL_EXTERNAL_BACKENDS.filter((b) => isWorkerBackendEnabledInConfig(draft, b)),
+    );
+    const unadded = ALL_EXTERNAL_BACKENDS.filter((b) => !addedSet.has(b));
     const initial = cliProbes.length === 0;
+
     if (initial) {
-      const placeholders = ALL_EXTERNAL_BACKENDS.map((backend) => {
+      const placeholders = ALL_EXTERNAL_BACKENDS.filter((b) => addedSet.has(b)).map((backend) => {
         const cfgKey = BACKEND_CONFIG_KEYS[backend];
         const backendCfg = (extCliCfg[cfgKey] as Record<string, unknown> | undefined) ?? {};
-        const defaultEnabled =
-          backend === "codex-cli" || backend === "antigravity-cli" || backend === "opencode-v2";
-        const enabled =
-          typeof backendCfg.enabled === "boolean" ? backendCfg.enabled : defaultEnabled;
         const entry: ExternalCliProbeEntry = {
           backend,
-          enabled,
+          enabled: true,
           command:
             typeof backendCfg.command === "string" && backendCfg.command.trim()
               ? backendCfg.command.trim()
@@ -130,24 +132,27 @@ export function WorkerSection({
         };
         return { probe: entry, isPlaceholder: true };
       });
-      return { displayProbes: placeholders, readyCount: 0, isInitialProbing: true };
+      return {
+        displayProbes: placeholders,
+        unaddedBackends: unadded,
+        readyCount: 0,
+        isInitialProbing: true,
+      };
     }
 
-    const sorted = [...cliProbes]
-      .sort((a, b) => {
-        const aCfg =
-          (extCliCfg[BACKEND_CONFIG_KEYS[a.backend]] as Record<string, unknown> | undefined) ?? {};
-        const bCfg =
-          (extCliCfg[BACKEND_CONFIG_KEYS[b.backend]] as Record<string, unknown> | undefined) ?? {};
-        const aEnabled = typeof aCfg.enabled === "boolean" ? aCfg.enabled : a.enabled;
-        const bEnabled = typeof bCfg.enabled === "boolean" ? bCfg.enabled : b.enabled;
-        return probeSortPriority(a, aEnabled) - probeSortPriority(b, bEnabled);
-      })
+    const sorted = cliProbes
+      .filter((p) => addedSet.has(p.backend))
+      .sort((a, b) => probeSortPriority(a, true) - probeSortPriority(b, true))
       .map((probe) => ({ probe, isPlaceholder: false }));
 
     const ready = sorted.filter((item) => item.probe.available).length;
-    return { displayProbes: sorted, readyCount: ready, isInitialProbing: false };
-  }, [cliProbes, extCliCfg]);
+    return {
+      displayProbes: sorted,
+      unaddedBackends: unadded,
+      readyCount: ready,
+      isInitialProbing: false,
+    };
+  }, [cliProbes, draft, extCliCfg]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -547,24 +552,60 @@ export function WorkerSection({
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-xs font-medium text-muted-foreground">外部执行后端</h3>
             <span className="text-[11px] text-muted-foreground/80">
-              {isInitialProbing
-                ? `正在探测 ${displayProbes.length} 个后端…`
-                : `已就绪 ${readyCount} / ${displayProbes.length}${probingClis ? " · 刷新中…" : ""}`}
+              {isInitialProbing && displayProbes.length > 0
+                ? `正在探测 ${displayProbes.length} 个已添加后端…`
+                : `已添加 ${displayProbes.length} 个 · 已就绪 ${readyCount}${probingClis ? " · 刷新中…" : ""}`}
             </span>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={probingClis}
-            onClick={() => void loadCliProbes(true)}
-          >
-            <RefreshCw className={`size-3.5 ${probingClis ? "animate-spin" : ""}`} />
-            {probingClis ? "探测中…" : "刷新后端状态"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {unaddedBackends.length > 0 ? (
+              <ConsoleSelect
+                size="sm"
+                className="w-40"
+                value=""
+                placeholder="+ 添加后端"
+                onValueChange={(next) => {
+                  if (next) {
+                    patchBackendConfig(next as ExternalCliProbeEntry["backend"], {
+                      enabled: true,
+                    });
+                  }
+                }}
+                options={unaddedBackends.map((backend) => {
+                  const cached = cliProbes.find((p) => p.backend === backend);
+                  return {
+                    value: backend,
+                    label: BACKEND_DISPLAY_NAMES[backend],
+                    hint: cached
+                      ? cached.available
+                        ? "已就绪"
+                        : cached.installed
+                          ? "握手异常"
+                          : "未安装"
+                      : undefined,
+                  };
+                })}
+              />
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={probingClis}
+              onClick={() => void loadCliProbes(true)}
+            >
+              <RefreshCw className={`size-3.5 ${probingClis ? "animate-spin" : ""}`} />
+              {probingClis ? "探测中…" : "刷新后端状态"}
+            </Button>
+          </div>
         </div>
 
         <div className="flex flex-col gap-3">
+          {displayProbes.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border/80 bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
+              尚未添加外部执行后端。点击右上角「+ 添加后端」按需启用 Codex / Antigravity / OpenCode / Pi / Claude Code。
+            </div>
+          ) : null}
           {displayProbes.map(({ probe, isPlaceholder }) => {
             const cfgKey = BACKEND_CONFIG_KEYS[probe.backend];
             const backendCfg = (extCliCfg[cfgKey] as Record<string, unknown> | undefined) ?? {};

@@ -323,6 +323,7 @@ export interface AcpPromptOutcome {
   stopReason?: string;
   rawText: string;
   usage: AcpUsageSnapshot;
+  ttftMs?: number;
   supersededBySteer: boolean;
   timedOut: boolean;
   deniedBuiltinTools: string[];
@@ -394,6 +395,7 @@ export class PersonaAcpSession {
   private lastActivityAt = 0;
   private textDeltasBySeq = new Map<number, string[]>();
   private deniedToolsBySeq = new Map<number, string[]>();
+  private firstTokenAtBySeq = new Map<number, number>();
   private model: string;
   private effort?: string;
   private allowBuiltinTools: boolean;
@@ -484,8 +486,19 @@ export class PersonaAcpSession {
       .onNotification(CLIENT_METHODS.session_update, (ctx) => {
         this.lastActivityAt = Date.now();
         const update = ctx.params.update as unknown as Record<string, unknown>;
+        const kind = update.sessionUpdate;
         if (
-          update.sessionUpdate === "agent_message_chunk" &&
+          this.textDeltasBySeq.has(this.activePromptSeq) &&
+          !this.firstTokenAtBySeq.has(this.activePromptSeq) &&
+          (kind === "agent_thought_chunk" ||
+            kind === "agent_message_chunk" ||
+            kind === "tool_call" ||
+            kind === "tool_call_update")
+        ) {
+          this.firstTokenAtBySeq.set(this.activePromptSeq, Date.now());
+        }
+        if (
+          kind === "agent_message_chunk" &&
           update.content &&
           typeof update.content === "object"
         ) {
@@ -668,8 +681,9 @@ export class PersonaAcpSession {
     }
 
     const seq = ++this.activePromptSeq;
+    const promptStartedAt = Date.now();
     this.inFlightCount += 1;
-    this.lastActivityAt = Date.now();
+    this.lastActivityAt = promptStartedAt;
     this.textDeltasBySeq.set(seq, []);
     this.deniedToolsBySeq.set(seq, []);
 
@@ -696,21 +710,29 @@ export class PersonaAcpSession {
         { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
       )) as { stopReason?: string; usage?: unknown };
       const rawText = (this.textDeltasBySeq.get(seq) ?? []).join("");
+      const firstTokenAt = this.firstTokenAtBySeq.get(seq);
+      const ttftMs =
+        firstTokenAt !== undefined ? Math.max(0, firstTokenAt - promptStartedAt) : undefined;
       return {
         seq,
         stopReason: res.stopReason,
         rawText,
         usage: parseAcpUsage(res),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
         supersededBySteer: seq !== this.activePromptSeq,
         timedOut,
         deniedBuiltinTools: [...(this.deniedToolsBySeq.get(seq) ?? [])],
       };
     } catch (err) {
       const rawText = (this.textDeltasBySeq.get(seq) ?? []).join("");
+      const firstTokenAt = this.firstTokenAtBySeq.get(seq);
+      const ttftMs =
+        firstTokenAt !== undefined ? Math.max(0, firstTokenAt - promptStartedAt) : undefined;
       return {
         seq,
         rawText,
         usage: emptyUsage(),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
         supersededBySteer: seq !== this.activePromptSeq,
         timedOut,
         deniedBuiltinTools: [...(this.deniedToolsBySeq.get(seq) ?? [])],
@@ -720,6 +742,7 @@ export class PersonaAcpSession {
       clearInterval(pollInterval);
       this.textDeltasBySeq.delete(seq);
       this.deniedToolsBySeq.delete(seq);
+      this.firstTokenAtBySeq.delete(seq);
       this.inFlightCount = Math.max(0, this.inFlightCount - 1);
     }
   }
