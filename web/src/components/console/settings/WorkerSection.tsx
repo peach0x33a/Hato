@@ -7,7 +7,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import type { Dispatch, SetStateAction } from "react";
+import { type Dispatch, type SetStateAction, useMemo } from "react";
 import type {
   ExternalCliPermissionPreset,
   ExternalCliProbeEntry,
@@ -33,6 +33,21 @@ import {
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button";
 import { Switch } from "@/components/motion/switch";
+
+const ALL_EXTERNAL_BACKENDS: Array<ExternalCliProbeEntry["backend"]> = [
+  "antigravity-cli",
+  "codex-cli",
+  "opencode-v2",
+  "external-pi",
+  "claude-code",
+];
+
+function probeSortPriority(probe: ExternalCliProbeEntry, enabled: boolean): number {
+  if (probe.available && enabled) return 0;
+  if (probe.available) return 1;
+  if (probe.installed) return 2;
+  return 3;
+}
 
 export interface WorkerSectionProps {
   draft: HatoConfig;
@@ -88,6 +103,51 @@ export function WorkerSection({
 }: WorkerSectionProps) {
   const enabledBackendOptions = listEnabledBackendOptions(draft);
   const effectiveDefaultBackend = resolveEffectiveDefaultBackendInDraft(draft);
+
+  const { displayProbes, readyCount, isInitialProbing } = useMemo(() => {
+    const initial = cliProbes.length === 0;
+    if (initial) {
+      const placeholders = ALL_EXTERNAL_BACKENDS.map((backend) => {
+        const cfgKey = BACKEND_CONFIG_KEYS[backend];
+        const backendCfg = (extCliCfg[cfgKey] as Record<string, unknown> | undefined) ?? {};
+        const defaultEnabled =
+          backend === "codex-cli" || backend === "antigravity-cli" || backend === "opencode-v2";
+        const enabled =
+          typeof backendCfg.enabled === "boolean" ? backendCfg.enabled : defaultEnabled;
+        const entry: ExternalCliProbeEntry = {
+          backend,
+          enabled,
+          command:
+            typeof backendCfg.command === "string" && backendCfg.command.trim()
+              ? backendCfg.command.trim()
+              : backend,
+          installed: false,
+          available: false,
+          hostSummary: {},
+          options: [],
+          effectiveArgsPreview: [],
+          probedAtMs: 0,
+        };
+        return { probe: entry, isPlaceholder: true };
+      });
+      return { displayProbes: placeholders, readyCount: 0, isInitialProbing: true };
+    }
+
+    const sorted = [...cliProbes]
+      .sort((a, b) => {
+        const aCfg =
+          (extCliCfg[BACKEND_CONFIG_KEYS[a.backend]] as Record<string, unknown> | undefined) ?? {};
+        const bCfg =
+          (extCliCfg[BACKEND_CONFIG_KEYS[b.backend]] as Record<string, unknown> | undefined) ?? {};
+        const aEnabled = typeof aCfg.enabled === "boolean" ? aCfg.enabled : a.enabled;
+        const bEnabled = typeof bCfg.enabled === "boolean" ? bCfg.enabled : b.enabled;
+        return probeSortPriority(a, aEnabled) - probeSortPriority(b, bEnabled);
+      })
+      .map((probe) => ({ probe, isPlaceholder: false }));
+
+    const ready = sorted.filter((item) => item.probe.available).length;
+    return { displayProbes: sorted, readyCount: ready, isInitialProbing: false };
+  }, [cliProbes, extCliCfg]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -484,7 +544,14 @@ export function WorkerSection({
 
       <section className="flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-medium text-muted-foreground">外部执行后端</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-xs font-medium text-muted-foreground">外部执行后端</h3>
+            <span className="text-[11px] text-muted-foreground/80">
+              {isInitialProbing
+                ? `正在探测 ${displayProbes.length} 个后端…`
+                : `已就绪 ${readyCount} / ${displayProbes.length}${probingClis ? " · 刷新中…" : ""}`}
+            </span>
+          </div>
           <Button
             type="button"
             size="sm"
@@ -493,12 +560,12 @@ export function WorkerSection({
             onClick={() => void loadCliProbes(true)}
           >
             <RefreshCw className={`size-3.5 ${probingClis ? "animate-spin" : ""}`} />
-            刷新后端状态
+            {probingClis ? "探测中…" : "刷新后端状态"}
           </Button>
         </div>
 
         <div className="flex flex-col gap-3">
-          {cliProbes.map((probe) => {
+          {displayProbes.map(({ probe, isPlaceholder }) => {
             const cfgKey = BACKEND_CONFIG_KEYS[probe.backend];
             const backendCfg = (extCliCfg[cfgKey] as Record<string, unknown> | undefined) ?? {};
 
@@ -512,7 +579,11 @@ export function WorkerSection({
                     <span className="text-[13px] font-semibold text-foreground">
                       {BACKEND_DISPLAY_NAMES[probe.backend]}
                     </span>
-                    {probe.available ? (
+                    {isPlaceholder ? (
+                      <AnimatedBadge status="info" size="sm" pulse>
+                        探测中…
+                      </AnimatedBadge>
+                    ) : probe.available ? (
                       <AnimatedBadge status="success" size="sm">
                         已就绪
                       </AnimatedBadge>

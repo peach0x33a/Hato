@@ -7,6 +7,7 @@ import { parse as parseToml } from "smol-toml";
 import {
   resolveBackendPermissionPreset,
   resolveExternalCliCustomEnv,
+  resolvePersonaLoopConfig,
   resolveWorkerExternalCliConfig,
   type HatoConfig,
 } from "../config/app.js";
@@ -497,6 +498,63 @@ export async function probeExternalCliModels(
     ],
     hostDefaults.summary.model,
   );
+}
+
+export interface PersonaAgyModelsProbeResult {
+  command: string;
+  resolvedPath?: string;
+  installed: boolean;
+  models: ExternalCliModelOption[];
+  error?: string;
+}
+
+/**
+ * Probe available models for Persona's Antigravity ACP loop independently of Worker backends.
+ */
+export async function probePersonaAgyModels(
+  config: HatoConfig,
+  options?: {
+    exec?: ExecCommandFn;
+    homeDir?: string;
+    proxyEnv?: Record<string, string>;
+  },
+): Promise<PersonaAgyModelsProbeResult> {
+  const loopCfg = resolvePersonaLoopConfig(config);
+  const command = loopCfg.agy.command;
+  const homeDir = options?.homeDir?.trim() || resolveSystemHomeDir();
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string") env[k] = v;
+  }
+  if (options?.proxyEnv) {
+    for (const [k, v] of Object.entries(options.proxyEnv)) {
+      if (typeof v === "string" && v.length > 0) env[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(loopCfg.agy.env)) {
+    if (v === "") delete env[k];
+    else env[k] = v;
+  }
+  if (!env.HOME?.trim() && homeDir) {
+    env.HOME = homeDir;
+  }
+  env.PATH = augmentPathWithUserBins(env.PATH, env.HOME);
+
+  const exec: ExecCommandFn =
+    options?.exec ??
+    ((cmd, args, timeoutMs) => defaultExecCommand(cmd, args, timeoutMs, env));
+  const resolvedPath = options?.exec ? undefined : await resolveBinaryLocation(command, env);
+  const res = await exec(command, ["models"], MODEL_PROBE_TIMEOUT_MS);
+  const models = res.ok ? parseAgyModelsOutput(res.stdout || res.stderr) : [];
+  const installed = Boolean(resolvedPath || res.ok || !/command not found|ENOENT/i.test(res.error ?? ""));
+
+  return {
+    command,
+    ...(resolvedPath ? { resolvedPath } : {}),
+    installed,
+    models,
+    ...(res.ok ? {} : { error: res.error || "执行 agy models 失败" }),
+  };
 }
 
 interface CachedCliCapability {

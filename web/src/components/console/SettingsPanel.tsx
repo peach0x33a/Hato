@@ -168,8 +168,10 @@ export function SettingsPanel({
   }, [initialConfig]);
 
   useEffect(() => {
-    void loadCliProbes(false);
-  }, [loadCliProbes]);
+    if (activeSection === "worker" && cliProbes.length === 0 && !probingClis) {
+      void loadCliProbes(false);
+    }
+  }, [activeSection, cliProbes.length, loadCliProbes, probingClis]);
 
   const tgWhitelistIds = draft.owner.channels.tg.user_ids;
   const tgWhitelistKey = tgWhitelistIds.map((id) => String(id).trim()).filter(Boolean).join(",");
@@ -734,9 +736,7 @@ export function SettingsPanel({
             draft={draft}
             setDraft={setDraft}
             initialLoop={initialConfig.persona?.loop ?? "builtin"}
-            agyProbe={cliProbes.find((p) => p.backend === "antigravity-cli")}
-            onRefreshAgyModels={() => void refreshBackendModels("antigravity-cli")}
-            loadingAgyModels={Boolean(loadingModelsByBackend["antigravity-cli"])}
+            onToast={onToast}
           />
         );
 

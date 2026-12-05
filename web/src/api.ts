@@ -1501,6 +1501,15 @@ export const api = {
     requestJson<{ ok: boolean; backend: string; models: ExternalCliModelOption[] }>(
       `/api/worker/cli-models?backend=${encodeURIComponent(backend)}`,
     ),
+  getPersonaAgyModels: (refresh = false) =>
+    requestJson<{
+      ok: boolean;
+      command: string;
+      resolvedPath?: string;
+      installed: boolean;
+      models: ExternalCliModelOption[];
+      error?: string;
+    }>(`/api/persona/agy/models${refresh ? "?refresh=1" : ""}`),
   getBrowserStatus: () => requestJson<{ ok: boolean; status: BrowserStatus }>("/api/browser/status"),
   browserAction: (payload: {
     action:

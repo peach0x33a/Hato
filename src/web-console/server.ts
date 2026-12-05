@@ -130,8 +130,10 @@ import {
   EXTERNAL_CLI_BACKENDS,
   probeAllExternalClis,
   probeExternalCliModels,
+  probePersonaAgyModels,
   type ExternalCliBackend,
   type ExternalCliProbeEntry,
+  type PersonaAgyModelsProbeResult,
 } from "../worker/cli-probe.js";
 
 function consoleAuthPolicy(cfg: ReturnType<typeof resolveWebConsoleConfig>, boundHost: string) {
@@ -278,6 +280,10 @@ export class WebConsoleServer {
   private readonly parsedBodyCache = new WeakMap<IncomingMessage, unknown>();
   private readonly protectedStreams = new Map<ServerResponse, { req: IncomingMessage; cancel?: () => void }>();
   private readonly chatEventClients = new Set<ServerResponse>();
+  private cachedCliProbes: ExternalCliProbeEntry[] | null = null;
+  private cliProbeInFlight: Promise<ExternalCliProbeEntry[]> | null = null;
+  private cachedPersonaAgyModels: { command: string; result: PersonaAgyModelsProbeResult } | null = null;
+  private personaAgyModelsInFlight: Promise<PersonaAgyModelsProbeResult> | null = null;
   private readonly tgProfileCache = new Map<
     string,
     { expiresAt: number; profile: TelegramUserProfileResult }
@@ -1085,11 +1091,15 @@ export class WebConsoleServer {
           return;
         }
         if (pathname === "/api/worker/cli-probe" && (method === "GET" || method === "POST")) {
-          await this.handleWorkerCliProbe(res);
+          await this.handleWorkerCliProbe(method, parsedUrl, res);
           return;
         }
         if (pathname === "/api/worker/cli-models" && method === "GET") {
           await this.handleWorkerCliModels(parsedUrl, res);
+          return;
+        }
+        if (pathname === "/api/persona/agy/models" && method === "GET") {
+          await this.handlePersonaAgyModels(parsedUrl, res);
           return;
         }
         if (pathname === "/api/memory/overview" && method === "GET") {
@@ -1664,6 +1674,8 @@ export class WebConsoleServer {
       throw new HttpStatusError(400, "Set the Web Console token before saving this authentication or bind configuration.");
     }
     const writeRes = await this.configMutation.writeHatoConfigAndReload(validated, { backup: true });
+    this.cachedCliProbes = null;
+    this.cachedPersonaAgyModels = null;
     sendJson(res, 200, {
       ok: true,
       path: writeRes.path,
@@ -2410,10 +2422,34 @@ export class WebConsoleServer {
     sendJson(res, 200, { ok: true, result });
   }
 
-  private async handleWorkerCliProbe(res: ServerResponse): Promise<void> {
+  private async handleWorkerCliProbe(
+    method: string,
+    parsedUrl: URL,
+    res: ServerResponse,
+  ): Promise<void> {
     const config = this.deps.getConfig();
-    const probeFn = this.deps.probeExternalClis ?? probeAllExternalClis;
-    const probes = await probeFn(config);
+    const forceRefresh = method === "POST" || parsedUrl.searchParams.get("refresh") === "1";
+    let probes: ExternalCliProbeEntry[];
+    if (!forceRefresh && this.cachedCliProbes) {
+      probes = this.cachedCliProbes;
+    } else {
+      const probeFn = this.deps.probeExternalClis ?? probeAllExternalClis;
+      const run =
+        !forceRefresh && this.cliProbeInFlight
+          ? this.cliProbeInFlight
+          : probeFn(config).then((result) => {
+              this.cachedCliProbes = result;
+              return result;
+            });
+      this.cliProbeInFlight = run;
+      try {
+        probes = await run;
+      } finally {
+        if (this.cliProbeInFlight === run) {
+          this.cliProbeInFlight = null;
+        }
+      }
+    }
     const resolved = resolveWorkerExternalCliConfig(config);
     sendJson(res, 200, {
       ok: true,
@@ -2431,7 +2467,44 @@ export class WebConsoleServer {
     }
     const backend = rawBackend as ExternalCliBackend;
     const models = await probeExternalCliModels(backend, this.deps.getConfig());
+    if (this.cachedCliProbes) {
+      this.cachedCliProbes = this.cachedCliProbes.map((p) =>
+        p.backend === backend ? { ...p, models } : p,
+      );
+    }
     sendJson(res, 200, { ok: true, backend, models });
+  }
+
+  private async handlePersonaAgyModels(url: URL, res: ServerResponse): Promise<void> {
+    const config = this.deps.getConfig();
+    const loopCfg = resolvePersonaLoopConfig(config);
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    let result: PersonaAgyModelsProbeResult;
+    if (
+      !forceRefresh &&
+      this.cachedPersonaAgyModels &&
+      this.cachedPersonaAgyModels.command === loopCfg.agy.command
+    ) {
+      result = this.cachedPersonaAgyModels.result;
+    } else {
+      const proxyEnv = this.deps.getProxyRouter?.().getWorkerProxyEnv("llm-calling");
+      const run =
+        !forceRefresh && this.personaAgyModelsInFlight
+          ? this.personaAgyModelsInFlight
+          : probePersonaAgyModels(config, { proxyEnv }).then((probeRes) => {
+              this.cachedPersonaAgyModels = { command: loopCfg.agy.command, result: probeRes };
+              return probeRes;
+            });
+      this.personaAgyModelsInFlight = run;
+      try {
+        result = await run;
+      } finally {
+        if (this.personaAgyModelsInFlight === run) {
+          this.personaAgyModelsInFlight = null;
+        }
+      }
+    }
+    sendJson(res, 200, { ok: true, ...result });
   }
 
   private handleListTickets(res: ServerResponse, parsedUrl?: URL): void {

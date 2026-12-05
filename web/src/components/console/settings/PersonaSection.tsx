@@ -1,6 +1,6 @@
 import { AlertTriangle, Bot, Plus, Terminal, Trash2 } from "lucide-react";
-import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
-import type { ExternalCliProbeEntry, HatoConfig } from "@/api";
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useState } from "react";
+import { api, type ExternalCliModelOption, type HatoConfig } from "@/api";
 import { ConsoleInput, ConsoleSelect } from "@/components/console/ConsolePrimitives";
 import {
   CliModelSelector,
@@ -16,9 +16,11 @@ export interface PersonaSectionProps {
   draft: HatoConfig;
   setDraft: Dispatch<SetStateAction<HatoConfig>>;
   initialLoop: "builtin" | "agy";
-  agyProbe?: ExternalCliProbeEntry;
-  onRefreshAgyModels: () => void;
-  loadingAgyModels: boolean;
+  onToast?: (input: {
+    title: string;
+    description?: string;
+    status?: "info" | "success" | "error";
+  }) => void;
 }
 
 type PersonaAgyConfig = NonNullable<NonNullable<HatoConfig["persona"]>["agy"]>;
@@ -40,13 +42,63 @@ export function PersonaSection({
   draft,
   setDraft,
   initialLoop,
-  agyProbe,
-  onRefreshAgyModels,
-  loadingAgyModels,
+  onToast,
 }: PersonaSectionProps) {
   const loop = draft.persona?.loop ?? "builtin";
   const agy = draft.persona?.agy ?? {};
   const loopChanged = loop !== initialLoop;
+
+  const [agyProbeState, setAgyProbeState] = useState<{
+    loading: boolean;
+    installed: boolean;
+    resolvedPath?: string;
+    models: ExternalCliModelOption[];
+    error?: string;
+  }>({
+    loading: false,
+    installed: true,
+    models: [],
+  });
+
+  const loadPersonaAgyModels = useCallback(
+    async (refresh = false) => {
+      setAgyProbeState((prev) => ({ ...prev, loading: true }));
+      try {
+        const res = await api.getPersonaAgyModels(refresh);
+        setAgyProbeState({
+          loading: false,
+          installed: res.installed,
+          resolvedPath: res.resolvedPath,
+          models: res.models,
+          error: res.error,
+        });
+        if (refresh) {
+          onToast?.({
+            title: "Antigravity 模型列表已刷新",
+            description: `共发现 ${res.models.length} 个可用模型`,
+            status: "success",
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAgyProbeState((prev) => ({ ...prev, loading: false, error: msg }));
+        if (refresh) {
+          onToast?.({
+            title: "刷新 Antigravity 模型失败",
+            description: msg,
+            status: "error",
+          });
+        }
+      }
+    },
+    [onToast],
+  );
+
+  useEffect(() => {
+    if (loop === "agy") {
+      void loadPersonaAgyModels(false);
+    }
+  }, [loop, loadPersonaAgyModels]);
 
   const tgCount = draft.owner.channels.tg.user_ids.length;
   const qqCount = draft.owner.channels.qq.open_ids.length;
@@ -172,22 +224,26 @@ export function PersonaSection({
           title="Antigravity ACP 配置"
           description="配置主对话使用的 agy 二进制路径、模型、数据目录与内置工具权限。"
           actions={
-            agyProbe ? (
-              <AnimatedBadge status={agyProbe.available ? "success" : "warning"}>
-                {agyProbe.available
-                  ? `已就绪${agyProbe.version ? ` v${agyProbe.version}` : ""}`
-                  : agyProbe.installed
-                    ? "已安装但握手异常"
-                    : "未检测到 agy"}
+            agyProbeState.loading && agyProbeState.models.length === 0 ? (
+              <AnimatedBadge status="info" pulse>
+                探测模型中…
               </AnimatedBadge>
-            ) : undefined
+            ) : (
+              <AnimatedBadge status={agyProbeState.installed ? "success" : "warning"}>
+                {agyProbeState.installed
+                  ? agyProbeState.models.length > 0
+                    ? `已就绪 · ${agyProbeState.models.length} 个模型`
+                    : "已检测到 agy"
+                  : "未检测到 agy"}
+              </AnimatedBadge>
+            )
           }
         >
           <SettingsRow
             title="CLI 命令路径 (command)"
             description={
-              agyProbe?.resolvedPath
-                ? `默认使用 agy（当前检测到：${agyProbe.resolvedPath}）；若在 systemd 下找不到，可直接填绝对路径。`
+              agyProbeState.resolvedPath
+                ? `默认使用 agy（当前检测到：${agyProbeState.resolvedPath}）；若在 systemd 下找不到，可直接填绝对路径。`
                 : "默认使用 agy；可填绝对路径（如 /root/.local/bin/agy）。留空则使用默认值 agy。"
             }
           >
@@ -206,13 +262,13 @@ export function PersonaSection({
           >
             <CliModelSelector
               value={agy.model?.trim() ?? ""}
-              models={agyProbe?.models ?? []}
+              models={agyProbeState.models}
               defaultLabel="默认 (gemini-4-hydrogen-low)"
               customPlaceholder="gemini-4-hydrogen-low"
-              loading={loadingAgyModels}
-              refreshDisabled={agyProbe ? !agyProbe.installed : false}
+              loading={agyProbeState.loading}
+              refreshDisabled={!agyProbeState.installed && !agyProbeState.loading}
               refreshAriaLabel="刷新 agy 可用模型列表"
-              onRefresh={onRefreshAgyModels}
+              onRefresh={() => void loadPersonaAgyModels(true)}
               onChange={(next) => patchAgy({ model: next })}
               className="sm:w-64"
             />
