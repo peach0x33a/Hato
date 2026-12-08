@@ -2876,3 +2876,135 @@ test("WebConsoleServer rejects PUT /api/config/thinking on persona slot when per
   assert.equal(personaSlot?.api, "agy-acp");
   assert.equal(personaSlot?.managedBy, "persona_agy");
 });
+
+test("WebConsoleServer filters [NO_REPLY] variants from early_bubbles and assistant_bubbles SSE events", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-web-noreply-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const promptsDir = join(tempDir, "prompts");
+  const envPath = join(tempDir, ".env");
+  const staticDir = join(tempDir, "static");
+  mkdirSync(promptsDir, { recursive: true });
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(promptsDir, "soul.md"), "你是 Hato 测试人设", "utf8");
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><body>OK</body></html>", "utf8");
+
+  const tokenEnvName = "HATO_TEST_WEB_TOKEN_NOREPLY";
+  const secretToken = "console-secret-noreply-123";
+  process.env[tokenEnvName] = secretToken;
+  writeFileSync(envPath, `${tokenEnvName}=${secretToken}\n`, "utf8");
+
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.prompts_dir = promptsDir;
+  cfg.web = {
+    ...cfg.web,
+    console: { enabled: true, host: "127.0.0.1", port: 0, auth_token_env: tokenEnvName },
+  };
+  writeHatoConfig(hatoTomlPath, cfg);
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-persona-1"
+router = "faux-provider/faux-persona-1"
+curator = "faux-provider/faux-persona-1"
+compactor = "faux-provider/faux-persona-1"
+subagent = "faux-provider/faux-persona-1"
+worker = "faux-provider/faux-persona-1"
+hindsight_llm = "faux-provider/faux-persona-1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  const currentConfig = loadHatoConfig(hatoTomlPath);
+  const repo = new HatoRepository(dbHandle.db);
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-persona-1", name: "Faux Persona" }],
+  });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
+  const proxyRouter = new ScopedProxyRouter([]);
+  const actorLock = new ActorLock();
+  const liveTraceTracker = new LiveTraceTracker();
+  const fakeRuntime = {
+    handleUserBatch: async (_batch: unknown, _images: unknown, opts?: { sendBubblesToUser?: (b: string[]) => Promise<void> }) => {
+      await opts?.sendBubblesToUser?.(["`[NO_REPLY]`", "早期正常气泡"]);
+      await opts?.sendBubblesToUser?.(["[NO_REPLY]"]);
+      return {
+        rawText: "",
+        bubbles: ["[NO_REPLY]", "NO_REPLY", "最终正常气泡"],
+        earlyBubbles: ["早期正常气泡"],
+        silent: false,
+        superseded: false,
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        toolCalls: [],
+        latencyMs: 5,
+        ttftMs: 1,
+        cacheHitRate: 0,
+        tps: null,
+      };
+    },
+    refreshTranscriptFromDb: () => {},
+  } as unknown as PersonaRuntime;
+  const fakeCompaction = {
+    markTurnStarted: () => {},
+    checkHighWatermark: async () => false,
+    recordInteraction: () => {},
+  } as unknown as CompactionManager;
+  const fakeBrowserRuntime = {
+    isPendingTakeover: () => false,
+    isBusy: () => false,
+  } as unknown as BrowserRuntime;
+
+  const server = new WebConsoleServer({
+    hatoConfigPath: hatoTomlPath,
+    modelsConfigPath: modelsTomlPath,
+    envPath,
+    staticDir,
+    getConfig: () => currentConfig,
+    getModelRegistry: () => modelRegistry,
+    getProxyRouter: () => proxyRouter,
+    getRepo: () => repo,
+    getPersonaRuntime: () => fakeRuntime,
+    getBrowserRuntime: () => fakeBrowserRuntime,
+    getCompactionManager: () => fakeCompaction,
+    getLiveTraceTracker: () => liveTraceTracker,
+    getActorLock: () => actorLock,
+    getSlashDeps: () => ({} as never),
+    reloadAll: async () => ({ slots: [], proxyCount: 0, changes: [] }),
+  });
+
+  const addr = await server.start();
+  assert.ok(addr);
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  try {
+    const res = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${secretToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    });
+    assert.equal(res.status, 200);
+    const events = parseSseFrames(await res.text());
+    assertCleanChatSse(events);
+    const earlyEvents = events.filter((e) => e.type === "early_bubbles");
+    assert.equal(earlyEvents.length, 1);
+    assert.deepEqual(earlyEvents[0]?.bubbles, ["早期正常气泡"]);
+    const finalEvt = events.find((e) => e.type === "assistant_bubbles");
+    assert.deepEqual(finalEvt?.bubbles, ["最终正常气泡"]);
+  } finally {
+    delete process.env[tokenEnvName];
+    await server.stop();
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

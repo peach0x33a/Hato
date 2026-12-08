@@ -5,6 +5,7 @@ import {
   DEFAULT_BUBBLE_DELIMITER,
   joinPersistedBubbles,
   splitIntoBubbles,
+  stripPersistedBubbleDelimiter,
 } from "../src/persona/bubbles.js";
 
 test("splitIntoBubbles splits explicit [SPLIT] delimiter text up to maxPerTurn", () => {
@@ -182,6 +183,7 @@ test("buildBubbleOutputPromptBlock renders active delimiter examples or single-b
   assert.ok(multiBlock.includes("Active Delimiter: `[SPLIT]`"));
   assert.ok(multiBlock.includes("at most 3 bubbles per turn"));
   assert.ok(multiBlock.includes("深表赞同，围巾就是冬季性价比最高的萌系装备了\n  [SPLIT]\n  尤其把半张脸埋进去只露眼睛那一下"));
+  assert.ok(multiBlock.includes("[NO_REPLY]"));
 
   const customBlock = buildBubbleOutputPromptBlock({
     enabled: true,
@@ -190,6 +192,7 @@ test("buildBubbleOutputPromptBlock renders active delimiter examples or single-b
   });
   assert.ok(customBlock.includes("Active Delimiter: `[BUBBLE]`"));
   assert.ok(!customBlock.includes("at most"));
+  assert.ok(customBlock.includes("[NO_REPLY]"));
 
   const disabledBlock = buildBubbleOutputPromptBlock({
     enabled: false,
@@ -198,6 +201,7 @@ test("buildBubbleOutputPromptBlock renders active delimiter examples or single-b
   });
   assert.ok(disabledBlock.includes("Single-Bubble Mode"));
   assert.ok(disabledBlock.includes("do **NOT** output `[SPLIT]`"));
+  assert.ok(disabledBlock.includes("[NO_REPLY]"));
 
   const singleTurnBlock = buildBubbleOutputPromptBlock({
     enabled: true,
@@ -205,4 +209,25 @@ test("buildBubbleOutputPromptBlock renders active delimiter examples or single-b
     delimiter: "[SPLIT]",
   });
   assert.ok(singleTurnBlock.includes("Single-Bubble Mode"));
+  assert.ok(singleTurnBlock.includes("[NO_REPLY]"));
+});
+
+test("splitIntoBubbles matches bracketed delimiter case-insensitively and stripPersistedBubbleDelimiter cleans delimiters", () => {
+  assert.deepEqual(
+    splitIntoBubbles("第一句\n[split]\n第二句\n[ Split ]\n第三句", {
+      enabled: true,
+      maxPerTurn: 0,
+      delimiter: DEFAULT_BUBBLE_DELIMITER,
+    }),
+    ["第一句", "第二句", "第三句"],
+  );
+
+  assert.equal(
+    stripPersistedBubbleDelimiter("第一句\n\n[SPLIT]\n\n第二句\n[split]\n第三句", "[SPLIT]"),
+    "第一句\n\n第二句\n\n第三句",
+  );
+  assert.equal(
+    stripPersistedBubbleDelimiter("第一句\n\n---\n\n第二句", "---"),
+    "第一句\n\n第二句",
+  );
 });

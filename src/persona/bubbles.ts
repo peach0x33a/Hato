@@ -87,13 +87,27 @@ function buildDelimiterRegex(token: string): RegExp {
   }
   const bracketed = /^\[([^\]]+)\]$/.exec(token);
   if (bracketed) {
-    return new RegExp(`\\[\\s*${escapeRegExp(bracketed[1]!.trim())}\\s*\\]`, "g");
+    return new RegExp(`\\[\\s*${escapeRegExp(bracketed[1]!.trim())}\\s*\\]`, "gi");
   }
   return new RegExp(escapeRegExp(token), "g");
 }
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strip persisted bubble delimiters so replayed assistant turns do not leak `[SPLIT]` back to the model.
+ */
+export function stripPersistedBubbleDelimiter(
+  text: string,
+  delimiter = DEFAULT_BUBBLE_DELIMITER,
+): string {
+  const token = delimiter.trim() || DEFAULT_BUBBLE_DELIMITER;
+  return text
+    .replace(buildDelimiterRegex(token), "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /**
@@ -112,6 +126,9 @@ export function joinPersistedBubbles(
   return bubbles.join(`\n\n${token}\n\n`);
 }
 
+const NO_REPLY_CONTRACT =
+  "- To stay silent on a pure closing, brief acknowledgment, or emoji that needs no reply, output `[NO_REPLY]` alone (never on user questions or background task results).";
+
 /**
  * Render the high-salience output format contract appended at the very end of the
  * static system prompt (after `soul.md`) so Persona reliably uses the active bubble
@@ -123,6 +140,7 @@ export function buildBubbleOutputPromptBlock(options: BubbleSplitOptions): strin
     return [
       "## Output Format — Single-Bubble Mode",
       `- Multi-bubble splitting is **DISABLED**. Reply in one cohesive message and do **NOT** output \`${token}\`.`,
+      NO_REPLY_CONTRACT,
     ].join("\n");
   }
 
@@ -144,5 +162,6 @@ export function buildBubbleOutputPromptBlock(options: BubbleSplitOptions): strin
     `  ${token}`,
     "  尤其把半张脸埋进去只露眼睛那一下，可爱值直接翻倍",
     `- Keep code, commands, configs, tables, lists, or precise technical findings intact in one single bubble (no \`${token}\`).`,
+    NO_REPLY_CONTRACT,
   ].join("\n");
 }

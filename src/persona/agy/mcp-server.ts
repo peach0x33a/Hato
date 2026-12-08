@@ -19,14 +19,15 @@ export const AGY_CORE_TOOL_NAMES = new Set([
   "agy_usage",
 ]);
 
+export type HatoReplyOutcome =
+  | void
+  | { suppressed?: boolean; reason?: string; rejected?: boolean; message?: string };
+
+export type HatoNoReplyOutcome = void | { rejected?: boolean; message?: string };
+
 export interface HatoToolsTurnSink {
-  onReply: (
-    text: string,
-  ) =>
-    | Promise<void | { suppressed?: boolean; reason?: string }>
-    | void
-    | { suppressed?: boolean; reason?: string };
-  onNoReply: (reason?: string) => Promise<void> | void;
+  onReply: (text: string) => Promise<HatoReplyOutcome> | HatoReplyOutcome;
+  onNoReply: (reason?: string) => Promise<HatoNoReplyOutcome> | HatoNoReplyOutcome;
 }
 
 export interface HatoToolsHttpMcpServerOptions {
@@ -229,12 +230,31 @@ export class HatoToolsHttpMcpServer {
               : "[not_sent] This reply was not delivered because the user sent a follow-up message before it was sent. The user did not see it; incorporate the user's latest message before replying.";
           return { content: [{ type: "text", text: msg }] };
         }
+        if (outcome?.rejected) {
+          return {
+            content: [
+              { type: "text", text: outcome.message || "[rejected] Reply was not accepted." },
+            ],
+          };
+        }
         return { content: [{ type: "text", text: "ok" }] };
       }
 
       if (name === "no_reply") {
         const reason = args.reason !== undefined ? String(args.reason) : undefined;
-        await this.turnSink?.onNoReply(reason);
+        const outcome = await this.turnSink?.onNoReply(reason);
+        if (outcome?.rejected) {
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  outcome.message ||
+                  "[rejected] Silence is not allowed for this message. Call reply now.",
+              },
+            ],
+          };
+        }
         return { content: [{ type: "text", text: "ok" }] };
       }
 

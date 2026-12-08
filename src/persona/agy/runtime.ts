@@ -17,7 +17,17 @@ import type { McpClientPool } from "../../mcp/pool.js";
 import type { MemoryRecallItem, MemoryStore } from "../../memory/store.js";
 import type { LiveTraceTracker } from "../../stats/live-trace.js";
 import { logInfo, logWarn, summarizeError } from "../../utils/logger.js";
-import { isNoReplyOutput, type ActiveTurnInterruptOutcome, type PersonaTurnOutput } from "../agent.js";
+import {
+  isNoReplyOutput,
+  shouldAllowSilentNoReply,
+  type ActiveTurnInterruptOutcome,
+  type PersonaTurnOutput,
+} from "../agent.js";
+import {
+  joinPersistedBubbles,
+  splitIntoBubbles,
+  stripPersistedBubbleDelimiter,
+} from "../bubbles.js";
 import { summarizeCompactionWithCurator } from "../compaction-summarizer.js";
 import {
   buildEphemeralContextBlock,
@@ -204,11 +214,17 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.basePersonaPrompt = bundle.basePersonaPrompt;
     this.personalSkills = bundle.personalSkills;
     this.personalSkillsIndexText = bundle.personalSkillsIndexText;
+    const bubblesCfg = this.hatoConfig.gateway.bubbles;
     syncAgyPersonaWorkspace({
       workspaceDir: this.workspaceDir,
       agentsMdContent: renderAgyPersonaAgentsMd({
         basePersonaPrompt: this.basePersonaPrompt,
         personalSkillsIndexText: this.personalSkillsIndexText,
+        bubbles: {
+          enabled: bubblesCfg.enabled,
+          maxPerTurn: bubblesCfg.max_per_turn,
+          delimiter: bubblesCfg.delimiter,
+        },
       }),
     });
   }
@@ -275,6 +291,17 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         this.activeNarrationToolCalls?.push(toolName);
       },
     });
+  }
+
+  private splitAgyReplyText(text: string, alreadySentCount: number): string[] {
+    const bubblesCfg = this.hatoConfig.gateway.bubbles;
+    const maxPerTurn =
+      bubblesCfg.max_per_turn > 0 ? Math.max(1, bubblesCfg.max_per_turn - alreadySentCount) : 0;
+    return splitIntoBubbles(text, {
+      enabled: bubblesCfg.enabled,
+      maxPerTurn,
+      delimiter: bubblesCfg.delimiter,
+    }).filter((part) => part.trim().length > 0 && !isNoReplyOutput(part));
   }
 
   private resetTurnCounters(): void {
@@ -385,7 +412,10 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         body = formatted.text;
       } else if (formatted.role === "hato_persona_turn") {
         label = `你的回复 (${formatted.channel.toUpperCase()})`;
-        body = formatted.text;
+        body = stripPersistedBubbleDelimiter(
+          formatted.text,
+          this.hatoConfig.gateway.bubbles.delimiter,
+        );
       } else if (formatted.role === "hato_executed_event") {
         label = "系统事件";
         body = formatted.text;
@@ -656,6 +686,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       progressNote: "agy acp 处理中",
     });
 
+    const allowSilent = shouldAllowSilentNoReply(batch.combinedText);
+
     this.mcpServer.setTurnSink({
       onReply: async (text) => {
         const trimmed = text.trim();
@@ -666,12 +698,34 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         if (options?.shouldSuppressSend?.()) {
           return { suppressed: true, reason: "superseded_by_new_user_message" };
         }
-        turnState.sentBubbles.push(trimmed);
+        if (isNoReplyOutput(trimmed)) {
+          if (turnState.sentBubbles.length > 0) return;
+          if (!allowSilent) {
+            return {
+              rejected: true,
+              message:
+                "[rejected] The user asked a question or sent a substantive message; silence ([NO_REPLY]) is not allowed. Call `reply` now with an actual response.",
+            };
+          }
+          turnState.noReplyCalled = true;
+          return;
+        }
+        const parts = this.splitAgyReplyText(trimmed, turnState.sentBubbles.length);
+        if (parts.length === 0) return;
+        turnState.sentBubbles.push(...parts);
         if (options?.sendBubblesToUser) {
-          await options.sendBubblesToUser([trimmed]);
+          await options.sendBubblesToUser(parts);
         }
       },
       onNoReply: () => {
+        if (turnState.sentBubbles.length > 0) return;
+        if (!allowSilent) {
+          return {
+            rejected: true,
+            message:
+              "[rejected] The user asked a question or sent a substantive message; staying silent is not allowed. Call `reply` now to respond naturally.",
+          };
+        }
         turnState.noReplyCalled = true;
       },
     });
@@ -707,10 +761,11 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
           !turnState.noReplyCalled
         ) {
           const deniedList = outcome.deniedBuiltinTools;
+          const noReplyHint = allowSilent ? " (or call `no_reply` if no reply is needed)" : "";
           const nudgeText =
             deniedList.length > 0
-              ? `[system_notice] Your built-in tool call (${deniedList.join(", ")}) was denied by the permission policy, and you have not called \`reply\` or \`no_reply\` yet. Do not retry denied built-in tools; use \`self_config\` for Hato settings or \`delegate\` to run commands. Call \`reply\` now to briefly inform the user (or call \`no_reply\` if no reply is needed).`
-              : "[system_notice] You did not call `reply` or `no_reply` in this turn; plain text output is never delivered to the user. Call `reply` now to send your message (or call `no_reply` if no reply is needed).";
+              ? `[system_notice] Your built-in tool call (${deniedList.join(", ")}) was denied by the permission policy, and you have not called \`reply\` or \`no_reply\` yet. Do not retry denied built-in tools; use \`self_config\` for Hato settings or \`delegate\` to run commands. Call \`reply\` now to briefly inform the user${noReplyHint}.`
+              : `[system_notice] You did not call \`reply\` or \`no_reply\` in this turn; plain text output is never delivered to the user. Call \`reply\` now to send your message${noReplyHint}.`;
           logWarn(
             "PERSONA",
             `agy turn ended without reply/no_reply (denied=${deniedList.join(",") || "none"}); sending 1-time compliance nudge`,
@@ -806,14 +861,15 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     }
 
     if (turnState.sentBubbles.length > 0) {
-      const delimiter = this.hatoConfig.gateway.bubbles.enabled
-        ? this.hatoConfig.gateway.bubbles.delimiter
-        : "\n";
+      const persistedContent = joinPersistedBubbles(turnState.sentBubbles, {
+        enabled: this.hatoConfig.gateway.bubbles.enabled,
+        delimiter: this.hatoConfig.gateway.bubbles.delimiter,
+      });
       const savedAssistant = this.repo.appendRawMessage({
         canonicalUserId,
         channel: batch.originChannel,
         role: "assistant",
-        content: turnState.sentBubbles.join(delimiter),
+        content: persistedContent,
         createdAt: Math.max(Date.now(), turnState.lastUserCreatedAt + 1),
       });
       trackBoundedId(this.ownPersistedMsgIds, savedAssistant.id);
@@ -945,13 +1001,20 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         const trimmed = text.trim();
         if (!trimmed) return;
         if (isNoReplyOutput(trimmed)) {
-          noReplyCalled = true;
+          if (sentBubbles.length === 0) {
+            noReplyCalled = true;
+          }
           return;
         }
-        sentBubbles.push(trimmed);
+        const parts = this.splitAgyReplyText(trimmed, sentBubbles.length);
+        if (parts.length > 0) {
+          sentBubbles.push(...parts);
+        }
       },
       onNoReply: () => {
-        noReplyCalled = true;
+        if (sentBubbles.length === 0) {
+          noReplyCalled = true;
+        }
       },
     });
 
@@ -981,14 +1044,15 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         return [];
       }
       if (sentBubbles.length > 0) {
-        const delimiter = this.hatoConfig.gateway.bubbles.enabled
-          ? this.hatoConfig.gateway.bubbles.delimiter
-          : "\n";
+        const persistedContent = joinPersistedBubbles(sentBubbles, {
+          enabled: this.hatoConfig.gateway.bubbles.enabled,
+          delimiter: this.hatoConfig.gateway.bubbles.delimiter,
+        });
         const saved = this.repo.appendRawMessage({
           canonicalUserId: params.canonicalUserId,
           channel: params.channel,
           role: "assistant",
-          content: sentBubbles.join(delimiter),
+          content: persistedContent,
           createdAt: Date.now(),
         });
         trackBoundedId(this.ownPersistedMsgIds, saved.id);

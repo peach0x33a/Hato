@@ -256,6 +256,25 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
     expect(md).toContain("self_config");
     expect(md).toContain("delegate");
     expect(md).toContain("run_command");
+    expect(md).toContain("[SPLIT]");
+    expect(md).toContain("takes precedence");
+    expect(md).toContain("prefer sending one `reply` call");
+
+    const singleBubbleMd = renderAgyPersonaAgentsMd({
+      basePersonaPrompt: "Test persona",
+      personalSkillsIndexText: "",
+      bubbles: { enabled: false, maxPerTurn: 3, delimiter: "[SPLIT]" },
+    });
+    expect(singleBubbleMd).toContain("DISABLED");
+    expect(singleBubbleMd).toContain("do NOT include `[SPLIT]`");
+
+    const customDelimiterMd = renderAgyPersonaAgentsMd({
+      basePersonaPrompt: "Test persona",
+      personalSkillsIndexText: "",
+      bubbles: { enabled: true, maxPerTurn: 4, delimiter: "<BR>" },
+    });
+    expect(customDelimiterMd).toContain("at most 4 bubbles per turn");
+    expect(customDelimiterMd).toContain("<BR>");
   });
 
   test("HatoToolsHttpMcpServer authenticates requests, filters core tools, streams reply, and bridges AgentTool", async () => {
@@ -514,12 +533,66 @@ rl.on("line", async (line) => {
       return;
     }
 
-    if (text.includes("REPLY_LITERAL_NO_REPLY")) {
+    if (text.includes("REPLY_LITERAL_NO_REPLY") || text.includes("SILENT_ACK")) {
       await mcpClient!.callTool({ name: "reply", arguments: { text: "[NO_REPLY]" } });
       send({
         jsonrpc: "2.0",
         id: msg.id,
         result: { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 4, cachedReadTokens: 20, totalTokens: 74 } },
+      });
+      return;
+    }
+
+    if (text.includes("SINGLE_REPLY_SPLIT")) {
+      await mcpClient!.callTool({
+        name: "reply",
+        arguments: { text: "第一句\\n[SPLIT]\\n第二句\\n[split]\\n第三句" },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 60, outputTokens: 12, totalTokens: 72 } },
+      });
+      return;
+    }
+
+    if (text.includes("NARRATE_SPLIT_BUBBLES")) {
+      await mcpClient!.callTool({
+        name: "reply",
+        arguments: { text: "通知一\\n[SPLIT]\\n通知二" },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 60, outputTokens: 12, totalTokens: 72 } },
+      });
+      return;
+    }
+
+    if (text.includes("工作进度如何？")) {
+      const noReplyRes: any = await mcpClient!.callTool({ name: "no_reply", arguments: { reason: "test_reject" } });
+      const resText = noReplyRes?.content?.[0]?.text ?? "";
+      if (resText.startsWith("[rejected]")) {
+        await mcpClient!.callTool({ name: "reply", arguments: { text: "进度正常" } });
+      }
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 60, outputTokens: 12, totalTokens: 72 } },
+      });
+      return;
+    }
+
+    if (text.includes("现在几点了？")) {
+      const noReplyRes: any = await mcpClient!.callTool({ name: "reply", arguments: { text: "[NO_REPLY]" } });
+      const resText = noReplyRes?.content?.[0]?.text ?? "";
+      if (resText.startsWith("[rejected]")) {
+        await mcpClient!.callTool({ name: "reply", arguments: { text: "已经收到你的问题啦" } });
+      }
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 60, outputTokens: 12, totalTokens: 72 } },
       });
       return;
     }
@@ -1209,6 +1282,120 @@ hindsight_llm = "faux-provider/faux-persona-1"
       expect(latestTrace?.userPreview).toContain("[narration]");
     } finally {
       console.warn = origWarn;
+      await close();
+    }
+  });
+
+  test("splits [SPLIT]/[split] in single AGY reply, respects bubbles.enabled=false, enforces NO_REPLY guards, and strips delimiters in external replay", async () => {
+    const { runtime, repo, seenPromptsPath, setConfig, close } = makeRuntime(0);
+    const defaultCfg = createDefaultHatoConfig();
+    try {
+      // 0. External persisted assistant turn with [SPLIT] should be stripped before external context replay
+      repo.appendRawMessage({
+        canonicalUserId: "owner",
+        channel: "qq",
+        role: "assistant",
+        content: "早安呀\n\n[SPLIT]\n\n记得吃早饭",
+        createdAt: Date.now() - 5_000,
+      });
+      runtime.refreshTranscriptFromDb();
+
+      // 1. Single reply call containing [SPLIT] & [split] streams 3 separate bubbles and persists via joinPersistedBubbles
+      const streamedSplit: string[] = [];
+      const splitOut = await runtime.handleUserBatch(makeBatch("SINGLE_REPLY_SPLIT", "m-sp-1"), [], {
+        sendBubblesToUser: async (b) => {
+          streamedSplit.push(...b);
+        },
+      });
+      expect(splitOut.silent).toBe(false);
+      expect(streamedSplit).toEqual(["第一句", "第二句", "第三句"]);
+      const savedRows = repo.getHotMessages("owner", 0);
+      const splitRow = savedRows[savedRows.length - 1];
+      expect(splitRow?.role).toBe("assistant");
+      expect(splitRow?.content).toBe("第一句\n\n[SPLIT]\n\n第二句\n\n[SPLIT]\n\n第三句");
+
+      const prompts: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      const firstPrompt = prompts[0] ?? "";
+      expect(firstPrompt).toContain("<external_context_updates>");
+      expect(firstPrompt).toContain("早安呀");
+      expect(firstPrompt).toContain("记得吃早饭");
+      const extStart = firstPrompt.indexOf("<external_context_updates>");
+      const extEnd = firstPrompt.indexOf("</external_context_updates>");
+      expect(firstPrompt.slice(extStart, extEnd)).not.toContain("[SPLIT]");
+
+      // 2. When gateway.bubbles.enabled = false, [SPLIT] is stripped and joined as one bubble
+      setConfig({
+        ...defaultCfg,
+        persona: {
+          loop: "agy",
+          agy: { command: "bun", model: "gemini-4-hydrogen-low", steer_debounce_ms: 0 },
+        },
+        gateway: {
+          ...defaultCfg.gateway,
+          bubbles: { ...defaultCfg.gateway.bubbles, enabled: false },
+        },
+      });
+      const streamedDisabled: string[] = [];
+      await runtime.handleUserBatch(makeBatch("SINGLE_REPLY_SPLIT", "m-sp-2"), [], {
+        sendBubblesToUser: async (b) => {
+          streamedDisabled.push(...b);
+        },
+      });
+      expect(streamedDisabled).toEqual(["第一句\n\n第二句\n\n第三句"]);
+
+      // Restore bubbles.enabled = true for subsequent assertions
+      setConfig({
+        ...defaultCfg,
+        persona: {
+          loop: "agy",
+          agy: { command: "bun", model: "gemini-4-hydrogen-low", steer_debounce_ms: 0 },
+        },
+      });
+
+      // 3. reply("[NO_REPLY]") on short closing -> silent turn, nothing streamed, nothing persisted
+      const streamedSilent: string[] = [];
+      const countBeforeSilent = repo.getHotMessages("owner", 0).length;
+      const silentOut = await runtime.handleUserBatch(makeBatch("SILENT_ACK", "m-sp-3"), [], {
+        sendBubblesToUser: async (b) => {
+          streamedSilent.push(...b);
+        },
+      });
+      expect(streamedSilent).toEqual([]);
+      expect(silentOut.silent).toBe(true);
+      expect(repo.getHotMessages("owner", 0).length).toBe(countBeforeSilent + 1); // only user msg
+
+      // 4. Question message calling no_reply -> MCP rejects and agent sends actual reply
+      const streamedQ1: string[] = [];
+      const q1Out = await runtime.handleUserBatch(makeBatch("工作进度如何？", "m-sp-4"), [], {
+        sendBubblesToUser: async (b) => {
+          streamedQ1.push(...b);
+        },
+      });
+      expect(q1Out.silent).toBe(false);
+      expect(streamedQ1).toEqual(["进度正常"]);
+
+      // 5. Question message calling reply("[NO_REPLY]") -> MCP rejects and agent sends actual reply
+      const streamedQ2: string[] = [];
+      const q2Out = await runtime.handleUserBatch(makeBatch("现在几点了？", "m-sp-5"), [], {
+        sendBubblesToUser: async (b) => {
+          streamedQ2.push(...b);
+        },
+      });
+      expect(q2Out.silent).toBe(false);
+      expect(streamedQ2).toEqual(["已经收到你的问题啦"]);
+
+      // 6. narrateBackgroundEvent splits [SPLIT] in single reply call and persists via joinPersistedBubbles
+      const narrSplitOut = await runtime.narrateBackgroundEvent({
+        canonicalUserId: "owner",
+        channel: "qq",
+        eventSummary: "后台分裂测试",
+        promptInstruction: "NARRATE_SPLIT_BUBBLES",
+        persistEvent: false,
+      });
+      expect(narrSplitOut).toEqual(["通知一", "通知二"]);
+      const narrRows = repo.getHotMessages("owner", 0);
+      expect(narrRows[narrRows.length - 1]?.content).toBe("通知一\n\n[SPLIT]\n\n通知二");
+    } finally {
       await close();
     }
   });

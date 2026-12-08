@@ -22,6 +22,7 @@ import type { CompactionManager } from "../memory/compaction.js";
 import type { MemoryCurator } from "../memory/curator.js";
 import type { MemoryStore } from "../memory/store.js";
 import type { NotebookService } from "../notebook/service.js";
+import { isNoReplyOutput } from "../persona/agent.js";
 import { splitIntoBubbles } from "../persona/bubbles.js";
 import type { IPersonaRuntime } from "../persona/runtime-interface.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
@@ -345,8 +346,9 @@ export class WebConsoleServer {
                 safeEmit({ type: "photo", dataUrl, caption });
               },
               sendBubblesToUser: async (earlyBubbles) => {
-                if (earlyBubbles.length === 0 || this.stopped) return;
-                for (const bubble of earlyBubbles) {
+                const safeEarly = earlyBubbles.filter((b) => b.trim() && !isNoReplyOutput(b));
+                if (safeEarly.length === 0 || this.stopped) return;
+                for (const bubble of safeEarly) {
                   console.log(
                     formatGatewayMessageLog({
                       direction: "outbound",
@@ -357,7 +359,7 @@ export class WebConsoleServer {
                     }),
                   );
                 }
-                safeEmit({ type: "early_bubbles", bubbles: earlyBubbles });
+                safeEmit({ type: "early_bubbles", bubbles: safeEarly });
               },
               onRetryNotice: async (noticeText) => {
                 safeEmit({ type: "early_bubbles", bubbles: [noticeText] });
@@ -374,7 +376,8 @@ export class WebConsoleServer {
               turnEntry.status = "completed";
             }
 
-            for (const bubble of output.bubbles) {
+            const safeBubbles = output.bubbles.filter((b) => b.trim() && !isNoReplyOutput(b));
+            for (const bubble of safeBubbles) {
               console.log(
                 formatGatewayMessageLog({
                   direction: "outbound",
@@ -388,7 +391,7 @@ export class WebConsoleServer {
 
             safeEmit({
               type: "assistant_bubbles",
-              bubbles: output.bubbles,
+              bubbles: safeBubbles,
               telemetry: {
                 latencyMs: output.latencyMs,
                 ttftMs: output.ttftMs,

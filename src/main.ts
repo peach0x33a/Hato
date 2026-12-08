@@ -70,7 +70,7 @@ import { McpClientPool } from "./mcp/pool.js";
 import { CompactionManager } from "./memory/compaction.js";
 import { MemoryCurator } from "./memory/curator.js";
 import { MemoryStoreFactory } from "./memory/factory.js";
-import { PersonaRuntime } from "./persona/agent.js";
+import { isNoReplyOutput, PersonaRuntime } from "./persona/agent.js";
 import { AgyPersonaRuntime } from "./persona/agy/runtime.js";
 import type { IPersonaRuntime } from "./persona/runtime-interface.js";
 import { createPersonaToolHost } from "./persona/tool-host-factory.js";
@@ -1144,7 +1144,7 @@ async function main(): Promise<void> {
       if (bubbles.length === 0) {
         return "failed";
       }
-      const nonEmpty = bubbles.filter((b) => b.trim() && b.trim() !== "[NO_REPLY]");
+      const nonEmpty = bubbles.filter((b) => b.trim() && !isNoReplyOutput(b));
       if (nonEmpty.length === 0) {
         return "no_reply";
       }
