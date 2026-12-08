@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   AGENT_METHODS,
@@ -14,6 +14,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import { resolveSystemHomeDir } from "../../config/paths.js";
 import { logWarn, summarizeError } from "../../utils/logger.js";
+import { isSensitiveFilePath } from "../../utils/sensitive-path.js";
 
 const SAFE_ENV_KEYS = [
   "PATH",
@@ -147,32 +148,6 @@ const READONLY_TOOL_NAME_RE =
 
 const READONLY_TOOL_TITLE_RE = /^(?:read|view|list|search|find)\s+/i;
 
-function isSensitiveBasename(name: string): boolean {
-  const lower = name.toLowerCase();
-  if (lower === ".env" || lower.startsWith(".env.")) return true;
-  if (
-    lower.endsWith(".db") ||
-    lower.endsWith(".db-wal") ||
-    lower.endsWith(".db-shm") ||
-    lower.endsWith(".sqlite") ||
-    lower.endsWith(".sqlite3")
-  ) {
-    return true;
-  }
-  if (lower === "hato.toml" || lower === "models.toml" || lower === "antigravity-oauth-token") {
-    return true;
-  }
-  if (
-    lower === "id_rsa" ||
-    lower.startsWith("id_rsa.") ||
-    lower === "id_ed25519" ||
-    lower.startsWith("id_ed25519.")
-  ) {
-    return true;
-  }
-  return false;
-}
-
 function resolveForContainment(targetPath: string, baseDir: string): string {
   const abs = resolve(baseDir, targetPath);
   if (existsSync(abs)) {
@@ -292,7 +267,7 @@ export function evaluateAcpPermissionRequest(params: {
 
   for (const rawPath of targetPaths) {
     const resolvedTarget = resolveForContainment(rawPath, workspaceDir);
-    if (isSensitiveBasename(basename(resolvedTarget))) {
+    if (isSensitiveFilePath(resolvedTarget)) {
       return { allowed: false, reason: "builtin_denied", toolLabel };
     }
     const inAnyRoot = resolvedRoots.some((root) => isWithinAllowedRoot(resolvedTarget, root));
@@ -401,6 +376,8 @@ export class PersonaAcpSession {
   private allowBuiltinTools: boolean;
   private allowedReadonlyPaths: string[];
   private customEnv: Record<string, string>;
+  private lastConfigOptions: SessionConfigOption[] | null = null;
+  private prefsDirty = false;
 
   constructor(private readonly options: PersonaAcpSessionOptions) {
     this.persistedSessionId = options.initialSessionId ?? null;
@@ -418,8 +395,14 @@ export class PersonaAcpSession {
     allowedReadonlyPaths?: string[];
     customEnv?: Record<string, string>;
   }): void {
-    if (next.model !== undefined) this.model = next.model;
-    if ("effort" in next) this.effort = next.effort;
+    if (next.model !== undefined) {
+      if (next.model !== this.model) this.prefsDirty = true;
+      this.model = next.model;
+    }
+    if ("effort" in next) {
+      if (next.effort !== this.effort) this.prefsDirty = true;
+      this.effort = next.effort;
+    }
     if (next.allowBuiltinTools !== undefined) this.allowBuiltinTools = next.allowBuiltinTools;
     if (next.allowedReadonlyPaths !== undefined) {
       this.allowedReadonlyPaths = [...next.allowedReadonlyPaths];
@@ -553,8 +536,11 @@ export class PersonaAcpSession {
     configOptions: SessionConfigOption[] | undefined,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (configOptions) {
+      this.lastConfigOptions = configOptions;
+    }
     if (!this.connection) return;
-    const opts = configOptions ?? [];
+    const opts = configOptions ?? this.lastConfigOptions ?? [];
     if (this.model) {
       const modelOpt = opts.find(
         (o) => o.category === "model" || o.id.toLowerCase().includes("model"),
@@ -592,6 +578,20 @@ export class PersonaAcpSession {
         }
       }
     }
+    this.prefsDirty = false;
+  }
+
+  /**
+   * Sync updated model/effort onto an already-active idle ACP session.
+   */
+  async syncActiveSessionPreferences(signal?: AbortSignal): Promise<void> {
+    if (!this.prefsDirty || !this.activeSessionId || !this.isAlive || this.inFlightCount > 0) {
+      return;
+    }
+    if (!this.lastConfigOptions || this.lastConfigOptions.length === 0) {
+      return;
+    }
+    await this.applySessionPreferences(this.activeSessionId, this.lastConfigOptions, signal);
   }
 
   async ensureSession(mcpServers: McpServer[], signal?: AbortSignal): Promise<string> {
@@ -626,6 +626,9 @@ export class PersonaAcpSession {
     }
 
     if (this.activeSessionId) {
+      if (this.prefsDirty && this.lastConfigOptions && this.lastConfigOptions.length > 0) {
+        await this.applySessionPreferences(this.activeSessionId, this.lastConfigOptions, signal);
+      }
       return this.activeSessionId;
     }
 
@@ -771,6 +774,8 @@ export class PersonaAcpSession {
   resetSession(): void {
     this.activeSessionId = null;
     this.persistedSessionId = null;
+    this.lastConfigOptions = null;
+    this.prefsDirty = false;
   }
 
   async close(): Promise<void> {
@@ -780,6 +785,8 @@ export class PersonaAcpSession {
     this.connection = null;
     this.initialized = false;
     this.activeSessionId = null;
+    this.lastConfigOptions = null;
+    this.prefsDirty = false;
 
     if (conn) {
       try {

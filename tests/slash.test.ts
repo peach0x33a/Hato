@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { buildTelegramBotCommands, tryHandleSlashCommand } from "../src/commands/slash.js";
+import { AGY_PERSONA_SLOT_ERROR, isAgyPersonaActive, resolveEffectiveSlotViews } from "../src/config/effective-slots.js";
+import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
+import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { TelegramAdapter } from "../src/gateway/tg.js";
@@ -182,5 +188,66 @@ test("buildTelegramBotCommands and TelegramAdapter.syncBotCommands dynamically r
     );
   } finally {
     await new Promise<void>((resolveClose) => mockTgServer.close(() => resolveClose()));
+  }
+});
+
+test("/model list reflects AGY effective persona slot and /model set persona rejects mutation cleanly", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-slash-agy-"));
+  const hatoPath = join(tempDir, "hato.toml");
+  const modelsPath = join(tempDir, "models.toml");
+  const handle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(handle.db);
+    const cfg = createDefaultHatoConfig();
+    cfg.persona = { loop: "agy", agy: { command: "agy", model: "gemini-4-hydrogen-low" } };
+    writeHatoConfig(hatoPath, cfg, { backup: false });
+    writeFileSync(
+      modelsPath,
+      `[slots]
+persona = "p/minimax"
+router = "p/minimax"
+curator = "p/minimax"
+worker = "p/minimax"
+hindsight_llm = "p/minimax"
+[providers.p]
+api = "openai-completions"
+base_url = "https://example.com/v1"
+[[providers.p.models]]
+id = "minimax"
+name = "minimax"
+`,
+      "utf8",
+    );
+    const registry = new ModelRegistry(modelsPath, repo);
+    const deps = {
+      repo,
+      listModelSlots: () =>
+        resolveEffectiveSlotViews(cfg, registry).map((s) => ({
+          slot: s.slot,
+          target: s.target,
+          api: s.api,
+          baseUrl: s.baseUrl,
+        })),
+      listAvailableModels: () => registry.listTargets(),
+      setModelSlot: (slot: string, target: string) => {
+        if (slot === "persona" && isAgyPersonaActive(cfg)) {
+          throw new Error(AGY_PERSONA_SLOT_ERROR);
+        }
+        const updated = registry.setSlotOverride(slot, target);
+        return { slot: updated.slot, target: updated.target, api: String(updated.model.api), baseUrl: updated.model.baseUrl };
+      },
+      reloadAll: async () => ({ slots: [], proxyCount: 0 }),
+      forceCompact: async () => false,
+    };
+
+    const listOut = await tryHandleSlashCommand("owner", "/model list", deps);
+    assert.ok(listOut?.includes("persona: agy/gemini-4-hydrogen-low [agy-acp]"));
+    assert.equal(listOut?.includes("persona: p/minimax"), false);
+
+    const setOut = await tryHandleSlashCommand("owner", "/model set persona p/minimax", deps);
+    assert.ok(setOut?.includes(AGY_PERSONA_SLOT_ERROR));
+  } finally {
+    handle.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

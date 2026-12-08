@@ -117,7 +117,10 @@ export class TurnOrchestrator {
 
           const routedToTicket = await this.deps.ticketCoordinator
             .tryRouteInboundToTicket(mergedBatch)
-            .catch(() => ({ handledByTicket: false as const }));
+            .catch((err) => {
+              logWarn("TICKET", `failed to route inbound to ticket: ${summarizeError(err)}`);
+              return { handledByTicket: false as const };
+            });
           if (routedToTicket.handledByTicket) {
             this.deps.getPersonaRuntime().refreshTranscriptFromDb();
             return;

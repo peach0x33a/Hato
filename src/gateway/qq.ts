@@ -6,7 +6,12 @@ import { resolveGatewayRetryConfig, type HatoConfig } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import { logError, logInfo, logWarn, summarizeError } from "../utils/logger.js";
 import { retryWithBackoff } from "../utils/retry.js";
-import { convertBufferToModelImage, detectMediaMimeType, saveInboundMediaBuffer } from "./media.js";
+import {
+  convertBufferToModelImage,
+  detectMediaMimeType,
+  saveInboundMediaBuffer,
+  saveInboundMediaStream,
+} from "./media.js";
 import { formatGatewayMessageLog } from "./msg-log.js";
 import {
   QQ_INTENT_GROUP_AND_C2C,
@@ -101,7 +106,8 @@ interface QqC2CMessageEvent {
   attachments?: QqC2CAttachment[];
 }
 
-const MAX_INBOUND_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_INBOUND_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_MODEL_IMAGE_BYTES = 20 * 1024 * 1024;
 
 function inferExtensionFromContentType(mime?: string, filename?: string): string {
   if (filename && /\.[A-Za-z0-9]{1,8}$/.test(filename)) {
@@ -808,8 +814,14 @@ export class QqAdapter implements ChannelAdapter {
         mimeType: att.content_type,
       };
       attachments.push(item);
-      if (!att.url) continue;
+      if (!att.url) {
+        item.summary = "QQ 网关未提供附件下载链接，未能保存本地副本";
+        continue;
+      }
       if (typeof att.size === "number" && att.size > MAX_INBOUND_FILE_BYTES) {
+        const sizeMb = (att.size / (1024 * 1024)).toFixed(1);
+        const limitMb = Math.round(MAX_INBOUND_FILE_BYTES / (1024 * 1024));
+        item.summary = `附件过大 (${sizeMb}MB，超过 ${limitMb}MB 限制，未能保存本地副本)`;
         logWarn("QQ", `skipped oversized inbound attachment ${att.filename ?? ""} (${att.size} bytes)`);
         continue;
       }
@@ -817,42 +829,58 @@ export class QqAdapter implements ChannelAdapter {
       try {
         const parsedAttUrl = new URL(att.url);
         if (parsedAttUrl.protocol !== "https:" && parsedAttUrl.protocol !== "http:") {
+          item.summary = `附件下载链接协议不受支持 (${parsedAttUrl.protocol})，未能保存本地副本`;
           logWarn("QQ", `skipped attachment with unsupported URL scheme: ${parsedAttUrl.protocol}`);
           continue;
         }
-        const buf = await this.proxyRouter.runWithScope("gateway.qq", async () => {
-          const resp = await fetch(parsedAttUrl.toString(), { signal: AbortSignal.timeout(25_000) });
+        const dataDir = dirname(this.config.paths.sqlite);
+        const filenameHint = inferExtensionFromContentType(att.content_type, att.filename);
+        const saved = await this.proxyRouter.runWithScope("gateway.qq", async () => {
+          const resp = await fetch(parsedAttUrl.toString(), { signal: AbortSignal.timeout(60_000) });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const contentLen = Number(resp.headers.get("content-length") ?? "");
           if (Number.isFinite(contentLen) && contentLen > MAX_INBOUND_FILE_BYTES) {
             throw new Error(`attachment exceeds ${MAX_INBOUND_FILE_BYTES} bytes limit`);
           }
+          if (resp.body) {
+            return saveInboundMediaStream({
+              dataDir,
+              stream: resp.body as ReadableStream<Uint8Array>,
+              maxBytes: MAX_INBOUND_FILE_BYTES,
+              extOrFilename: filenameHint,
+            });
+          }
           const data = Buffer.from(await resp.arrayBuffer());
           if (data.byteLength > MAX_INBOUND_FILE_BYTES) {
             throw new Error(`attachment exceeds ${MAX_INBOUND_FILE_BYTES} bytes limit`);
           }
-          return data;
+          const filePath = saveInboundMediaBuffer(dataDir, data, filenameHint);
+          return {
+            filePath,
+            byteLength: data.byteLength,
+            headBytes: data.subarray(0, 64),
+          };
         });
 
-        const dataDir = dirname(this.config.paths.sqlite);
-        const filenameHint = inferExtensionFromContentType(att.content_type, att.filename);
-        item.localPath = saveInboundMediaBuffer(dataDir, buf, filenameHint);
+        item.localPath = saved.filePath;
 
-        const detectedMime = detectMediaMimeType(buf, filenameHint);
+        const detectedMime = detectMediaMimeType(saved.headBytes, filenameHint);
         const isImage = isImageByMeta || Boolean(detectedMime?.startsWith("image/"));
         if (isImage) {
           item.kind = "image";
           if (detectedMime) {
             item.mimeType = detectedMime;
           }
-          const converted = await convertBufferToModelImage({
-            buffer: buf,
-            filePath: filenameHint,
-          });
-          if (converted) {
-            images.push(converted);
+          if (saved.byteLength <= MAX_MODEL_IMAGE_BYTES) {
+            const converted = await convertBufferToModelImage({
+              buffer: readFileSync(saved.filePath),
+              filePath: filenameHint,
+            });
+            if (converted) {
+              images.push(converted);
+            }
           }
-        } else if (buf.length <= 512 * 1024) {
+        } else if (saved.byteLength <= 512 * 1024) {
           const lowerMime = (att.content_type ?? "").toLowerCase();
           const lowerName = (att.filename ?? "").toLowerCase();
           if (
@@ -862,16 +890,18 @@ export class QqAdapter implements ChannelAdapter {
             lowerName.endsWith(".xml") ||
             lowerName.includes("multimsg")
           ) {
-            const parsedAtt = parseQqForwardPayload(buf.toString("utf8"));
+            const parsedAtt = parseQqForwardPayload(readFileSync(saved.filePath, "utf8"));
             if (parsedAtt) {
               forwardNotes.push(parsedAtt);
             }
           }
         }
       } catch (err) {
+        const errSummary = summarizeError(err);
+        item.summary = `附件下载失败（${errSummary}，未能保存本地副本）`;
         logWarn(
           "QQ",
-          `failed to download inbound ${isImageByMeta ? "image" : "file"} ${att.filename ?? ""}: ${summarizeError(err)}`,
+          `failed to download inbound ${isImageByMeta ? "image" : "file"} ${att.filename ?? ""}: ${errSummary}`,
         );
       }
     }

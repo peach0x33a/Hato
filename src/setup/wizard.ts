@@ -8,10 +8,12 @@ import {
   resolveHindsightConfig,
   resolveMemoryEchoConfig,
   resolveMemoryProvider,
+  resolvePersonaLoopConfig,
   resolveTavilySearchConfig,
   resolveWebConsoleConfig,
   type HatoConfig,
 } from "../config/app.js";
+import { isAgyPersonaActive } from "../config/effective-slots.js";
 import {
   loadModelsFileConfig,
   ModelRegistry,
@@ -27,6 +29,7 @@ import {
   probeTavilySearch,
   probeTelegramGateway,
 } from "./probe.js";
+import { probePersonaAgyModels } from "../worker/cli-probe.js";
 import {
   buildQuickProxyRules,
   buildQuickSlots,
@@ -164,22 +167,44 @@ async function runConnectivityChecks(paths: SetupPaths): Promise<void> {
     reportLines.push("- QQ Bot: 未启用，跳过");
   }
 
-  const personaSlot = modelRegistry.resolveSlot("persona");
-  spin.start(`正在通过 Scoped Proxy 探测主模型 ${personaSlot.target} (${personaSlot.model.api})...`);
-  const llmRes = await probeModelSlot({
-    slot: "persona",
-    modelRegistry,
-    proxyRouter,
-    envOverrides: envMap,
-  });
-  spin.stop(llmRes.ok ? "主模型连通性探测完成" : "主模型探测未通过");
-  const llmProxyTag =
-    llmRes.proxy.mode === "proxy" ? `proxy(${llmRes.proxy.url})` : `direct(${llmRes.proxy.matchedScope ?? "default"})`;
-  reportLines.push(
-    llmRes.ok
-      ? `✓ Persona (${llmRes.target}): "${llmRes.replyPreview}" (${llmRes.latencyMs}ms · in=${llmRes.inputTokens ?? 0}, out=${llmRes.outputTokens ?? 0} · ${llmProxyTag})`
-      : `✗ Persona (${llmRes.target}): ${llmRes.error} (${llmProxyTag})`,
-  );
+  if (isAgyPersonaActive(hatoConfig)) {
+    const loopCfg = resolvePersonaLoopConfig(hatoConfig);
+    spin.start(`正在探测主对话引擎 AGY ACP (${loopCfg.agy.model})...`);
+    const startedAt = Date.now();
+    const agyRes = await probePersonaAgyModels(hatoConfig, {
+      proxyEnv: proxyRouter.getWorkerProxyEnv("llm-calling"),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const ok = agyRes.installed && !agyRes.error;
+    spin.stop(ok ? "AGY 主对话探测完成" : "AGY 主对话探测未通过");
+    const llmProxy = proxyRouter.resolveScope("llm-calling");
+    const llmProxyTag =
+      llmProxy.mode === "proxy"
+        ? `proxy(${llmProxy.url})`
+        : `direct(${llmProxy.matchedScope ?? "default"})`;
+    reportLines.push(
+      ok
+        ? `✓ Persona (agy/${loopCfg.agy.model}): ACP CLI 就绪 (models=${agyRes.models.length}) (${latencyMs}ms · ${llmProxyTag})`
+        : `✗ Persona (agy/${loopCfg.agy.model}): ${agyRes.error ?? `未检测到 ${agyRes.command}`} (${llmProxyTag})`,
+    );
+  } else {
+    const personaSlot = modelRegistry.resolveSlot("persona");
+    spin.start(`正在通过 Scoped Proxy 探测主模型 ${personaSlot.target} (${personaSlot.model.api})...`);
+    const llmRes = await probeModelSlot({
+      slot: "persona",
+      modelRegistry,
+      proxyRouter,
+      envOverrides: envMap,
+    });
+    spin.stop(llmRes.ok ? "主模型连通性探测完成" : "主模型探测未通过");
+    const llmProxyTag =
+      llmRes.proxy.mode === "proxy" ? `proxy(${llmRes.proxy.url})` : `direct(${llmRes.proxy.matchedScope ?? "default"})`;
+    reportLines.push(
+      llmRes.ok
+        ? `✓ Persona (${llmRes.target}): "${llmRes.replyPreview}" (${llmRes.latencyMs}ms · in=${llmRes.inputTokens ?? 0}, out=${llmRes.outputTokens ?? 0} · ${llmProxyTag})`
+        : `✗ Persona (${llmRes.target}): ${llmRes.error} (${llmProxyTag})`,
+    );
+  }
 
   const searchCfg = resolveTavilySearchConfig(hatoConfig);
   const tavilyApiKey =

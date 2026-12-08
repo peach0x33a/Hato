@@ -1,7 +1,8 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { BrowserRuntime, SendPhotoToUserFn } from "../browser/runtime.js";
-import { resolveWebToolLimitsConfig, type HatoConfig } from "../config/app.js";
+import { resolvePersonaLoopConfig, resolveWebToolLimitsConfig, type HatoConfig } from "../config/app.js";
+import { AGY_PERSONA_SLOT_ERROR, isAgyPersonaActive } from "../config/effective-slots.js";
 import type { ModelRegistry } from "../config/models.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
@@ -418,6 +419,18 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
     },
     onSetThinkingLevel: (input) => {
       const targetSlot = input.slot ?? "persona";
+      const hatoCfg = deps.getHatoConfig();
+      if (targetSlot === "persona" && isAgyPersonaActive(hatoCfg)) {
+        return {
+          ok: false,
+          slot: "persona",
+          requested: input.level,
+          effective: resolvePersonaLoopConfig(hatoCfg).agy.effort ?? "default",
+          scope: "persist",
+          reasoningSupported: false,
+          error: AGY_PERSONA_SLOT_ERROR,
+        };
+      }
       const requestedScope = input.scope ?? "turn";
       const scope: "persist" | "turn" =
         requestedScope === "turn" && targetSlot === "persona" ? "turn" : "persist";

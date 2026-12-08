@@ -63,7 +63,10 @@ function assertCleanChatSse(events: Array<Record<string, unknown>>): void {
 
 let consoleFixtureCount = 0;
 
-async function startConsoleFixture(t: TestContext, options: { host?: string; missingToken?: boolean; anonymous?: boolean } = {}) {
+async function startConsoleFixture(
+  t: TestContext,
+  options: { host?: string; missingToken?: boolean; anonymous?: boolean; personaAgy?: boolean } = {},
+) {
   const faux = fauxProvider({
     api: "hato-faux-api",
     provider: "faux-provider",
@@ -96,6 +99,16 @@ async function startConsoleFixture(t: TestContext, options: { host?: string; mis
   const cfg = createDefaultHatoConfig();
   cfg.paths.prompts_dir = promptsDir;
   cfg.gateway.telegram.bot_token_env = tgTokenEnv;
+  if (options.personaAgy) {
+    cfg.persona = {
+      loop: "agy",
+      agy: {
+        command: "agy",
+        model: "gemini-4-hydrogen-low",
+        effort: "high",
+      },
+    };
+  }
   cfg.web = {
     ...cfg.web,
     console: {
@@ -2833,4 +2846,33 @@ hindsight_llm = "faux-recall/p1"
     }
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("WebConsoleServer rejects PUT /api/config/thinking on persona slot when persona.loop='agy' and returns effective slot", async (t) => {
+  const { baseUrl, authHeaders } = await startConsoleFixture(t, { personaAgy: true });
+
+  const rejectRes = await fetch(`${baseUrl}/api/config/thinking`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ slot: "persona", level: "low" }),
+  });
+  assert.equal(rejectRes.status, 400);
+  const rejectBody = (await rejectRes.json()) as { ok: boolean; error: string };
+  assert.equal(rejectBody.ok, false);
+  assert.match(rejectBody.error, /persona\.agy/);
+
+  const okRes = await fetch(`${baseUrl}/api/config/thinking`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ slot: "worker", level: "low" }),
+  });
+  assert.equal(okRes.status, 200);
+  const okBody = (await okRes.json()) as {
+    ok: boolean;
+    slots: Array<{ slot: string; target: string; api: string; managedBy?: string }>;
+  };
+  const personaSlot = okBody.slots.find((s) => s.slot === "persona");
+  assert.equal(personaSlot?.target, "agy/gemini-4-hydrogen-low");
+  assert.equal(personaSlot?.api, "agy-acp");
+  assert.equal(personaSlot?.managedBy, "persona_agy");
 });

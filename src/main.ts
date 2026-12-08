@@ -17,10 +17,16 @@ import {
   resolveTavilySearchConfig,
   resolveUpdatesConfig,
   resolveWebBrowserConfig,
+  resolveWebConsoleConfig,
   resolveExternalCliCustomEnv,
   type HatoConfig,
 } from "./config/app.js";
 import { collectReloadDiff, fingerprintSecret, type ReloadSnapshot } from "./config/diff.js";
+import {
+  AGY_PERSONA_SLOT_ERROR,
+  isAgyPersonaActive,
+  resolveEffectiveSlotViews,
+} from "./config/effective-slots.js";
 import { loadMcpConfig, type McpConfig } from "./config/mcp.js";
 import { ModelRegistry } from "./config/models.js";
 import { ScopedProxyRouter } from "./config/proxy.js";
@@ -49,7 +55,11 @@ import {
   partitionTicketArtifacts,
 } from "./dispatch/artifact-delivery.js";
 import { formatBulkStopMessage, TicketCoordinator } from "./dispatch/coordinator.js";
-import { ProactiveCareScheduler } from "./dispatch/proactive-care.js";
+import {
+  deliverProactiveBubblesWithFallback,
+  ProactiveCareScheduler,
+  resolveImOutboundTarget,
+} from "./dispatch/proactive-care.js";
 import { ScriptScheduler } from "./dispatch/script-scheduler.js";
 import { cleanupExpiredWorkspaces } from "./dispatch/workspace-gc.js";
 import { NeutralRouter } from "./dispatch/router.js";
@@ -475,6 +485,9 @@ async function main(): Promise<void> {
         });
       },
       resolvePreCompactAfterMinutes: () => {
+        if (isAgyPersonaActive(hatoConfig)) {
+          return undefined;
+        }
         try {
           const ttl = modelRegistry.resolveSlot("persona").cacheTtlMinutes;
           const configured = buildCompactionConfig(hatoConfig).preCompactAfterMinutes;
@@ -500,6 +513,13 @@ async function main(): Promise<void> {
   let tgAdapter: TelegramAdapter | null = null;
   let qqAdapter: QqAdapter | null = null;
   let webConsoleServer: WebConsoleServer | null = null;
+
+  const syncConfigToConsumers = (nextConfig: HatoConfig) => {
+    personaRuntime.updateConfig(nextConfig);
+    memoryCurator.updateConfig(nextConfig);
+    tgAdapter?.updateConfig(nextConfig);
+    qqAdapter?.updateConfig(nextConfig);
+  };
 
   const debouncer = new MessageDebouncer(hatoConfig.gateway.debounce_ms, (batch) => {
     return bus.emit({ type: "user_batch", batch });
@@ -529,6 +549,7 @@ async function main(): Promise<void> {
     try {
       reloadSecretEnv(APP_PATHS.envPath);
       nextConfig = loadHatoConfig(HATO_CONFIG_PATH);
+      assertAgyPersonaCompliance(nextConfig);
       setLogTimezone(nextConfig.owner.timezone);
       modelRegistry.reload();
       proxyRouter.reload(nextConfig.network?.proxies ?? []);
@@ -569,13 +590,34 @@ async function main(): Promise<void> {
 
     const nextSnapshot = captureReloadSnapshot(nextConfig, modelRegistry, personaRuntime);
     const changes = collectReloadDiff(prevSnapshot, nextSnapshot);
+    const prevLoopCfg = resolvePersonaLoopConfig(prevSnapshot.hatoConfig);
+    const nextLoopCfg = resolvePersonaLoopConfig(nextConfig);
+    if (prevLoopCfg.loop !== nextLoopCfg.loop) {
+      changes.push("[需重启生效] persona.loop 已变更，请重启 hato 进程以切换对话引擎");
+    } else if (
+      nextLoopCfg.loop === "agy" &&
+      (prevLoopCfg.agy.command !== nextLoopCfg.agy.command ||
+        prevLoopCfg.agy.appDataDir !== nextLoopCfg.agy.appDataDir ||
+        JSON.stringify(prevLoopCfg.agy.acpArgs) !== JSON.stringify(nextLoopCfg.agy.acpArgs))
+    ) {
+      changes.push("[需重启生效] persona.agy 启动参数 (command/app_data_dir/acp_args) 已变更，请重启 hato 进程");
+    }
+    if (prevSnapshot.hatoConfig.paths.sqlite !== nextConfig.paths.sqlite) {
+      changes.push("[需重启生效] paths.sqlite 已变更，请重启 hato 进程");
+    }
+    if (
+      resolveWebConsoleConfig(prevSnapshot.hatoConfig).port !==
+      resolveWebConsoleConfig(nextConfig).port
+    ) {
+      changes.push("[需重启生效] web.console.port 已变更，请重启 hato 进程");
+    }
 
     return {
-      slots: modelRegistry.listSlots().map((s) => ({
+      slots: resolveEffectiveSlotViews(nextConfig, modelRegistry).map((s) => ({
         slot: s.slot,
         target: s.target,
-        api: String(s.model.api),
-        baseUrl: s.model.baseUrl,
+        api: s.api,
+        baseUrl: s.baseUrl,
       })),
       proxyCount: nextConfig.network?.proxies?.length ?? 0,
       changes,
@@ -616,14 +658,17 @@ async function main(): Promise<void> {
   ) => ({
     repo,
     listModelSlots: () =>
-      modelRegistry.listSlots().map((s) => ({
+      resolveEffectiveSlotViews(hatoConfig, modelRegistry).map((s) => ({
         slot: s.slot,
         target: s.target,
-        api: String(s.model.api),
-        baseUrl: s.model.baseUrl,
+        api: s.api,
+        baseUrl: s.baseUrl,
       })),
     listAvailableModels: () => modelRegistry.listTargets(),
     setModelSlot: (slot: string, target: string) => {
+      if (slot === "persona" && isAgyPersonaActive(hatoConfig)) {
+        throw new Error(AGY_PERSONA_SLOT_ERROR);
+      }
       const updated = modelRegistry.setSlotOverride(slot, target);
       return {
         slot: updated.slot,
@@ -687,8 +732,7 @@ async function main(): Promise<void> {
                 currentConfig: hatoConfig,
               });
               hatoConfig = bound.updatedConfig;
-              personaRuntime.updateConfig(hatoConfig);
-              tgAdapter?.updateConfig(hatoConfig);
+              syncConfigToConsumers(hatoConfig);
               return {
                 channel: platformInfo.channel,
                 targetId: platformInfo.platformUserId,
@@ -704,8 +748,7 @@ async function main(): Promise<void> {
               currentConfig: hatoConfig,
             });
             hatoConfig = bound.updatedConfig;
-            personaRuntime.updateConfig(hatoConfig);
-            qqAdapter?.updateConfig(hatoConfig);
+            syncConfigToConsumers(hatoConfig);
             return {
               channel: platformInfo.channel,
               targetId: platformInfo.platformUserId,
@@ -740,49 +783,17 @@ async function main(): Promise<void> {
   const resolveOutboundTarget = (
     preferredChannel?: ChannelName | "last_active",
   ): { channel: "tg" | "qq"; adapter: ChannelAdapter; targetId: string } | null => {
-    const tgTargetId = resolveTgTarget();
-    const qqTargetId = resolveQqTarget();
-
-    let effectivePreferred: HomeChannelPlatform | undefined;
-    let allowFallbackFromQq = hatoConfig.gateway.qq.fallback_channel === "tg";
-
-    if (preferredChannel === "tg" || preferredChannel === "qq") {
-      effectivePreferred = preferredChannel;
-    } else if (preferredChannel === "last_active") {
-      effectivePreferred =
-        repo.getLastActiveImChannel(hatoConfig.owner.canonical_user_id) ?? undefined;
-      allowFallbackFromQq = true;
-    } else {
-      const configured = hatoConfig.owner.proactive_channel;
-      if (configured === "tg" || configured === "qq") {
-        effectivePreferred = configured;
-      } else {
-        effectivePreferred =
-          repo.getLastActiveImChannel(hatoConfig.owner.canonical_user_id) ?? undefined;
-        allowFallbackFromQq = true;
-      }
-    }
-
-    if (effectivePreferred === "qq") {
-      if (qqAdapter && qqTargetId && qqAdapter.getStatus().online) {
-        return { channel: "qq", adapter: qqAdapter, targetId: qqTargetId };
-      }
-      if (allowFallbackFromQq && tgAdapter && tgTargetId) {
-        return { channel: "tg", adapter: tgAdapter, targetId: tgTargetId };
-      }
-      if (qqAdapter && qqTargetId) {
-        return { channel: "qq", adapter: qqAdapter, targetId: qqTargetId };
-      }
-      return null;
-    }
-
-    if (tgAdapter && tgTargetId) {
-      return { channel: "tg", adapter: tgAdapter, targetId: tgTargetId };
-    }
-    if (qqAdapter && qqTargetId) {
-      return { channel: "qq", adapter: qqAdapter, targetId: qqTargetId };
-    }
-    return null;
+    return resolveImOutboundTarget({
+      preferredChannel,
+      hatoConfig,
+      lastActiveImChannel: repo.getLastActiveImChannel(hatoConfig.owner.canonical_user_id),
+      tg: { adapter: tgAdapter, targetId: resolveTgTarget() },
+      qq: {
+        adapter: qqAdapter,
+        targetId: resolveQqTarget(),
+        online: qqAdapter?.getStatus().online ?? false,
+      },
+    });
   };
 
   bus.on("ticket_result", async ({ canonicalUserId, originChannel, briefTitle, result }) => {
@@ -1017,7 +1028,12 @@ async function main(): Promise<void> {
           outbound.targetId,
           `工单 ${ticketId} (${briefTitle}) 请求确认高危操作：\n${promptText}\n\n请回复「确认 ${ticketId}」继续执行，或回复「取消 ${ticketId}」中止。`,
         )
-        .catch(() => undefined);
+        .catch((err) => {
+          logWarn(
+            outbound.channel.toUpperCase(),
+            `failed to send confirmation prompt for ${ticketId}: ${summarizeError(err)}`,
+          );
+        });
     }
     await actorLock.run(canonicalUserId, async () => {
       repo.appendRawMessage({
@@ -1047,7 +1063,12 @@ async function main(): Promise<void> {
     });
     const outbound = channel === "web" ? null : resolveOutboundTarget(channel);
     if (!silent && outbound) {
-      await outbound.adapter.sendText(outbound.targetId, summary).catch(() => undefined);
+      await outbound.adapter.sendText(outbound.targetId, summary).catch((err) => {
+        logWarn(
+          outbound.channel.toUpperCase(),
+          `failed to send executed_event summary: ${summarizeError(err)}`,
+        );
+      });
     }
   });
 
@@ -1094,8 +1115,7 @@ async function main(): Promise<void> {
           currentConfig: hatoConfig,
         });
         hatoConfig = bound.updatedConfig;
-        personaRuntime.updateConfig(hatoConfig);
-        tgAdapter?.updateConfig(hatoConfig);
+        syncConfigToConsumers(hatoConfig);
         logInfo(
           "TG",
           `owner paired via /sethome: tgUserId=${platformUserId}${username ? ` (@${username})` : ""}`,
@@ -1203,8 +1223,7 @@ async function main(): Promise<void> {
           currentConfig: hatoConfig,
         });
         hatoConfig = bound.updatedConfig;
-        personaRuntime.updateConfig(hatoConfig);
-        qqAdapter?.updateConfig(hatoConfig);
+        syncConfigToConsumers(hatoConfig);
         logInfo("QQ", `owner paired via /sethome: qqOpenId=${platformUserId}`);
         return {
           ok: true,
@@ -1338,7 +1357,7 @@ async function main(): Promise<void> {
             }
           }
           writeHatoConfig(HATO_CONFIG_PATH, nextConfig, { backup: true });
-          personaRuntime.updateConfig(hatoConfig);
+          syncConfigToConsumers(hatoConfig);
           return { ok: true };
         } catch (err) {
           hatoConfig = prevConfig;
@@ -1356,9 +1375,7 @@ async function main(): Promise<void> {
           clearChannelWhitelist: opts.clearChannelWhitelist,
         });
         hatoConfig = res.updatedConfig;
-        personaRuntime.updateConfig(hatoConfig);
-        tgAdapter?.updateConfig(hatoConfig);
-        qqAdapter?.updateConfig(hatoConfig);
+        syncConfigToConsumers(hatoConfig);
         logInfo(
           "HATO",
           `unbound ${opts.channel} home channel via Web Console (prev=${res.previousHome.channel}:${res.previousHome.targetId ?? ""}, clearedWhitelist=${res.clearedWhitelist})`,
@@ -1380,9 +1397,7 @@ async function main(): Promise<void> {
           currentConfig: hatoConfig,
         });
         hatoConfig = res.updatedConfig;
-        personaRuntime.updateConfig(hatoConfig);
-        tgAdapter?.updateConfig(hatoConfig);
-        qqAdapter?.updateConfig(hatoConfig);
+        syncConfigToConsumers(hatoConfig);
         logInfo("HATO", `updated default proactive_channel=${proactiveChannel} via Web Console`);
         return { ok: true, proactiveChannel };
       }),
@@ -1482,33 +1497,14 @@ async function main(): Promise<void> {
       if (nonEmpty.length === 0) {
         return "no_reply";
       }
-      let deliveredChannel: ChannelName = outbound.channel;
-      let sentIds: string[] | void;
-      try {
-        sentIds = await outbound.adapter.sendBubbles(
-          outbound.targetId,
-          nonEmpty,
-          hatoConfig.gateway.bubbles.delay_ms_range,
-        );
-      } catch (err) {
-        const tgTargetId = resolveTgTarget();
-        if (
-          outbound.channel === "qq" &&
-          hatoConfig.gateway.qq.fallback_channel === "tg" &&
-          tgAdapter &&
-          tgTargetId
-        ) {
-          logWarn("QQ", `proactive send failed, falling back to TG: ${summarizeError(err)}`);
-          deliveredChannel = "tg";
-          sentIds = await tgAdapter.sendBubbles(
-            tgTargetId,
-            nonEmpty,
-            hatoConfig.gateway.bubbles.delay_ms_range,
-          );
-        } else {
-          throw err;
-        }
-      }
+      const { deliveredChannel, sentIds } = await deliverProactiveBubblesWithFallback({
+        bubbles: nonEmpty,
+        outbound,
+        delayMsRange: hatoConfig.gateway.bubbles.delay_ms_range,
+        canFallbackToTg: hatoConfig.gateway.qq.fallback_channel === "tg",
+        tgAdapter,
+        tgTargetId: resolveTgTarget(),
+      });
       if (persistedMessageId && Array.isArray(sentIds) && sentIds.length > 0) {
         repo.updateMessageDeliveryMapping(persistedMessageId, deliveredChannel, sentIds);
       }
@@ -1627,14 +1623,14 @@ function captureReloadSnapshot(
 
   return {
     hatoConfig: config,
-    slots: modelRegistry.listSlots().map((s) => ({
+    slots: resolveEffectiveSlotViews(config, modelRegistry).map((s) => ({
       slot: s.slot,
       target: s.target,
-      api: String(s.model.api),
-      baseUrl: s.model.baseUrl,
-      reasoning: s.model.reasoning,
-      thinkingLevel: modelRegistry.resolveSlotThinkingLevel(s.slot),
-      input: s.model.input,
+      api: s.api,
+      baseUrl: s.baseUrl,
+      reasoning: s.reasoning,
+      thinkingLevel: s.thinkingLevel,
+      input: s.input,
     })),
     availableTargets: modelRegistry.listTargets(),
     promptText: personaRuntime.getBasePersonaPrompt(),

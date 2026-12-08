@@ -3,7 +3,12 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
-import { type AssistantMessage, type Message, type TextContent } from "@earendil-works/pi-ai";
+import {
+  type AssistantMessage,
+  type Message,
+  type ModelThinkingLevel,
+  type TextContent,
+} from "@earendil-works/pi-ai";
 import { arr, num, obj, opt, oneOf, str } from "@earendil-works/pi-schema";
 import { resolveLlmRetryConfig, resolveSkillsDir, type HatoConfig } from "../config/app.js";
 import { resolveHatoHomeDir } from "../config/paths.js";
@@ -424,11 +429,14 @@ export class BuiltinPiRunner implements ExecutionRunner {
         ? WORKER_SYSTEM_PROMPT + VM_UNRESTRICTED_PROMPT_SUFFIX
         : WORKER_SYSTEM_PROMPT;
 
+    let effectiveThinking: ModelThinkingLevel =
+      this.deps.modelRegistry.resolveSlotThinkingLevel("worker");
+
     const agent = new Agent({
       initialState: {
         systemPrompt,
         model: resolved.model,
-        thinkingLevel: this.deps.modelRegistry.resolveSlotThinkingLevel("worker"),
+        thinkingLevel: effectiveThinking,
         tools: [],
         messages: [],
       },
@@ -450,6 +458,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
                   },
                   {
                     ...options,
+                    reasoning: effectiveThinking === "off" ? undefined : effectiveThinking,
                     ...(supportsCustomFetchOption(model.api) ? { fetch: scopedFetch } : {}),
                   },
                 ),
@@ -461,6 +470,13 @@ export class BuiltinPiRunner implements ExecutionRunner {
             signal: options?.signal,
             model,
             slot: "WORKER",
+            onReasoningFallback: (fallbackLevel) => {
+              if (fallbackLevel === effectiveThinking) {
+                return false;
+              }
+              effectiveThinking = fallbackLevel;
+              return true;
+            },
             onFirstDelta: () => {
               if (state.activeCallFirstDeltaPerf === null) {
                 state.activeCallFirstDeltaPerf = performance.now();

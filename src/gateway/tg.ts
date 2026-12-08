@@ -805,51 +805,74 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     const MAX_DOC_BYTES = 20 * 1024 * 1024;
-    if (msg.document && (!msg.document.file_size || msg.document.file_size <= MAX_DOC_BYTES)) {
-      const downloaded = await this.downloadTelegramFileBuffer(msg.document.file_id);
-      if (downloaded) {
-        const extOrName = downloaded.filePath || msg.document.file_name || ".bin";
-        const docAtt = attachments?.find((a) => a.kind === "file" && !a.localPath);
-        if (docAtt) {
-          docAtt.localPath = saveInboundMediaBuffer(dataDir, downloaded.buffer, extOrName);
-        }
-        if (msg.document.mime_type?.startsWith("image/")) {
-          const img = await convertBufferToModelImage({
-            buffer: downloaded.buffer,
-            filePath: extOrName,
-          });
-          if (img) images.push(img);
-        }
+    const handleMediaAttachment = async (opts: {
+      kind: "file" | "audio";
+      fileId: string;
+      fileSize?: number;
+      fallbackExtOrName: string;
+      label: string;
+      checkImageMime?: string;
+    }) => {
+      const targetAtt = attachments?.find(
+        (a) => a.kind === opts.kind && !a.localPath && !a.summary,
+      );
+      if (opts.fileSize && opts.fileSize > MAX_DOC_BYTES) {
+        const sizeMb = (opts.fileSize / (1024 * 1024)).toFixed(1);
+        const note = `${opts.label}过大 (${sizeMb}MB，超过 Telegram 20MB 下载限制，未能保存本地副本)`;
+        if (targetAtt) targetAtt.summary = note;
+        logWarn("TG", `skipped oversized inbound ${opts.label} (${opts.fileSize} bytes)`);
+        return;
       }
+      const downloaded = await this.downloadTelegramFileBuffer(opts.fileId);
+      if (!downloaded) {
+        const note = `${opts.label}下载失败（Telegram Bot API 未返回文件内容，未能保存本地副本）`;
+        if (targetAtt) targetAtt.summary = note;
+        logWarn("TG", `failed to download inbound ${opts.label}: file_id=${opts.fileId}`);
+        return;
+      }
+      const extOrName = downloaded.filePath || opts.fallbackExtOrName;
+      if (targetAtt) {
+        targetAtt.localPath = saveInboundMediaBuffer(dataDir, downloaded.buffer, extOrName);
+      }
+      if (opts.checkImageMime?.startsWith("image/")) {
+        const img = await convertBufferToModelImage({
+          buffer: downloaded.buffer,
+          filePath: extOrName,
+        });
+        if (img) images.push(img);
+      }
+    };
+
+    if (msg.document) {
+      await handleMediaAttachment({
+        kind: "file",
+        fileId: msg.document.file_id,
+        fileSize: msg.document.file_size,
+        fallbackExtOrName: msg.document.file_name || ".bin",
+        label: "文件",
+        checkImageMime: msg.document.mime_type,
+      });
     }
 
     const audioSource = msg.voice ?? msg.audio;
-    if (audioSource && (!audioSource.file_size || audioSource.file_size <= MAX_DOC_BYTES)) {
-      const downloaded = await this.downloadTelegramFileBuffer(audioSource.file_id);
-      if (downloaded) {
-        const audioAtt = attachments?.find((a) => a.kind === "audio" && !a.localPath);
-        if (audioAtt) {
-          audioAtt.localPath = saveInboundMediaBuffer(
-            dataDir,
-            downloaded.buffer,
-            downloaded.filePath || ".ogg",
-          );
-        }
-      }
+    if (audioSource) {
+      await handleMediaAttachment({
+        kind: "audio",
+        fileId: audioSource.file_id,
+        fileSize: audioSource.file_size,
+        fallbackExtOrName: ".ogg",
+        label: msg.voice ? "语音" : "音频",
+      });
     }
 
-    if (msg.video && (!msg.video.file_size || msg.video.file_size <= MAX_DOC_BYTES)) {
-      const downloaded = await this.downloadTelegramFileBuffer(msg.video.file_id);
-      if (downloaded) {
-        const videoAtt = attachments?.find((a) => a.kind === "file" && !a.localPath);
-        if (videoAtt) {
-          videoAtt.localPath = saveInboundMediaBuffer(
-            dataDir,
-            downloaded.buffer,
-            downloaded.filePath || msg.video.file_name || ".mp4",
-          );
-        }
-      }
+    if (msg.video) {
+      await handleMediaAttachment({
+        kind: "file",
+        fileId: msg.video.file_id,
+        fileSize: msg.video.file_size,
+        fallbackExtOrName: msg.video.file_name || ".mp4",
+        label: "视频",
+      });
     }
 
     return images;

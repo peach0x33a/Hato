@@ -5,6 +5,7 @@ import {
   type AssistantMessageEvent,
   type AssistantMessageEventStream,
   type Model,
+  type ModelThinkingLevel,
   type Api,
 } from "@earendil-works/pi-ai";
 import { logError, logWarn, redactSensitiveTokens, summarizeError } from "./logger.js";
@@ -45,8 +46,87 @@ export interface StreamRetryOptions {
   onAttemptDelta?: (info: { attempt: number; event: StreamAttemptDeltaEvent }) => void;
   onAttemptReset?: (info: { attempt: number; errorSummary: string }) => void;
   onRetryNotice?: (notice: LlmRetryNotice) => void | Promise<void>;
+  onReasoningFallback?: (fallbackLevel: ModelThinkingLevel, errorSummary: string) => boolean;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   randomFn?: () => number;
+}
+
+const THINKING_LADDER: readonly ModelThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+function extractRawErrorMessage(errOrMessage: unknown): string {
+  if (typeof errOrMessage === "string") return errOrMessage;
+  if (errOrMessage instanceof Error) return errOrMessage.message;
+  if (
+    errOrMessage &&
+    typeof errOrMessage === "object" &&
+    typeof (errOrMessage as { errorMessage?: unknown }).errorMessage === "string"
+  ) {
+    return (errOrMessage as { errorMessage: string }).errorMessage;
+  }
+  return String(errOrMessage ?? "");
+}
+
+/**
+ * Detect provider HTTP 400 errors complaining about unsupported `reasoning_effort` / reasoning level
+ * with an explicit list of supported values, and compute the safest fallback level.
+ */
+export function parseUnsupportedReasoningEffortFallback(errOrMessage: unknown): {
+  unsupported?: string;
+  supported: ModelThinkingLevel[];
+  fallback: ModelThinkingLevel;
+} | null {
+  const msg = extractRawErrorMessage(errOrMessage);
+  if (!msg) return null;
+
+  const normalized = msg.replace(/\\"/g, '"').replace(/\\'/g, "'");
+  const pattern1 =
+    /(?:reasoning(?:_effort|\s+effort)?)\s+(?:["']?([a-z0-9_-]+)["']?\s+)?(?:is\s+not\s+supported|unsupported|not\s+supported)[^\n]*?(?:supported(?:\s+values)?\s*[:：]|valid\s+values\s*[:：]|must\s+be\s+one\s+of\s*[:：]?|allowed\s*[:：])\s*\[?([^\]\n)]+)/i;
+  const pattern2 =
+    /(?:invalid|unsupported)[^\n:]*reasoning(?:_effort)?[^\n]*?(?:["']([a-z0-9_-]+)["']\s+)?[^\n]*?(?:supported(?:\s+values)?\s*[:：]|valid\s+values\s*[:：]|must\s+be\s+one\s+of\s*[:：]?|allowed\s*[:：])\s*\[?([^\]\n)]+)/i;
+
+  const match = normalized.match(pattern1) ?? normalized.match(pattern2);
+  if (!match) return null;
+
+  const unsupported = match[1]?.toLowerCase().trim() || undefined;
+  const rawList = match[2] ?? "";
+  const listed = rawList
+    .split(/[\s,|/]+/)
+    .map((tok) => tok.replace(/^["'`]+|["'`.,;]+$/g, "").toLowerCase())
+    .filter(Boolean);
+
+  const supportedSet = new Set<ModelThinkingLevel>();
+  for (const tok of listed) {
+    if ((THINKING_LADDER as readonly string[]).includes(tok)) {
+      supportedSet.add(tok as ModelThinkingLevel);
+    }
+  }
+  if (supportedSet.size === 0) return null;
+
+  const supported = THINKING_LADDER.filter((lvl) => supportedSet.has(lvl));
+  const nonOff = supported.filter((lvl) => lvl !== "off");
+  const reqIdx = unsupported
+    ? THINKING_LADDER.indexOf(unsupported as ModelThinkingLevel)
+    : -1;
+
+  let fallback: ModelThinkingLevel = "off";
+  if (nonOff.length > 0) {
+    if (reqIdx >= 0) {
+      const lowerNonOff = nonOff.filter((lvl) => THINKING_LADDER.indexOf(lvl) < reqIdx);
+      fallback = lowerNonOff.length > 0 ? lowerNonOff[lowerNonOff.length - 1]! : nonOff[0]!;
+    } else {
+      fallback = nonOff[0]!;
+    }
+  }
+
+  return { unsupported, supported, fallback };
 }
 
 const NON_RETRYABLE_PATTERNS = [
@@ -236,8 +316,29 @@ export function streamSimpleWithRetry(
   void (async () => {
     let notifiedUser = false;
     let lastErrorMessage: AssistantMessage | null = null;
+    let reasoningFallbackUsed = false;
+    let transientAttempt = 0;
 
-    for (let attempt = 0; ; attempt++) {
+    const tryConsumeReasoningFallback = (rawErr: unknown): string | null => {
+      if (options.signal?.aborted || reasoningFallbackUsed || !options.onReasoningFallback) {
+        return null;
+      }
+      const parsed = parseUnsupportedReasoningEffortFallback(rawErr);
+      if (!parsed) return null;
+      const summary = summarizeError(extractRawErrorMessage(rawErr));
+      if (!options.onReasoningFallback(parsed.fallback, summary)) {
+        return null;
+      }
+      reasoningFallbackUsed = true;
+      const slotTag = options.slot ? `[${options.slot}] ` : "";
+      logWarn(
+        "LLM",
+        `${slotTag}unsupported reasoning_effort (${parsed.unsupported ?? "unknown"}), falling back once to "${parsed.fallback}": ${summary}`,
+      );
+      return summary;
+    };
+
+    while (true) {
       if (options.signal?.aborted) {
         const abortedMsg = lastErrorMessage
           ? { ...lastErrorMessage, stopReason: "aborted" as const, errorMessage: "Request was aborted" }
@@ -250,6 +351,7 @@ export function streamSimpleWithRetry(
       const buffered: AssistantMessageEvent[] = [];
       let firstDeltaReported = false;
       let retryErrorSummary: string | null = null;
+      let immediateReasoningRetrySummary: string | null = null;
 
       try {
         const inner = await raceWithAbort(Promise.resolve(createStream()), options.signal);
@@ -265,7 +367,16 @@ export function streamSimpleWithRetry(
             const event = step.value;
             if (event.type === "error") {
               lastErrorMessage = event.error;
-              if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(event.error)) {
+              const fallbackSummary = tryConsumeReasoningFallback(event.error);
+              if (fallbackSummary !== null) {
+                immediateReasoningRetrySummary = fallbackSummary;
+                break;
+              }
+              if (
+                !options.signal?.aborted &&
+                transientAttempt < maxRetries &&
+                isRetryableLlmError(event.error)
+              ) {
                 retryErrorSummary = summarizeError(event.error.errorMessage ?? "LLM transient error");
                 break;
               }
@@ -299,7 +410,7 @@ export function streamSimpleWithRetry(
                 firstDeltaReported = true;
                 options.onFirstDelta?.();
               }
-              options.onAttemptDelta?.({ attempt, event });
+              options.onAttemptDelta?.({ attempt: transientAttempt, event });
             }
 
             buffered.push(event);
@@ -310,11 +421,23 @@ export function streamSimpleWithRetry(
           }
         }
 
+        if (immediateReasoningRetrySummary !== null) {
+          options.onAttemptReset?.({
+            attempt: transientAttempt,
+            errorSummary: immediateReasoningRetrySummary,
+          });
+          continue;
+        }
+
         if (retryErrorSummary === null) {
           const fallbackMsg =
             lastErrorMessage ??
             buildSyntheticErrorMessage("LLM stream ended unexpectedly without output", "error", options.model);
-          if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(fallbackMsg)) {
+          if (
+            !options.signal?.aborted &&
+            transientAttempt < maxRetries &&
+            isRetryableLlmError(fallbackMsg)
+          ) {
             retryErrorSummary = summarizeError(fallbackMsg.errorMessage ?? "LLM stream ended unexpectedly");
           } else {
             if (!options.signal?.aborted && fallbackMsg.stopReason === "error") {
@@ -332,7 +455,15 @@ export function streamSimpleWithRetry(
           }
         }
       } catch (err) {
-        if (!options.signal?.aborted && attempt < maxRetries && isRetryableLlmError(err)) {
+        const fallbackSummary = tryConsumeReasoningFallback(err);
+        if (fallbackSummary !== null) {
+          options.onAttemptReset?.({
+            attempt: transientAttempt,
+            errorSummary: fallbackSummary,
+          });
+          continue;
+        }
+        if (!options.signal?.aborted && transientAttempt < maxRetries && isRetryableLlmError(err)) {
           retryErrorSummary = summarizeError(err);
         } else {
           const stopReason = isAbortLike(err) || options.signal?.aborted ? "aborted" : "error";
@@ -352,12 +483,13 @@ export function streamSimpleWithRetry(
       }
 
       options.onAttemptReset?.({
-        attempt,
+        attempt: transientAttempt,
         errorSummary: retryErrorSummary ?? "LLM transient error",
       });
 
-      const retryNumber = attempt + 1;
-      const delayMs = computeBackoffDelayMs(attempt, policy, { randomFn: options.randomFn });
+      const retryNumber = transientAttempt + 1;
+      const delayMs = computeBackoffDelayMs(transientAttempt, policy, { randomFn: options.randomFn });
+      transientAttempt += 1;
       const slotTag = options.slot ? `[${options.slot}] ` : "";
       logWarn(
         "LLM",

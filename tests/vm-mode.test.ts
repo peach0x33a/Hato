@@ -103,7 +103,11 @@ test("send_message and send_file support explicit cross-platform channel routing
       repo: {} as any,
       canonicalUserId: "owner",
       getTimezone: () => "Asia/Shanghai",
-      getHatoConfig: () => createDefaultHatoConfig(),
+      getHatoConfig: () => {
+        const cfg = createDefaultHatoConfig();
+        cfg.paths.workspaces_dir = tempDir;
+        return cfg;
+      },
       proxyRouter: new ScopedProxyRouter([]),
       onSendFile: async (input) => {
         calls.push({ tool: "send_file", channel: input.channel, path: input.path });

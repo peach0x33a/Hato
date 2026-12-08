@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -374,5 +374,94 @@ test("QqAdapter handles server op=7 reconnect cleanly without WARN or losing ses
   } finally {
     console.warn = origWarn;
     server.stop(true);
+  }
+});
+
+test("QqAdapter streams 32MB attachments to disk and populates attachment.summary on oversize or download errors", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-qq-stream-att-"));
+  const payload32Mb = Buffer.alloc(32 * 1024 * 1024, 0x61);
+  let serverUrl = "";
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/app/getAppAccessToken") {
+        return Response.json({ access_token: "tok_stream", expires_in: 7200 });
+      }
+      if (url.pathname === "/files/CardTool%203.16.zip") {
+        return new Response(payload32Mb, {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-length": String(payload32Mb.byteLength),
+          },
+        });
+      }
+      if (url.pathname === "/files/broken.bin") {
+        return new Response("upstream error", { status: 502 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  try {
+    serverUrl = `http://127.0.0.1:${server.port}`;
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.sqlite = join(tempDir, "hato.db");
+    cfg.gateway.qq.base_url = serverUrl;
+    cfg.owner.channels.qq.open_ids = ["owner_qq_1"];
+
+    const inbound: Array<import("../src/gateway/types.js").InboundMessage> = [];
+    const adapter = new QqAdapter({
+      config: cfg,
+      appId: "102000001",
+      clientSecret: "sec_xyz",
+      proxyRouter: new ScopedProxyRouter([]),
+      tokenUrl: `${serverUrl}/app/getAppAccessToken`,
+      onInboundMessage: (msg) => {
+        inbound.push(msg);
+      },
+    });
+
+    await (adapter as unknown as { handleC2CMessage: (evt: unknown) => Promise<void> }).handleC2CMessage({
+      id: "inbound_zip_32mb",
+      content: "",
+      timestamp: "2026-12-08T00:52:00Z",
+      author: { user_openid: "owner_qq_1" },
+      attachments: [
+        {
+          filename: "CardTool 3.16.zip",
+          content_type: "application/zip",
+          size: payload32Mb.byteLength,
+          url: `${serverUrl}/files/CardTool%203.16.zip`,
+        },
+        {
+          filename: "huge.iso",
+          content_type: "application/octet-stream",
+          size: 120 * 1024 * 1024,
+          url: `${serverUrl}/files/huge.iso`,
+        },
+        {
+          filename: "broken.bin",
+          content_type: "application/octet-stream",
+          size: 1024,
+          url: `${serverUrl}/files/broken.bin`,
+        },
+      ],
+    });
+
+    assert.equal(inbound.length, 1);
+    const atts = inbound[0]!.attachments;
+    assert.equal(atts.length, 3);
+    assert.ok(atts[0]?.localPath);
+    assert.equal(statSync(atts[0]!.localPath!).size, payload32Mb.byteLength);
+    assert.equal(atts[1]?.localPath, undefined);
+    assert.match(atts[1]?.summary ?? "", /超过 100MB/);
+    assert.equal(atts[2]?.localPath, undefined);
+    assert.match(atts[2]?.summary ?? "", /HTTP 502/);
+  } finally {
+    server.stop(true);
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

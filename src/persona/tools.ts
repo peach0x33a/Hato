@@ -1,11 +1,13 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, resolve, sep } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, extname, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { formatAgyUsageMarkdown, queryAgyUsage } from "../agy/usage.js";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { Type } from "@sinclair/typebox";
-import { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
+import {
+  authorizePersonaFilePath,
+} from "../utils/sensitive-path.js";
 import { convertBufferToModelImage } from "../gateway/media.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import {
@@ -19,9 +21,7 @@ import {
 } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
-import { parseWorkerMandate } from "../dispatch/schema.js";
 import type { MemoryRecallItem, MemoryStore } from "../memory/store.js";
-import { resolveAuthorizedWorkspacePath } from "../utils/workspace-path.js";
 import { loadZoneSkills, readSkillContent } from "../skills/loader.js";
 import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
 import {
@@ -42,7 +42,7 @@ import { wrapExternalFetchText } from "./context.js";
 import { runWebFetch } from "./web-fetch.js";
 import { runTavilySearch } from "./web-search.js";
 
-export { isSensitiveEnvFilePath } from "../utils/sensitive-path.js";
+export { isSensitiveEnvFilePath, isSensitiveFilePath } from "../utils/sensitive-path.js";
 
 const MAX_ARTIFACT_READ_BYTES = 20 * 1024 * 1024;
 
@@ -506,6 +506,7 @@ export function createPersonaReadOnlyTools(params: {
     effective: string;
     scope: "persist" | "turn";
     reasoningSupported: boolean;
+    error?: string;
   };
   onMemoryRecalled?: (ids: string[]) => void;
   onBeforeToolExecute?: (toolName: string, input: unknown) => Promise<void>;
@@ -603,12 +604,11 @@ export function createPersonaReadOnlyTools(params: {
           details: { ok: false },
         };
       }
-      const cfg = params.getHatoConfig();
       const created = params.repo.createOpenLoop({
         canonicalUserId: params.canonicalUserId,
         content: input.content,
         dueAt,
-        notifyChannel: cfg.owner.proactive_channel,
+        notifyChannel: "default",
       });
       const dueStr = formatLocalDateTime(created.dueAt, tz).fullStamp;
       return {
@@ -819,89 +819,21 @@ export function createPersonaReadOnlyTools(params: {
       "Read a worker-delivered text/code/report artifact or inspect a generated/inbound/notebook image or file by path.",
     parameters: ReadArtifactParams,
     async execute(_toolCallId, input) {
-      const resolved = resolve(input.path.trim());
-      if (isSensitiveEnvFilePath(resolved)) {
-        return {
-          content: [{ type: "text", text: `Access denied: reading sensitive config file is prohibited (${resolved})` }],
-          details: { ok: false, path: resolved },
-        };
-      }
-      if (!existsSync(resolved)) {
-        return {
-          content: [{ type: "text", text: `产物文件不存在: ${resolved}` }],
-          details: { ok: false, path: resolved },
-        };
-      }
-      let realTarget = resolved;
-      try {
-        realTarget = realpathSync(resolved);
-      } catch {
-        realTarget = resolved;
-      }
-      if (isSensitiveEnvFilePath(realTarget)) {
-        return {
-          content: [{ type: "text", text: `Access denied: reading sensitive config file is prohibited (${resolved})` }],
-          details: { ok: false, path: resolved },
-        };
-      }
-      const cfg = params.getHatoConfig();
-      const rawWorkspacesRoot = resolve(cfg.paths.workspaces_dir);
-      const workspacesRoot = existsSync(rawWorkspacesRoot)
-        ? realpathSync(rawWorkspacesRoot)
-        : rawWorkspacesRoot;
-      const inWorkspace =
-        realTarget === workspacesRoot || realTarget.startsWith(`${workspacesRoot}${sep}`);
-
-      const dataDir = dirname(resolve(cfg.paths.sqlite));
-      const rawInboundRoot = resolve(dataDir, "media", "inbound");
-      const inboundRoot = existsSync(rawInboundRoot) ? realpathSync(rawInboundRoot) : rawInboundRoot;
-      const inInbound =
-        realTarget === inboundRoot || realTarget.startsWith(`${inboundRoot}${sep}`);
-
-      const rawNotebookRoot = resolve(dataDir, "notebook");
-      const notebookRoot = existsSync(rawNotebookRoot)
-        ? realpathSync(rawNotebookRoot)
-        : rawNotebookRoot;
-      const inNotebook =
-        realTarget === notebookRoot || realTarget.startsWith(`${notebookRoot}${sep}`);
-
-      const knownArtifact = params.repo.listTickets(params.canonicalUserId, 50).some((t) => {
-        if (!t.resultJson) return false;
-        const ticketWorkspaceDir = parseWorkerMandate(t.mandateJson)?.workspace_dir;
-        try {
-          const parsed = JSON.parse(t.resultJson) as {
-            artifacts?: Array<{ path?: string }>;
-          };
-          return (parsed.artifacts ?? []).some((a) => {
-            if (!a.path) return false;
-            if (ticketWorkspaceDir) {
-              return resolveAuthorizedWorkspacePath(a.path, ticketWorkspaceDir) === realTarget;
-            }
-            const artAbs = resolve(a.path);
-            if (artAbs === resolved || artAbs === realTarget) return true;
-            try {
-              return existsSync(artAbs) && realpathSync(artAbs) === realTarget;
-            } catch {
-              return false;
-            }
-          });
-        } catch {
-          return false;
-        }
+      const auth = authorizePersonaFilePath({
+        rawPath: input.path,
+        hatoConfig: params.getHatoConfig(),
+        repo: params.repo,
+        canonicalUserId: params.canonicalUserId,
+        action: "read",
       });
-      if (!inWorkspace && !inInbound && !inNotebook && !knownArtifact) {
+      if (!auth.ok) {
         return {
-          content: [{ type: "text", text: `Access denied: path is outside allowed ticket artifacts, workspaces, media, or notebook directories (${resolved})` }],
-          details: { ok: false, path: resolved },
+          content: [{ type: "text", text: auth.message }],
+          details: { ok: false, path: auth.resolved },
         };
       }
+      const { resolved, realTarget } = auth;
       const stat = statSync(realTarget);
-      if (!stat.isFile()) {
-        return {
-          content: [{ type: "text", text: `产物文件不存在: ${resolved}` }],
-          details: { ok: false, path: resolved },
-        };
-      }
       if (stat.size > MAX_ARTIFACT_READ_BYTES) {
         return {
           content: [
@@ -1353,48 +1285,45 @@ export function createPersonaReadOnlyTools(params: {
         "Send a local file to the current chat or a target channel (tg / qq). Call when the user requests a file or when delivering a generated artifact. If you provide a caption, do not repeat the same wording in your follow-up chat bubbles.",
       parameters: SendFileParams,
       async execute(_toolCallId, input) {
-        const resolved = resolve(input.path.trim());
-        if (!existsSync(resolved)) {
-          return {
-            content: [{ type: "text", text: `文件不存在: ${resolved}` }],
-            details: { ok: false, path: resolved },
-          };
-        }
         try {
-          if (!statSync(resolved).isFile()) {
-            return {
-              content: [{ type: "text", text: `目标路径不是常规文件: ${resolved}` }],
-              details: { ok: false, path: resolved },
-            };
-          }
-          if (isSensitiveEnvFilePath(resolved)) {
-            if (!params.onRequestSensitiveFileConfirm) {
+          const auth = authorizePersonaFilePath({
+            rawPath: input.path,
+            hatoConfig: params.getHatoConfig(),
+            repo: params.repo,
+            canonicalUserId: params.canonicalUserId,
+            action: "send",
+            allowEnvConfirm: true,
+          });
+          if (!auth.ok) {
+            if (auth.reason === "sensitive_env_confirm") {
+              if (!params.onRequestSensitiveFileConfirm) {
+                return {
+                  content: [{ type: "text", text: auth.message }],
+                  details: { ok: false, requiresConfirm: true, path: auth.resolved },
+                };
+              }
+              const confirmRes = await params.onRequestSensitiveFileConfirm({
+                channel: input.channel ?? "current",
+                path: auth.resolved,
+                caption: input.caption,
+              });
               return {
-                content: [
-                  {
-                    type: "text",
-                    text: `目标文件 "${basename(resolved)}" 为敏感 .env 凭据文件，当前未接入主人二次确认通道，已拒绝直接发送。`,
-                  },
-                ],
-                details: { ok: false, requiresConfirm: true, path: resolved },
+                content: [{ type: "text", text: confirmRes.message }],
+                details: {
+                  ok: confirmRes.ok,
+                  requiresConfirm: true,
+                  ticketId: confirmRes.ticketId,
+                  path: auth.resolved,
+                  channel: input.channel ?? "current",
+                },
               };
             }
-            const confirmRes = await params.onRequestSensitiveFileConfirm({
-              channel: input.channel ?? "current",
-              path: resolved,
-              caption: input.caption,
-            });
             return {
-              content: [{ type: "text", text: confirmRes.message }],
-              details: {
-                ok: confirmRes.ok,
-                requiresConfirm: true,
-                ticketId: confirmRes.ticketId,
-                path: resolved,
-                channel: input.channel ?? "current",
-              },
+              content: [{ type: "text", text: auth.message }],
+              details: { ok: false, path: auth.resolved },
             };
           }
+          const resolved = auth.resolved;
           const res = await sendFileFn({
             path: resolved,
             caption: input.caption,
@@ -1412,7 +1341,7 @@ export function createPersonaReadOnlyTools(params: {
                 text: `发送文件失败: ${err instanceof Error ? err.message : String(err)}`,
               },
             ],
-            details: { ok: false, path: resolved },
+            details: { ok: false, path: resolve(input.path.trim() || ".") },
           };
         }
       },
@@ -1433,48 +1362,50 @@ export function createPersonaReadOnlyTools(params: {
         const rawFile = input.file_path?.trim();
         let resolvedFile: string | undefined;
         if (rawFile) {
-          resolvedFile = resolve(rawFile);
-          if (!existsSync(resolvedFile)) {
-            return {
-              content: [{ type: "text", text: `文件不存在: ${resolvedFile}` }],
-              details: { ok: false, channel: input.channel, path: resolvedFile },
-            };
-          }
-          if (!statSync(resolvedFile).isFile()) {
-            return {
-              content: [{ type: "text", text: `目标路径不是常规文件: ${resolvedFile}` }],
-              details: { ok: false, channel: input.channel, path: resolvedFile },
-            };
-          }
-          if (isSensitiveEnvFilePath(resolvedFile)) {
-            if (!params.onRequestSensitiveFileConfirm) {
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `目标文件 "${basename(resolvedFile)}" 为敏感 .env 凭据文件，当前未接入主人二次确认通道，已拒绝直接发送。`,
+          const auth = authorizePersonaFilePath({
+            rawPath: rawFile,
+            hatoConfig: params.getHatoConfig(),
+            repo: params.repo,
+            canonicalUserId: params.canonicalUserId,
+            action: "send",
+            allowEnvConfirm: true,
+          });
+          if (!auth.ok) {
+            if (auth.reason === "sensitive_env_confirm") {
+              if (!params.onRequestSensitiveFileConfirm) {
+                return {
+                  content: [{ type: "text", text: auth.message }],
+                  details: {
+                    ok: false,
+                    requiresConfirm: true,
+                    channel: input.channel,
+                    path: auth.resolved,
                   },
-                ],
-                details: { ok: false, requiresConfirm: true, channel: input.channel, path: resolvedFile },
+                };
+              }
+              const confirmRes = await params.onRequestSensitiveFileConfirm({
+                channel: input.channel,
+                path: auth.resolved,
+                caption: input.caption?.trim() || undefined,
+                text,
+              });
+              return {
+                content: [{ type: "text", text: confirmRes.message }],
+                details: {
+                  ok: confirmRes.ok,
+                  requiresConfirm: true,
+                  ticketId: confirmRes.ticketId,
+                  channel: input.channel,
+                  path: auth.resolved,
+                },
               };
             }
-            const confirmRes = await params.onRequestSensitiveFileConfirm({
-              channel: input.channel,
-              path: resolvedFile,
-              caption: input.caption?.trim() || undefined,
-              text,
-            });
             return {
-              content: [{ type: "text", text: confirmRes.message }],
-              details: {
-                ok: confirmRes.ok,
-                requiresConfirm: true,
-                ticketId: confirmRes.ticketId,
-                channel: input.channel,
-                path: resolvedFile,
-              },
+              content: [{ type: "text", text: auth.message }],
+              details: { ok: false, channel: input.channel, path: auth.resolved },
             };
           }
+          resolvedFile = auth.resolved;
         }
         if (!text && !resolvedFile) {
           return {
@@ -1753,6 +1684,12 @@ export function createPersonaReadOnlyTools(params: {
           scope: input.scope,
           reason: input.reason,
         });
+        if (!res.ok) {
+          return {
+            content: [{ type: "text", text: res.error ?? `无法调整 ${res.slot} 思考强度` }],
+            details: res,
+          };
+        }
         const suffix = !res.reasoningSupported
           ? "（注意：当前所选模型不支持推理控制，已自动回退为 off）"
           : "";

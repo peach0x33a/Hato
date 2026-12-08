@@ -13,6 +13,7 @@ import {
   completeSimpleWithRetry,
   formatLlmRetryNotice,
   isRetryableLlmError,
+  parseUnsupportedReasoningEffortFallback,
   streamSimpleWithRetry,
   type LlmRetryNotice,
 } from "../src/utils/llm-retry.js";
@@ -700,4 +701,100 @@ test("streamSimpleWithRetry aborts immediately while inner stream is open and du
   assert.equal(resets, 1);
   assert.equal(sleepAttempts, 1);
   assert.ok(Date.now() - startSleep < 1000);
+});
+
+test("parseUnsupportedReasoningEffortFallback computes safe fallback level and streamSimpleWithRetry retries once", async () => {
+  const errMediumToLow =
+    '400 {"error":{"message":"reasoning_effort \\"medium\\" is not supported by model \\"deepseek/deepseek-v4.1-flash\\" (supported: off, low, high, max)"}}';
+  assert.deepEqual(parseUnsupportedReasoningEffortFallback(errMediumToLow), {
+    unsupported: "medium",
+    supported: ["off", "low", "high", "max"],
+    fallback: "low",
+  });
+
+  const errHighOnly = '400 reasoning_effort "minimal" is not supported (supported: off, high, max)';
+  assert.deepEqual(parseUnsupportedReasoningEffortFallback(errHighOnly), {
+    unsupported: "minimal",
+    supported: ["off", "high", "max"],
+    fallback: "high",
+  });
+
+  const errOffOnly = '400 reasoning_effort "low" is not supported (supported: off)';
+  assert.deepEqual(parseUnsupportedReasoningEffortFallback(errOffOnly), {
+    unsupported: "low",
+    supported: ["off"],
+    fallback: "off",
+  });
+
+  assert.equal(parseUnsupportedReasoningEffortFallback("400 invalid JSON body"), null);
+
+  // Successful single-shot fallback retry
+  let currentLevel = "medium";
+  let attempts = 0;
+  let resets = 0;
+  const okStream = streamSimpleWithRetry(
+    () => {
+      attempts++;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (currentLevel === "medium") {
+          s.push({
+            type: "error",
+            reason: "error",
+            error: makeAssistantMessage({ stopReason: "error", errorMessage: errMediumToLow }),
+          });
+          s.end();
+        } else {
+          const msg = makeAssistantMessage({
+            stopReason: "stop",
+            content: [{ type: "text", text: `ok:${currentLevel}` }],
+          });
+          s.push({ type: "done", reason: "stop", message: msg });
+          s.end();
+        }
+      });
+      return s;
+    },
+    {
+      policy: { maxRetries: 0 },
+      onAttemptReset: () => {
+        resets++;
+      },
+      onReasoningFallback: (fallbackLevel) => {
+        currentLevel = fallbackLevel;
+        return true;
+      },
+    },
+  );
+  const okRes = await okStream.result();
+  assert.equal(attempts, 2);
+  assert.equal(resets, 1);
+  assert.equal(currentLevel, "low");
+  assert.equal(okRes.stopReason, "stop");
+
+  // Second unsupported error does NOT loop infinitely
+  let loopAttempts = 0;
+  const failStream = streamSimpleWithRetry(
+    () => {
+      loopAttempts++;
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        s.push({
+          type: "error",
+          reason: "error",
+          error: makeAssistantMessage({ stopReason: "error", errorMessage: errMediumToLow }),
+        });
+        s.end();
+      });
+      return s;
+    },
+    {
+      policy: { maxRetries: 2, initialDelayMs: 1 },
+      onReasoningFallback: () => true,
+      sleepFn: async () => {},
+    },
+  );
+  const failRes = await failStream.result();
+  assert.equal(loopAttempts, 2);
+  assert.equal(failRes.stopReason, "error");
 });

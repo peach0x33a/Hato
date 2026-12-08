@@ -31,7 +31,7 @@ Rules:
 1. [CHAT_RELAY] lines are ONLY for coreference disambiguation; never record the assistant's own banter, suggestions, or unconfirmed claims as user facts or open_loops.
 2. Resolve relative time expressions (tomorrow, next week, etc.) into explicit YYYY-MM-DD dates using each message's timestamp.
 3. Ignore low-value greetings/filler; write concise standalone third-person objective statements in the user's primary language.
-4. Only add an item to open_loops when [USER] explicitly mentions an upcoming personal event, appointment, exam, trip, illness/recovery, or follow-up worth checking in on later, with resolved local "due_at" ("YYYY-MM-DD HH:mm").
+4. Only add an item to open_loops when [USER] explicitly mentions an upcoming personal event, appointment, exam, trip, illness/recovery, or personal life follow-up worth checking in on later, with resolved local "due_at" ("YYYY-MM-DD HH:mm"). NEVER add background worker tickets, file processing/conversion, coding/research tasks, bug fixes, tool execution status, or ongoing work-in-progress requests to open_loops.
 5. Output JSON only: { "persona": [{ "fact": "...", "occurred_at": "YYYY-MM-DD HH:mm" }], "tech": [...], "open_loops": [{ "content": "...", "due_at": "YYYY-MM-DD HH:mm" }] }.`;
 
 export interface CuratorFactItem {
@@ -42,6 +42,100 @@ export interface CuratorFactItem {
 export interface CuratorOpenLoopItem {
   content: string;
   dueAt?: string;
+}
+
+const ACTIVE_TICKET_STATUSES = new Set(["pending", "running", "needs_input", "needs_confirm"]);
+const TICKET_REF_RE = /\bt_[a-f0-9]{6,}\b/i;
+const WORKER_PROGRESS_OPEN_LOOP_RE =
+  /(后台工单|工单进展|工单状态|worker\s*任务|子代理任务|压缩包处理|附件处理进度|needs_input|needs_confirm)/i;
+const TASK_PROGRESS_VERB_RE =
+  /(处理|完成|结果|进度|文件|压缩包|修复|修改|排查|编译|测试|调研|分析|转换|执行)/i;
+const GENERIC_LOOP_TOKENS = new Set([
+  "the",
+  "for",
+  "with",
+  "from",
+  "into",
+  "and",
+  "file",
+  "task",
+  "check",
+  "跟进",
+  "检查",
+  "查看",
+  "提醒",
+  "确认",
+  "用户",
+  "情况",
+  "一下",
+  "问题",
+]);
+
+function extractTicketTitleTokens(title: string): string[] {
+  const lower = title.toLowerCase();
+  const tokens = new Set<string>();
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{2,}/g)) {
+    const tok = m[0];
+    if (!GENERIC_LOOP_TOKENS.has(tok)) {
+      tokens.add(tok);
+    }
+  }
+  for (const m of title.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const span = m[0];
+    for (let i = 0; i <= span.length - 2; i++) {
+      const bigram = span.slice(i, i + 2);
+      if (!GENERIC_LOOP_TOKENS.has(bigram)) {
+        tokens.add(bigram);
+      }
+    }
+  }
+  return [...tokens];
+}
+
+/**
+ * Filter out background worker tickets / ongoing task follow-ups accidentally extracted
+ * as personal proactive-care `open_loops`.
+ */
+export function isBackgroundTicketOpenLoop(
+  content: string,
+  recentTickets: ReadonlyArray<{
+    id?: string;
+    ticketId?: string;
+    briefTitle: string;
+    status: string;
+    createdAt: number;
+    updatedAt?: number;
+  }>,
+  nowMs = Date.now(),
+): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (TICKET_REF_RE.test(trimmed)) return true;
+
+  const recentCutoffMs = nowMs - 6 * 3600 * 1000;
+  const candidateTickets = recentTickets.filter(
+    (t) =>
+      ACTIVE_TICKET_STATUSES.has(t.status) ||
+      (t.updatedAt ?? t.createdAt) >= recentCutoffMs,
+  );
+  if (candidateTickets.length === 0) return false;
+  if (WORKER_PROGRESS_OPEN_LOOP_RE.test(trimmed)) return true;
+
+  const lowerContent = trimmed.toLowerCase();
+  for (const ticket of candidateTickets) {
+    const tokens = extractTicketTitleTokens(ticket.briefTitle);
+    const matched = tokens.filter((tok) => lowerContent.includes(tok));
+    const hasSpecificIdentifierMatch = matched.some(
+      (tok) => /[._-]/.test(tok) || (/^[a-z0-9]+$/.test(tok) && tok.length >= 6),
+    );
+    if (hasSpecificIdentifierMatch && (matched.length >= 2 || TASK_PROGRESS_VERB_RE.test(trimmed))) {
+      return true;
+    }
+    if (matched.length >= 2 && TASK_PROGRESS_VERB_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface CuratorExtractionOutput {
@@ -958,16 +1052,17 @@ export class MemoryCurator {
 
       if (extracted.openLoops && extracted.openLoops.length > 0) {
         const tz = this.getEffectiveTimezone(canonicalUserId);
+        const recentTickets = this.repo.listTickets(canonicalUserId, 20);
         const existingPending = new Set(
           this.repo
             .listOpenLoops(canonicalUserId, 50)
             .filter((l) => l.status === "pending")
             .map((l) => l.content.trim().toLowerCase()),
         );
-        const notifyChannel = this.hatoConfig.owner.proactive_channel;
         const staleCutoff = Date.now() - 12 * 3600 * 1000;
         for (const loop of extracted.openLoops) {
           if (!loop.dueAt) continue;
+          if (isBackgroundTicketOpenLoop(loop.content, recentTickets)) continue;
           const dueMs = parseLocalDateTimeToEpochMs(loop.dueAt, tz, 9, 30);
           if (dueMs === null || dueMs < staleCutoff) continue;
           const key = loop.content.trim().toLowerCase();
@@ -977,7 +1072,7 @@ export class MemoryCurator {
             canonicalUserId,
             content: loop.content,
             dueAt: dueMs,
-            notifyChannel,
+            notifyChannel: "default",
             sourceMsgId: lastMsg.id,
           });
         }

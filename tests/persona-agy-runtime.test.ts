@@ -190,7 +190,17 @@ describe("AgyPersonaRuntime compliance & unit guards", () => {
     ).toBe(false);
 
     // Sensitive files are denied even inside allowedReadonlyPaths
-    for (const sensitive of [".env", "hato.toml", "hato.db", "antigravity-oauth-token"]) {
+    for (const sensitive of [
+      ".env",
+      "hato.toml",
+      "hato.toml.bak",
+      "mcp.toml",
+      "hato.db",
+      "antigravity-oauth-token",
+      ".ssh/custom_key",
+      "cert.pem",
+      "priv.key",
+    ]) {
       expect(
         evaluateAcpPermissionRequest({
           ...baseOpts,
@@ -364,7 +374,7 @@ describe("AgyPersonaRuntime end-to-end with mock ACP agent", () => {
       scriptPath,
       `
 import { createInterface } from "node:readline";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Client } from ${JSON.stringify(sdkClientPath)};
 import { StreamableHTTPClientTransport } from ${JSON.stringify(sdkHttpPath)};
 
@@ -448,6 +458,12 @@ rl.on("line", async (line) => {
     return;
   }
   if (msg.method === "session/set_config_option") {
+    if (seenPromptsPath) {
+      const cfgLogPath = seenPromptsPath + ".config-opts.json";
+      const prev = existsSync(cfgLogPath) ? JSON.parse(readFileSync(cfgLogPath, "utf8")) : [];
+      prev.push({ configId: msg.params?.configId, value: msg.params?.value });
+      writeFileSync(cfgLogPath, JSON.stringify(prev), "utf8");
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     return;
   }
@@ -494,6 +510,16 @@ rl.on("line", async (line) => {
         jsonrpc: "2.0",
         id: msg.id,
         result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 80, totalTokens: 190 } },
+      });
+      return;
+    }
+
+    if (text.includes("REPLY_LITERAL_NO_REPLY")) {
+      await mcpClient!.callTool({ name: "reply", arguments: { text: "[NO_REPLY]" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 4, cachedReadTokens: 20, totalTokens: 74 } },
       });
       return;
     }
@@ -1008,6 +1034,177 @@ hindsight_llm = "faux-provider/faux-persona-1"
       expect(bubbles2[0]).toContain("未能正常发出");
       expect(bubbles2[0]).not.toContain("RAW_UNPROXIED_TEXT");
     } finally {
+      await close();
+    }
+  });
+
+  test("handleUserBatch includes attachment paths, attachment summaries, and replyToId context in ACP prompt", async () => {
+    const { runtime, repo, seenPromptsPath, close } = makeRuntime();
+    try {
+      repo.appendRawMessage({
+        canonicalUserId: "owner",
+        channel: "qq",
+        platformMsgId: "qq_prev_1",
+        role: "assistant",
+        content: "请把工具压缩包发给我呀",
+        createdAt: Date.now() - 1000,
+      });
+
+      const batch: InboundBatch = {
+        canonicalUserId: "owner",
+        originChannel: "qq",
+        originPlatformUserId: "qq_owner_1",
+        platformMsgIds: ["qq_att_1"],
+        latestPlatformMsgId: "qq_att_1",
+        replyToPlatformMsgId: "qq_prev_1",
+        firstTimestampMs: Date.now(),
+        lastTimestampMs: Date.now(),
+        combinedText: "",
+        attachments: [
+          {
+            kind: "file",
+            filename: "CardTool 3.16.zip",
+            mimeType: "application/zip",
+            localPath: "/tmp/media/inbound/cardtool.zip",
+          },
+          {
+            kind: "file",
+            filename: "broken.bin",
+            summary: "附件下载失败（HTTP 502，未能保存本地副本）",
+          },
+        ],
+      };
+
+      const bubbles: string[] = [];
+      await runtime.handleUserBatch(batch, [], {
+        sendBubblesToUser: async (b) => {
+          bubbles.push(...b);
+        },
+      });
+      expect(bubbles.length).toBeGreaterThan(0);
+
+      const prompts: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      const lastPrompt = prompts[prompts.length - 1] ?? "";
+      expect(lastPrompt).toContain('[Reply to your message: "请把工具压缩包发给我呀"]');
+      expect(lastPrompt).toContain("[Attachment file: CardTool 3.16.zip (path: /tmp/media/inbound/cardtool.zip)]");
+      expect(lastPrompt).toContain("[Attachment file: 附件下载失败（HTTP 502，未能保存本地副本）]");
+    } finally {
+      await close();
+    }
+  });
+
+  test("updateConfig pushes session/set_config_option to an active idle AGY session and toggles MCP coreToolsOnly", async () => {
+    const { runtime, seenPromptsPath, close } = makeRuntime();
+    try {
+      await runtime.handleUserBatch(makeBatch("hello", "m-hot-1"), [], {
+        sendBubblesToUser: async () => {},
+      });
+
+      const cfgLogPath = seenPromptsPath + ".config-opts.json";
+      const beforeOpts: Array<{ configId: string; value: string }> = existsSync(cfgLogPath)
+        ? JSON.parse(readFileSync(cfgLogPath, "utf8"))
+        : [];
+      const countBefore = beforeOpts.length;
+
+      const updatedCfg = createDefaultHatoConfig();
+      updatedCfg.persona = {
+        loop: "agy",
+        agy: {
+          command: "bun",
+          model: "claude-sonnet-4-thinking",
+          core_tools_only: false,
+        },
+      };
+      runtime.updateConfig(updatedCfg);
+
+      const deadline = Date.now() + 2000;
+      let afterOpts: Array<{ configId: string; value: string }> = [];
+      while (Date.now() < deadline) {
+        if (existsSync(cfgLogPath)) {
+          afterOpts = JSON.parse(readFileSync(cfgLogPath, "utf8"));
+          if (afterOpts.length > countBefore) break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(afterOpts.length).toBeGreaterThan(countBefore);
+      expect(afterOpts.some((o) => o.configId === "model" && o.value === "claude-sonnet-4-thinking")).toBe(true);
+
+      const internalMcp = (runtime as unknown as { mcpServer: { listExposedTools: () => Array<{ name: string }> } }).mcpServer;
+      expect(internalMcp.listExposedTools().some((t) => t.name === "self_config" || t.name === "calc")).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("external DB updates sync once after refreshTranscriptFromDb and narrateBackgroundEvent filters [NO_REPLY], warns on drop, and writes turn_traces", async () => {
+    const { runtime, repo, seenPromptsPath, close } = makeRuntime();
+    const origWarn = console.warn;
+    const warnLines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnLines.push(args.map((a) => String(a)).join(" "));
+      origWarn(...args);
+    };
+    try {
+      // Simulate a message routed externally (e.g. needs_input ticket message) + refreshTranscriptFromDb()
+      repo.appendRawMessage({
+        canonicalUserId: "owner",
+        channel: "qq",
+        role: "user",
+        content: "补充工单说明：用 unzip 解压后再改名",
+        createdAt: Date.now() - 10_000,
+      });
+      runtime.refreshTranscriptFromDb();
+
+      await runtime.handleUserBatch(makeBatch("继续聊聊", "m-ext-1"), [], {
+        sendBubblesToUser: async () => {},
+      });
+      await runtime.handleUserBatch(makeBatch("再来一句", "m-ext-2"), [], {
+        sendBubblesToUser: async () => {},
+      });
+
+      const prompts: string[] = JSON.parse(readFileSync(seenPromptsPath, "utf8"));
+      const firstPrompt = prompts[0] ?? "";
+      const secondPrompt = prompts[1] ?? "";
+      expect(firstPrompt).toContain("<external_context_updates>");
+      expect(firstPrompt).toContain("补充工单说明：用 unzip 解压后再改名");
+      expect(secondPrompt).not.toContain("补充工单说明：用 unzip 解压后再改名");
+
+      // narrateBackgroundEvent with reply("[NO_REPLY]") -> returns ["[NO_REPLY]"] and does NOT persist assistant text
+      const hotBeforeNoReply = repo.getHotMessages("owner", 0).length;
+      const noReplyOut = await runtime.narrateBackgroundEvent({
+        canonicalUserId: "owner",
+        channel: "qq",
+        eventSummary: "检查提醒",
+        promptInstruction: "REPLY_LITERAL_NO_REPLY",
+        persistEvent: false,
+      });
+      expect(noReplyOut).toEqual(["[NO_REPLY]"]);
+      expect(repo.getHotMessages("owner", 0).length).toBe(hotBeforeNoReply);
+
+      // narrateBackgroundEvent with missing reply/no_reply -> logs warn & returns []
+      const dropOut = await runtime.narrateBackgroundEvent({
+        canonicalUserId: "owner",
+        channel: "qq",
+        eventSummary: "静默事件",
+        promptInstruction: "ALWAYS_DROP_REPLY",
+        persistEvent: false,
+      });
+      expect(dropOut).toEqual([]);
+      expect(warnLines.some((l) => l.includes("agy narration ended without calling reply or no_reply"))).toBe(true);
+
+      // Normal narration records turn_traces row
+      const narrOut = await runtime.narrateBackgroundEvent({
+        canonicalUserId: "owner",
+        channel: "qq",
+        eventSummary: "[工单完成] CardTool",
+        promptInstruction: "请自然播报工单完成",
+      });
+      expect(narrOut.length).toBeGreaterThan(0);
+      const latestTrace = repo.getLatestTurnTrace("owner");
+      expect(latestTrace?.provider).toBe("agy-acp");
+      expect(latestTrace?.userPreview).toContain("[narration]");
+    } finally {
+      console.warn = origWarn;
       await close();
     }
   });

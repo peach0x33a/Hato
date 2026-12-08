@@ -14,8 +14,9 @@ import { writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { CompactionManager } from "../src/memory/compaction.js";
-import { MemoryCurator } from "../src/memory/curator.js";
+import { isBackgroundTicketOpenLoop, MemoryCurator } from "../src/memory/curator.js";
 import { MemoryEchoStore } from "../src/memory/memoryecho.js";
+import { type MemoryStore } from "../src/memory/store.js";
 import { PersonaRuntime } from "../src/persona/agent.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 
@@ -383,5 +384,102 @@ hindsight_llm = "faux-provider/faux-model-1"
     dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
     await new Promise<void>((resolveClose) => mockServer.close(() => resolveClose()));
+  }
+});
+
+test("isBackgroundTicketOpenLoop blocks worker/ticket progress items and curator stores notifyChannel='default'", async () => {
+  const now = Date.now();
+  const recentTickets = [
+    {
+      ticketId: "t_8f446d02",
+      briefTitle: "处理 CardTool 3.16.zip 权限与说明",
+      status: "needs_input",
+      createdAt: now - 60_000,
+      updatedAt: now - 30_000,
+    },
+  ];
+  assert.equal(isBackgroundTicketOpenLoop("检查工单 t_8f446d02 进展", recentTickets, now), true);
+  assert.equal(isBackgroundTicketOpenLoop("关注 CardTool 3.16.zip 文件处理结果", recentTickets, now), true);
+  assert.equal(isBackgroundTicketOpenLoop("关心用户明天牙科复诊情况", recentTickets, now), false);
+
+  const faux = fauxProvider({
+    api: "hato-faux-api",
+    provider: "faux-provider",
+    models: [{ id: "faux-curator-1", name: "Faux Curator" }],
+    tokensPerSecond: 10000,
+  });
+  faux.setResponses([
+    () =>
+      fauxAssistantMessage(
+        JSON.stringify({
+          persona: [],
+          tech: [],
+          open_loops: [
+            { content: "跟进 CardTool 3.16.zip 文件处理进展", due_at: "2099-05-01 10:00" },
+            { content: "关心主人牙科复诊恢复情况", due_at: "2099-05-01 11:00" },
+          ],
+        }),
+      ),
+  ]);
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-curator-openloop-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.sqlite = join(tempDir, "hato.db");
+  cfg.owner.proactive_channel = "tg";
+  writeHatoConfig(hatoTomlPath, cfg, { backup: false });
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "faux-provider/faux-curator-1"
+router = "faux-provider/faux-curator-1"
+curator = "faux-provider/faux-curator-1"
+worker = "faux-provider/faux-curator-1"
+hindsight_llm = "faux-provider/faux-curator-1"
+[providers]
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(cfg.paths.sqlite);
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+    repo.ensureOwner({ canonicalUserId: "owner", timezone: "Asia/Shanghai", proactiveChannel: "tg" });
+    repo.appendRawMessage({
+      canonicalUserId: "owner",
+      channel: "qq",
+      role: "user",
+      content: "明天早上十一点要去牙科复诊",
+      createdAt: now - 5_000,
+    });
+    repo.createTicket({
+      id: "t_8f446d02",
+      canonicalUserId: "owner",
+      status: "needs_input",
+      backend: "builtin-pi",
+      originChannel: "qq",
+      briefTitle: "处理 CardTool 3.16.zip 权限与说明",
+      mandateJson: "{}",
+    });
+
+    const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+    const proxyRouter = new ScopedProxyRouter([]);
+    const stubStore = {
+      providerName: "memoryecho",
+      endpointKey: null,
+      isConfigured: () => true,
+    } as unknown as MemoryStore;
+    const curator = new MemoryCurator(cfg, registry, proxyRouter, repo, stubStore);
+    await curator.retainPending("owner", { includeDeniedRetries: true });
+
+    const loops = repo.listOpenLoops("owner", 20);
+    assert.equal(loops.length, 1);
+    assert.equal(loops[0]?.content, "关心主人牙科复诊恢复情况");
+    assert.equal(loops[0]?.notifyChannel, "default");
+    curator.dispose();
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

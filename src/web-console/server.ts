@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { queryAgyUsage, resolveAgyUsageContext } from "../agy/usage.js";
 import {
   buildTicketSummaryView,
@@ -31,6 +30,11 @@ import {
   validateHatoConfigObject,
   type HatoConfig,
 } from "../config/app.js";
+import {
+  AGY_PERSONA_SLOT_ERROR,
+  isAgyPersonaActive,
+  resolveEffectiveSlotViews,
+} from "../config/effective-slots.js";
 import type { ModelRegistry } from "../config/models.js";
 import { ModelsDevRegistry } from "../config/models-dev.js";
 import { fetchUpstreamModels } from "../config/upstream-models.js";
@@ -1604,29 +1608,7 @@ export class WebConsoleServer {
   }
 
   private buildSlotViews(registry: ModelRegistry) {
-    const personaLoopCfg = resolvePersonaLoopConfig(this.deps.getConfig());
-    return registry.listSlots().map((s) => {
-      if (s.slot === "persona" && personaLoopCfg.loop === "agy") {
-        return {
-          slot: s.slot,
-          target: `agy/${personaLoopCfg.agy.model}`,
-          api: "agy-acp",
-          baseUrl: "",
-          thinkingLevel: undefined,
-          supportedThinkingLevels: [],
-          reasoning: false,
-        };
-      }
-      return {
-        slot: s.slot,
-        target: s.target,
-        api: String(s.model.api),
-        baseUrl: s.model.baseUrl,
-        thinkingLevel: registry.resolveSlotThinkingLevel(s.slot),
-        supportedThinkingLevels: getSupportedThinkingLevels(s.model),
-        reasoning: Boolean(s.model.reasoning),
-      };
-    });
+    return resolveEffectiveSlotViews(this.deps.getConfig(), registry);
   }
 
   private buildPromptLayersSnapshot(hatoConfig: HatoConfig) {
@@ -1751,6 +1733,10 @@ export class WebConsoleServer {
     const slot = typeof payload.slot === "string" ? payload.slot.trim() : "";
     if (!slot) {
       sendJson(res, 400, { ok: false, error: "请提供有效的模型槽位" });
+      return;
+    }
+    if (slot === "persona" && isAgyPersonaActive(this.deps.getConfig())) {
+      sendJson(res, 400, { ok: false, error: AGY_PERSONA_SLOT_ERROR });
       return;
     }
     const level = typeof payload.level === "string" ? payload.level.trim() : null;
@@ -2128,12 +2114,34 @@ export class WebConsoleServer {
     }
 
     if (target === "persona") {
-      results.persona = await probeModelSlot({
-        slot: "persona",
-        modelRegistry,
-        proxyRouter,
-        envOverrides: envMap,
-      });
+      if (isAgyPersonaActive(hato)) {
+        const loopCfg = resolvePersonaLoopConfig(hato);
+        const startedAt = Date.now();
+        const agyProbe = await probePersonaAgyModels(hato, {
+          proxyEnv: proxyRouter.getWorkerProxyEnv("llm-calling"),
+        });
+        results.persona = {
+          ok: agyProbe.installed && !agyProbe.error,
+          slot: "persona",
+          target: `agy/${loopCfg.agy.model}`,
+          providerSlug: "agy",
+          api: "agy-acp",
+          baseUrl: agyProbe.resolvedPath ?? "",
+          apiKeyEnv: "",
+          latencyMs: Date.now() - startedAt,
+          proxy: proxyRouter.resolveScope("llm-calling"),
+          ...(agyProbe.installed && !agyProbe.error
+            ? { replyPreview: `ACP CLI 就绪 (models=${agyProbe.models.length})` }
+            : { error: agyProbe.error ?? `未检测到 ${agyProbe.command}` }),
+        };
+      } else {
+        results.persona = await probeModelSlot({
+          slot: "persona",
+          modelRegistry,
+          proxyRouter,
+          envOverrides: envMap,
+        });
+      }
     }
 
     if (target === "all" || target === "tavily") {

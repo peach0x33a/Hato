@@ -19,6 +19,11 @@ import {
   validateHatoConfigObject,
   type HatoConfig,
 } from "../config/app.js";
+import {
+  AGY_PERSONA_SLOT_ERROR,
+  isAgyPersonaActive,
+  resolveEffectiveSlotViews,
+} from "../config/effective-slots.js";
 import type { ModelRegistry } from "../config/models.js";
 import { ConfigMutationService } from "../config/mutation.js";
 import type { HatoRepository } from "../db/repo.js";
@@ -218,6 +223,13 @@ export function validateSelfConfigInput(
         details: { ok: false },
       };
     }
+    if (slot === "persona" && isAgyPersonaActive(cfg)) {
+      return {
+        ok: false,
+        summary: AGY_PERSONA_SLOT_ERROR,
+        details: { ok: false, slot },
+      };
+    }
     const validSlots = new Set<string>(registry.listSlots().map((s) => s.slot));
     if (!validSlots.has(slot)) {
       return {
@@ -249,6 +261,13 @@ export function validateSelfConfigInput(
         ok: false,
         summary: "set_thinking_level 需要提供 thinking_level（auto/off/minimal/low/medium/high/xhigh/max）。",
         details: { ok: false },
+      };
+    }
+    if (slot === "persona" && isAgyPersonaActive(cfg)) {
+      return {
+        ok: false,
+        summary: AGY_PERSONA_SLOT_ERROR,
+        details: { ok: false, slot },
       };
     }
     const validSlots = new Set<string>(registry.listSlots().map((s) => s.slot));
@@ -433,12 +452,13 @@ export async function runSelfConfigAction(
         },
       },
       editable_config_paths: [...ALLOWED_SELF_CONFIG_PATHS].sort(),
-      model_slots: registry.listSlots().map((s) => ({
+      model_slots: resolveEffectiveSlotViews(cfg, registry).map((s) => ({
         slot: s.slot,
         target: s.target,
-        api: String(s.model.api),
-        reasoning: Boolean(s.model.reasoning),
-        thinking_level: registry.resolveSlotThinkingLevel(s.slot),
+        api: s.api,
+        reasoning: s.reasoning,
+        thinking_level: s.thinkingLevel,
+        managed_by: s.managedBy,
       })),
       available_models: registry.listTargets(),
       prompts: {
@@ -526,6 +546,13 @@ export async function runSelfConfigAction(
         details: { ok: false },
       };
     }
+    if (slot === "persona" && isAgyPersonaActive(cfg)) {
+      return {
+        ok: false,
+        summary: AGY_PERSONA_SLOT_ERROR,
+        details: { ok: false, slot },
+      };
+    }
     const updated = registry.setSlotOverride(slot, target);
     logInfo("SELF_CONFIG", `switched model slot ${updated.slot} -> ${updated.target}`);
     return {
@@ -543,6 +570,13 @@ export async function runSelfConfigAction(
         ok: false,
         summary: "set_thinking_level 需要提供 thinking_level（auto/off/minimal/low/medium/high/xhigh/max）。",
         details: { ok: false },
+      };
+    }
+    if (slot === "persona" && isAgyPersonaActive(cfg)) {
+      return {
+        ok: false,
+        summary: AGY_PERSONA_SLOT_ERROR,
+        details: { ok: false, slot },
       };
     }
     const updated = registry.setSlotThinkingOverride(slot, level === "auto" ? null : level);

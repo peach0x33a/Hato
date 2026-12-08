@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -25,6 +25,14 @@ export interface StickerDownloadCandidate {
   sourceKind: "sticker_webp" | "sticker_video" | "sticker_thumb";
 }
 
+function allocateInboundMediaPath(dataDir: string, extOrFilename?: string): string {
+  const dir = resolve(dataDir, "media", "inbound");
+  mkdirSync(dir, { recursive: true });
+  const rawExt = extOrFilename ? extname(extOrFilename) || extOrFilename : "";
+  const safeExt = /^\.[a-zA-Z0-9]{1,8}$/.test(rawExt) ? rawExt.toLowerCase() : ".jpg";
+  return join(dir, `${Date.now()}_${randomBytes(3).toString("hex")}${safeExt}`);
+}
+
 /**
  * Persist an inbound media buffer to `<dataDir>/media/inbound/` so background workers
  * can inspect or reference it via `attachment.localPath`.
@@ -34,13 +42,93 @@ export function saveInboundMediaBuffer(
   buffer: Buffer,
   extOrFilename?: string,
 ): string {
-  const dir = resolve(dataDir, "media", "inbound");
-  mkdirSync(dir, { recursive: true });
-  const rawExt = extOrFilename ? extname(extOrFilename) || extOrFilename : "";
-  const safeExt = /^\.[a-zA-Z0-9]{1,8}$/.test(rawExt) ? rawExt.toLowerCase() : ".jpg";
-  const filePath = join(dir, `${Date.now()}_${randomBytes(3).toString("hex")}${safeExt}`);
+  const filePath = allocateInboundMediaPath(dataDir, extOrFilename);
   writeFileSync(filePath, buffer);
   return filePath;
+}
+
+/**
+ * Stream an inbound attachment directly to `<dataDir>/media/inbound/` without buffering
+ * large binaries in RAM. Enforces `maxBytes` incrementally and removes partial files on failure.
+ */
+export async function saveInboundMediaStream(params: {
+  dataDir: string;
+  stream: ReadableStream<Uint8Array>;
+  maxBytes: number;
+  extOrFilename?: string;
+}): Promise<{ filePath: string; byteLength: number; headBytes: Buffer }> {
+  const filePath = allocateInboundMediaPath(params.dataDir, params.extOrFilename);
+  const writer = createWriteStream(filePath);
+  const reader = params.stream.getReader();
+  const headChunks: Buffer[] = [];
+  let headLength = 0;
+  let byteLength = 0;
+
+  const writeChunk = (chunk: Uint8Array): Promise<void> =>
+    new Promise((resolveWrite, rejectWrite) => {
+      if (writer.write(chunk)) {
+        resolveWrite();
+        return;
+      }
+      const onDrain = () => {
+        cleanup();
+        resolveWrite();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        rejectWrite(err);
+      };
+      const cleanup = () => {
+        writer.off("drain", onDrain);
+        writer.off("error", onError);
+      };
+      writer.on("drain", onDrain);
+      writer.on("error", onError);
+    });
+
+  const finishWriter = (): Promise<void> =>
+    new Promise((resolveEnd, rejectEnd) => {
+      writer.once("finish", resolveEnd);
+      writer.once("error", rejectEnd);
+      writer.end();
+    });
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      byteLength += value.byteLength;
+      if (byteLength > params.maxBytes) {
+        throw new Error(`attachment exceeds ${params.maxBytes} bytes limit`);
+      }
+      if (headLength < 64) {
+        const sliceLen = Math.min(64 - headLength, value.byteLength);
+        headChunks.push(Buffer.from(value.subarray(0, sliceLen)));
+        headLength += sliceLen;
+      }
+      await writeChunk(value);
+    }
+    await finishWriter();
+    return {
+      filePath,
+      byteLength,
+      headBytes: Buffer.concat(headChunks),
+    };
+  } catch (err) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore reader cancel failure
+    }
+    try {
+      writer.destroy();
+    } catch {
+      // ignore stream destroy failure
+    }
+    rmSync(filePath, { force: true });
+    throw err;
+  }
 }
 
 /**

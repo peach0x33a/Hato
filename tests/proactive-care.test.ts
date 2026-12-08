@@ -3,10 +3,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ActorLock } from "../src/bus/actor-bus.js";
+import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
-import { ProactiveCareScheduler } from "../src/dispatch/proactive-care.js";
+import {
+  deliverProactiveBubblesWithFallback,
+  ProactiveCareScheduler,
+  resolveImOutboundTarget,
+} from "../src/dispatch/proactive-care.js";
+import type { ChannelAdapter } from "../src/gateway/types.js";
 import { parseCuratorExtractionJson } from "../src/memory/curator.js";
+import { createPersonaReadOnlyTools } from "../src/persona/tools.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { parseLocalDateTimeToEpochMs } from "../src/time/clock.js";
 
@@ -195,6 +202,115 @@ describe("proactive-care", () => {
       expect(afterFail.status).toBe("pending");
       expect(afterFail.unansweredStreak).toBe(0);
       expect(afterFail.dueAt).toBeGreaterThan(now);
+
+      dbHandle.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("schedule_care stores notifyChannel='default', resolveImOutboundTarget enforces fallback_channel, and partial bubble fallback skips sent bubbles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hato-proactive-routing-"));
+    try {
+      const dbHandle = openDatabase(join(dir, "test.db"));
+      const repo = new HatoRepository(dbHandle.db);
+      repo.ensureOwner({
+        canonicalUserId: "u1",
+        timezone: "Asia/Singapore",
+        proactiveChannel: "tg",
+      });
+
+      const cfg = createDefaultHatoConfig();
+      cfg.owner.proactive_channel = "tg";
+      cfg.gateway.qq.fallback_channel = "none";
+
+      const tools = createPersonaReadOnlyTools({
+        repo,
+        canonicalUserId: "u1",
+        getTimezone: () => "Asia/Singapore",
+        getHatoConfig: () => cfg,
+        proxyRouter: new ScopedProxyRouter([]),
+      });
+      const scheduleCare = tools.find((t) => t.name === "schedule_care")!;
+      await scheduleCare.execute("sc-1", { content: "睡觉前喝温水", delay_minutes: 30 });
+      const savedLoops = repo.listOpenLoops("u1", 10);
+      expect(savedLoops).toHaveLength(1);
+      expect(savedLoops[0]?.notifyChannel).toBe("default");
+
+      const tgSent: string[] = [];
+      const qqSent: string[] = [];
+      const makeMockAdapter = (channel: "tg" | "qq", failSecond = false): ChannelAdapter => {
+        let callCount = 0;
+        return {
+          capabilities: {
+            channel,
+            maxBubblesPerTurn: 4,
+            supportsInlineConfirm: false,
+            supportsDirectFileUpload: false,
+            proactiveSupported: true,
+          },
+          start: async () => {},
+          stop: async () => {},
+          sendText: async () => undefined,
+          sendBubbles: async (_targetId, bubbles) => {
+            callCount += 1;
+            if (channel === "qq" && failSecond && callCount === 2) {
+              throw new Error("QQ quota exceeded");
+            }
+            if (channel === "tg") tgSent.push(...bubbles);
+            else qqSent.push(...bubbles);
+            return bubbles.map((_, idx) => `${channel}_${callCount}_${idx}`);
+          },
+        };
+      };
+
+      const tgAdapter = makeMockAdapter("tg");
+      const qqAdapter = makeMockAdapter("qq", true);
+
+      // 1. Dynamic default: switches from tg -> qq when cfg.owner.proactive_channel updates
+      cfg.owner.proactive_channel = "qq";
+      const resolvedQq = resolveImOutboundTarget({
+        hatoConfig: cfg,
+        lastActiveImChannel: "tg",
+        tg: { adapter: tgAdapter, targetId: "tg_1" },
+        qq: { adapter: qqAdapter, targetId: "qq_1", online: true },
+      });
+      expect(resolvedQq?.channel).toBe("qq");
+
+      // 2. last_active = qq with offline QQ and fallback_channel='none' must NOT leak to TG
+      cfg.owner.proactive_channel = "last_active";
+      cfg.gateway.qq.fallback_channel = "none";
+      const strictNoFallback = resolveImOutboundTarget({
+        hatoConfig: cfg,
+        lastActiveImChannel: "qq",
+        tg: { adapter: tgAdapter, targetId: "tg_1" },
+        qq: { adapter: qqAdapter, targetId: "qq_1", online: false },
+      });
+      expect(strictNoFallback?.channel).toBe("qq");
+
+      // 3. When fallback_channel='tg' and QQ offline, fallback resolves to TG
+      cfg.gateway.qq.fallback_channel = "tg";
+      const explicitFallback = resolveImOutboundTarget({
+        hatoConfig: cfg,
+        lastActiveImChannel: "qq",
+        tg: { adapter: tgAdapter, targetId: "tg_1" },
+        qq: { adapter: qqAdapter, targetId: "qq_1", online: false },
+      });
+      expect(explicitFallback?.channel).toBe("tg");
+
+      // 4. Partial bubble failure on QQ sends ONLY remaining unsent bubbles to TG
+      const partialRes = await deliverProactiveBubblesWithFallback({
+        bubbles: ["B1", "B2", "B3"],
+        outbound: { channel: "qq", adapter: qqAdapter, targetId: "qq_1" },
+        delayMsRange: [0, 0],
+        canFallbackToTg: true,
+        tgAdapter,
+        tgTargetId: "tg_1",
+        sleepFn: async () => {},
+      });
+      expect(partialRes.deliveredChannel).toBe("tg");
+      expect(qqSent).toEqual(["B1"]);
+      expect(tgSent).toEqual(["B2", "B3"]);
 
       dbHandle.close();
     } finally {

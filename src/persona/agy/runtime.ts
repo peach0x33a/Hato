@@ -16,9 +16,13 @@ import type { McpClientPool } from "../../mcp/pool.js";
 import type { MemoryRecallItem, MemoryStore } from "../../memory/store.js";
 import type { LiveTraceTracker } from "../../stats/live-trace.js";
 import { logInfo, logWarn, summarizeError } from "../../utils/logger.js";
-import type { ActiveTurnInterruptOutcome, PersonaTurnOutput } from "../agent.js";
+import { isNoReplyOutput, type ActiveTurnInterruptOutcome, type PersonaTurnOutput } from "../agent.js";
 import { summarizeCompactionWithCurator } from "../compaction-summarizer.js";
-import { buildEphemeralContextBlock, NARRATION_STYLE_ANCHOR } from "../context.js";
+import {
+  buildEphemeralContextBlock,
+  NARRATION_STYLE_ANCHOR,
+  rawRecordToAgentMessage,
+} from "../context.js";
 import { loadPersonaPromptBundle } from "../prompt-loader.js";
 import type {
   IPersonaRuntime,
@@ -74,6 +78,15 @@ function formatRecalledMemoryTail(items: readonly MemoryRecallItem[]): string {
   return `<recalled_memory>\n${lines.join("\n")}\n</recalled_memory>`;
 }
 
+function trackBoundedId(set: Set<string>, id: string | null | undefined, limit = 500): void {
+  if (!id) return;
+  set.add(id);
+  if (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
+
 export interface AgyPersonaRuntimeOptions {
   workspaceDir?: string;
   spawnProcess?: typeof spawn;
@@ -123,6 +136,12 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   private turnDispatchedTicketIds = new Set<string>();
   private turnInspectTicketsCount = 0;
   private activeTurnRecalledIds = new Set<string>();
+  private ownPersistedMsgIds = new Set<string>();
+  private injectedExternalMsgIds = new Set<string>();
+  private syncFloorMs = Date.now();
+  private externalDbDirty = false;
+  private activeNarrationToolCalls: string[] | null = null;
+  private readonly mcpCoreToolsOnlyOverride?: boolean;
 
   constructor(
     private hatoConfig: HatoConfig,
@@ -142,6 +161,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.reloadPromptAndWorkspace();
     this.allTools = this.buildTools();
 
+    this.mcpCoreToolsOnlyOverride = options?.mcpCoreToolsOnly;
     this.mcpServer = new HatoToolsHttpMcpServer({
       getTools: () => this.allTools,
       coreToolsOnly: options?.mcpCoreToolsOnly ?? loopCfg.agy.coreToolsOnly,
@@ -229,10 +249,16 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         incrementInspectTicketsCount: () => ++this.turnInspectTicketsCount,
       },
       onDispatchedTask: (params) => {
-        recordDispatchedTaskExecutedEvent(this.repo, params);
+        trackBoundedId(
+          this.ownPersistedMsgIds,
+          recordDispatchedTaskExecutedEvent(this.repo, params).id,
+        );
       },
       onSentFile: (params) => {
-        recordSentFileExecutedEvent(this.repo, params);
+        trackBoundedId(
+          this.ownPersistedMsgIds,
+          recordSentFileExecutedEvent(this.repo, params).id,
+        );
       },
       onPersonaThinkingLevelChanged: () => {
         // Managed by agy session config
@@ -242,12 +268,15 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         this.allTools = this.buildTools();
       },
       isTurnActive: () => Boolean(this.activeTurn),
-      markPendingTranscriptRefresh: () => {},
+      markPendingTranscriptRefresh: () => {
+        this.refreshTranscriptFromDb();
+      },
       onMemoryRecalled: (ids) => {
         for (const id of ids) this.activeTurnRecalledIds.add(id);
       },
       onBeforeToolExecute: async (toolName) => {
         this.activeTurn?.toolCalls.push(toolName);
+        this.activeNarrationToolCalls?.push(toolName);
       },
     });
   }
@@ -278,6 +307,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       this.memoryStore = nextMemoryStore;
     }
     const loopCfg = resolvePersonaLoopConfig(nextConfig);
+    this.browserRuntime.updateConfig(nextConfig);
+    this.mcpServer.setCoreToolsOnly(this.mcpCoreToolsOnlyOverride ?? loopCfg.agy.coreToolsOnly);
     this.acpSession.updateRuntimeOptions({
       model: loopCfg.agy.model,
       effort: loopCfg.agy.effort,
@@ -289,6 +320,9 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     if (!this.activeTurn) {
       this.allTools = this.buildTools();
     }
+    void this.acpSession.syncActiveSessionPreferences().catch((err) => {
+      logWarn("PERSONA", `ACP sync preferences failed: ${summarizeError(err)}`);
+    });
   }
 
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void {
@@ -318,7 +352,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   }
 
   refreshTranscriptFromDb(): void {
-    // agy maintains its own resident session transcript
+    this.externalDbDirty = true;
   }
 
   resetSession(): void {
@@ -326,6 +360,126 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.repo.setRuntimeSetting(RUNTIME_SETTING_AGY_SESSION_ID, { sessionId: null });
     this.sessionInjectedMemoryIds.clear();
     this.pendingCancelBackfillBubbles = [];
+    this.ownPersistedMsgIds.clear();
+    this.injectedExternalMsgIds.clear();
+    this.syncFloorMs = Date.now();
+    this.externalDbDirty = false;
+  }
+
+  private collectExternalContextBlock(
+    canonicalUserId: string,
+    wmState: ReturnType<HatoRepository["getWorkingMemory"]>,
+    excludeIds?: Set<string>,
+  ): string | null {
+    const hotRows = this.repo.getHotMessages(
+      canonicalUserId,
+      wmState.compactedUntilTs,
+      wmState.compactedUntilMsgId,
+    );
+    const forceInclude = this.externalDbDirty;
+    this.externalDbDirty = false;
+    const unseen = hotRows.filter(
+      (row) =>
+        !this.ownPersistedMsgIds.has(row.id) &&
+        !this.injectedExternalMsgIds.has(row.id) &&
+        !excludeIds?.has(row.id) &&
+        (forceInclude || row.createdAt >= this.syncFloorMs),
+    );
+    if (unseen.length === 0) return null;
+
+    for (const row of unseen) {
+      trackBoundedId(this.injectedExternalMsgIds, row.id);
+    }
+    const lines: string[] = [];
+    for (const row of unseen.slice(-20)) {
+      const formatted = rawRecordToAgentMessage(row, this.repo);
+      let label = "对话记录";
+      let body = "";
+      if (formatted.role === "hato_user_batch") {
+        label = `用户 (${formatted.channel.toUpperCase()})`;
+        body = formatted.text;
+      } else if (formatted.role === "hato_persona_turn") {
+        label = `你的回复 (${formatted.channel.toUpperCase()})`;
+        body = formatted.text;
+      } else if (formatted.role === "hato_executed_event") {
+        label = "系统事件";
+        body = formatted.text;
+      } else {
+        body = row.content;
+      }
+      const clean = body.replace(/\s+/g, " ").trim().slice(0, 600);
+      if (clean) {
+        lines.push(`- [${label}] ${clean}`);
+      }
+    }
+    if (lines.length === 0) return null;
+    return `<external_context_updates>\n以下为你活跃轮次之外发生或路由到工单的近期上下文记录（系统已同步到当前视野）：\n${lines.join("\n")}\n</external_context_updates>`;
+  }
+
+  private computeOutcomeTiming(
+    outcome: AcpPromptOutcome | undefined,
+    turnStartPerf: number,
+  ): { latencyMs: number; ttftMs: number; tps: number | null; cacheHitRate: number } {
+    const latencyMs = Math.max(1, Math.round(performance.now() - turnStartPerf));
+    const ttftMs =
+      typeof outcome?.ttftMs === "number"
+        ? Math.min(latencyMs, Math.max(0, outcome.ttftMs))
+        : latencyMs;
+    const genDurationMs = Math.max(1, latencyMs - ttftMs);
+    const usage = outcome?.usage;
+    const outputTokens = usage?.outputTokens ?? 0;
+    const tps =
+      outputTokens > 0
+        ? Math.round((outputTokens / (genDurationMs / 1000)) * 10) / 10
+        : null;
+    const inputTokens = usage?.inputTokens ?? 0;
+    const cachedReadTokens = usage?.cachedReadTokens ?? 0;
+    const cachedWriteTokens = usage?.cachedWriteTokens ?? 0;
+    const totalIn = inputTokens + cachedReadTokens + cachedWriteTokens;
+    const cacheHitRate = totalIn > 0 ? cachedReadTokens / totalIn : 0;
+    return { latencyMs, ttftMs, tps, cacheHitRate };
+  }
+
+  private recordTurnTraceMetrics(params: {
+    canonicalUserId: string;
+    modelId: string;
+    outcome: AcpPromptOutcome | undefined;
+    turnStartPerf: number;
+    userPreview: string;
+    recalledIds: string[];
+    timeCardText: string;
+    toolCalls: string[];
+  }): { latencyMs: number; ttftMs: number; cacheHitRate: number; tps: number | null } {
+    const { latencyMs, ttftMs, tps, cacheHitRate } = this.computeOutcomeTiming(
+      params.outcome,
+      params.turnStartPerf,
+    );
+    const usage = params.outcome?.usage;
+    try {
+      this.repo.insertTurnTrace({
+        canonicalUserId: params.canonicalUserId,
+        slot: "persona",
+        provider: "agy-acp",
+        modelId: params.modelId,
+        api: "acp",
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        cacheReadTokens: usage?.cachedReadTokens ?? 0,
+        cacheWriteTokens: usage?.cachedWriteTokens ?? 0,
+        cacheHitRate,
+        ttftMs,
+        tps,
+        userPreview: params.userPreview,
+        recalledIds: params.recalledIds,
+        timeCardText: params.timeCardText,
+        toolCalls: params.toolCalls,
+        steps: [],
+        latencyMs,
+      });
+    } catch {
+      // ignore trace DB error
+    }
+    return { latencyMs, ttftMs, cacheHitRate, tps };
   }
 
   handleIncomingDuringActiveTurn(msg: InboundMessage): ActiveTurnInterruptOutcome {
@@ -350,7 +504,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     }
 
     turn.lastUserCreatedAt = Math.max(msg.timestampMs, Date.now(), turn.lastUserCreatedAt + 1);
-    this.repo.appendRawMessage({
+    const savedSteer = this.repo.appendRawMessage({
       canonicalUserId: msg.canonicalUserId,
       channel: msg.channel,
       platformMsgId: msg.platformMsgId,
@@ -360,6 +514,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       attachments: msg.attachments,
       createdAt: turn.lastUserCreatedAt,
     });
+    trackBoundedId(this.ownPersistedMsgIds, savedSteer.id);
     turn.receivedPlatformMessages.add(messageKey);
     turn.pendingSteerMessages.push(msg);
     if (turn.steerDebounceTimer) clearTimeout(turn.steerDebounceTimer);
@@ -412,6 +567,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.resetTurnCounters();
 
     const { savedUserMsg, wmState } = persistUserInboundBatch(this.repo, batch);
+    trackBoundedId(this.ownPersistedMsgIds, savedUserMsg.id);
     const turnStartPerf = performance.now();
     const isFreshSession = !this.acpSession.sessionId;
 
@@ -450,9 +606,20 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         `[system_notice: previous_turn_cancelled; already_sent_bubbles="${backfill.replace(/"/g, "'")}"]`,
       );
     }
+    const externalBlock = this.collectExternalContextBlock(
+      canonicalUserId,
+      wmState,
+      new Set([savedUserMsg.id]),
+    );
+    if (externalBlock) tailParts.push(externalBlock);
     tailParts.push(ephemeral.tailText);
 
-    const promptText = [batch.combinedText.trim(), ...tailParts].filter(Boolean).join("\n\n");
+    const formattedUserMsg = rawRecordToAgentMessage(savedUserMsg, this.repo);
+    const userPromptText =
+      formattedUserMsg.role === "hato_user_batch"
+        ? formattedUserMsg.text
+        : batch.combinedText.trim();
+    const promptText = [userPromptText.trim(), ...tailParts].filter(Boolean).join("\n\n");
     const blocks: AcpPromptBlock[] = [];
     for (const img of loadedImages.slice(0, 4)) {
       blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
@@ -614,17 +781,20 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     };
 
     if (outcome && (outcome.timedOut || outcome.error)) {
-      persistInterruptedTurn(
-        { repo: this.repo, hatoConfig: this.hatoConfig },
-        {
-          canonicalUserId,
-          channel: batch.originChannel,
-          minCreatedAt: turnState.lastUserCreatedAt + 1,
-          compactedUntilTs: wmState.compactedUntilTs,
-          compactedUntilMsgId: wmState.compactedUntilMsgId,
-          sentParts: turnState.sentBubbles,
-          err: outcome.error ?? "agy acp silent timeout",
-        },
+      trackBoundedId(
+        this.ownPersistedMsgIds,
+        persistInterruptedTurn(
+          { repo: this.repo, hatoConfig: this.hatoConfig },
+          {
+            canonicalUserId,
+            channel: batch.originChannel,
+            minCreatedAt: turnState.lastUserCreatedAt + 1,
+            compactedUntilTs: wmState.compactedUntilTs,
+            compactedUntilMsgId: wmState.compactedUntilMsgId,
+            sentParts: turnState.sentBubbles,
+            err: outcome.error ?? "agy acp silent timeout",
+          },
+        ),
       );
       if (outcome.timedOut) {
         await this.acpSession.close();
@@ -632,18 +802,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       throw new Error(outcome.error ?? "agy acp silent timeout");
     }
 
-    const ttftMs =
-      typeof outcome?.ttftMs === "number"
-        ? Math.min(latencyMs, Math.max(0, outcome.ttftMs))
-        : latencyMs;
-    const genDurationMs = Math.max(1, latencyMs - ttftMs);
-    const outputTokens = outcome?.usage.outputTokens ?? 0;
-    const tps =
-      outputTokens > 0
-        ? Math.round((outputTokens / (genDurationMs / 1000)) * 10) / 10
-        : null;
-
     if (!outcome || turnState.abortedByStop || outcome.stopReason === "cancelled") {
+      const cancelTiming = this.computeOutcomeTiming(outcome, turnStartPerf);
       return {
         rawText: "",
         bubbles: [],
@@ -653,10 +813,10 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
         abortedByStop: true,
         usage,
         toolCalls: turnState.toolCalls,
-        latencyMs,
-        ttftMs,
+        latencyMs: cancelTiming.latencyMs,
+        ttftMs: cancelTiming.ttftMs,
         cacheHitRate: 0,
-        tps,
+        tps: cancelTiming.tps,
       };
     }
 
@@ -664,29 +824,33 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       const delimiter = this.hatoConfig.gateway.bubbles.enabled
         ? this.hatoConfig.gateway.bubbles.delimiter
         : "\n";
-      this.repo.appendRawMessage({
+      const savedAssistant = this.repo.appendRawMessage({
         canonicalUserId,
         channel: batch.originChannel,
         role: "assistant",
         content: turnState.sentBubbles.join(delimiter),
         createdAt: Math.max(Date.now(), turnState.lastUserCreatedAt + 1),
       });
+      trackBoundedId(this.ownPersistedMsgIds, savedAssistant.id);
     } else if (!turnState.noReplyCalled && !options?.shouldSuppressSend?.()) {
       logWarn(
         "PERSONA",
         `agy turn ended without calling reply or no_reply (stopReason=${outcome.stopReason ?? "unknown"}); suppressing raw text per compliance guardrail`,
       );
-      persistInterruptedTurn(
-        { repo: this.repo, hatoConfig: this.hatoConfig },
-        {
-          canonicalUserId,
-          channel: batch.originChannel,
-          minCreatedAt: turnState.lastUserCreatedAt + 1,
-          compactedUntilTs: wmState.compactedUntilTs,
-          compactedUntilMsgId: wmState.compactedUntilMsgId,
-          sentParts: [],
-          err: "agy_no_reply_tool_invoked",
-        },
+      trackBoundedId(
+        this.ownPersistedMsgIds,
+        persistInterruptedTurn(
+          { repo: this.repo, hatoConfig: this.hatoConfig },
+          {
+            canonicalUserId,
+            channel: batch.originChannel,
+            minCreatedAt: turnState.lastUserCreatedAt + 1,
+            compactedUntilTs: wmState.compactedUntilTs,
+            compactedUntilMsgId: wmState.compactedUntilMsgId,
+            sentParts: [],
+            err: "agy_no_reply_tool_invoked",
+          },
+        ),
       );
       if (options?.sendBubblesToUser && !options.shouldSuppressSend?.()) {
         const fallbackNotice =
@@ -697,33 +861,16 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       }
     }
 
-    const totalIn =
-      outcome.usage.inputTokens + outcome.usage.cachedReadTokens + outcome.usage.cachedWriteTokens;
-    const cacheHitRate = totalIn > 0 ? outcome.usage.cachedReadTokens / totalIn : 0;
-    try {
-      this.repo.insertTurnTrace({
-        canonicalUserId,
-        slot: "persona",
-        provider: "agy-acp",
-        modelId: loopCfg.agy.model,
-        api: "acp",
-        inputTokens: outcome.usage.inputTokens,
-        outputTokens: outcome.usage.outputTokens,
-        cacheReadTokens: outcome.usage.cachedReadTokens,
-        cacheWriteTokens: outcome.usage.cachedWriteTokens,
-        cacheHitRate,
-        ttftMs,
-        tps,
-        userPreview: batch.combinedText.replace(/\s+/g, " ").trim().slice(0, 60),
-        recalledIds: [...this.activeTurnRecalledIds],
-        timeCardText: ephemeral.tailText,
-        toolCalls: turnState.toolCalls,
-        steps: [],
-        latencyMs,
-      });
-    } catch {
-      // ignore trace DB error
-    }
+    const { ttftMs, cacheHitRate, tps } = this.recordTurnTraceMetrics({
+      canonicalUserId,
+      modelId: loopCfg.agy.model,
+      outcome,
+      turnStartPerf,
+      userPreview: batch.combinedText.replace(/\s+/g, " ").trim().slice(0, 60),
+      recalledIds: [...this.activeTurnRecalledIds],
+      timeCardText: ephemeral.tailText,
+      toolCalls: turnState.toolCalls,
+    });
 
     return {
       // Bubbles were already streamed via `reply` MCP -> `options.sendBubblesToUser`.
@@ -746,16 +893,26 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     this.activeTurnOriginChannel = params.channel;
     this.resetTurnCounters();
 
+    const narrationStartPerf = performance.now();
+    const excludeIds = new Set<string>();
     if (params.persistEvent !== false) {
-      this.repo.appendRawMessage({
+      const savedEvt = this.repo.appendRawMessage({
         canonicalUserId: params.canonicalUserId,
         channel: params.channel,
         role: "executed_event",
         content: params.eventSummary,
         createdAt: Date.now(),
       });
+      trackBoundedId(this.ownPersistedMsgIds, savedEvt.id);
+      excludeIds.add(savedEvt.id);
     }
 
+    const wmState = this.repo.getWorkingMemory(params.canonicalUserId);
+    const externalBlock = this.collectExternalContextBlock(
+      params.canonicalUserId,
+      wmState,
+      excludeIds,
+    );
     const ephemeral = buildEphemeralContextBlock({
       nowMs: Date.now(),
       repo: this.repo,
@@ -763,10 +920,14 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       baseTimezone: this.hatoConfig.owner.timezone,
       quietHours: this.hatoConfig.owner.quiet_hours,
     });
-    const narrationText =
+    const narrationParts = [
       params.persistEvent !== false
-        ? `${params.promptInstruction}\n${NARRATION_STYLE_ANCHOR}\n\n${ephemeral.tailText}`
-        : `${params.promptInstruction}\n\n${ephemeral.tailText}`;
+        ? `${params.promptInstruction}\n${NARRATION_STYLE_ANCHOR}`
+        : params.promptInstruction,
+      externalBlock,
+      ephemeral.tailText,
+    ].filter(Boolean);
+    const narrationText = narrationParts.join("\n\n");
 
     const blocks: AcpPromptBlock[] = [];
     for (const img of (params.images ?? []).slice(0, 4)) {
@@ -776,26 +937,60 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
 
     const sentBubbles: string[] = [];
     let noReplyCalled = false;
+    const narrationToolCalls: string[] = [];
+    const loopCfg = resolvePersonaLoopConfig(this.hatoConfig);
+    const liveTraceId = `live_agy_narr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    this.liveTraceTracker?.start({
+      id: liveTraceId,
+      canonicalUserId: params.canonicalUserId,
+      slot: "persona",
+      provider: "agy-acp",
+      modelId: loopCfg.agy.model,
+      api: "acp",
+      userPreview: params.eventSummary.replace(/\s+/g, " ").trim().slice(0, 60) || null,
+      startedAt: Date.now(),
+      progressNote: "agy acp 后台播报中",
+    });
 
+    this.activeNarrationToolCalls = narrationToolCalls;
     this.activePhotoSender = params.sendPhotoToUser ?? null;
     this.browserRuntime?.setPhotoSender(params.sendPhotoToUser ?? null);
     this.mcpServer.setTurnSink({
       onReply: (text) => {
         const trimmed = text.trim();
-        if (trimmed) sentBubbles.push(trimmed);
+        if (!trimmed) return;
+        if (isNoReplyOutput(trimmed)) {
+          noReplyCalled = true;
+          return;
+        }
+        sentBubbles.push(trimmed);
       },
       onNoReply: () => {
         noReplyCalled = true;
       },
     });
 
+    let outcome: AcpPromptOutcome | undefined;
     try {
-      const loopCfg = resolvePersonaLoopConfig(this.hatoConfig);
       await this.acpSession.ensureSession([this.mcpServer.getAcpMcpServerSpec()]);
-      const outcome = await this.acpSession.sendPrompt(blocks, {
+      outcome = await this.acpSession.sendPrompt(blocks, {
         silentTimeoutMs: loopCfg.agy.silentTimeoutMs,
       });
+      this.recordTurnTraceMetrics({
+        canonicalUserId: params.canonicalUserId,
+        modelId: loopCfg.agy.model,
+        outcome,
+        turnStartPerf: narrationStartPerf,
+        userPreview: `[narration] ${params.eventSummary.replace(/\s+/g, " ").trim()}`.slice(0, 60),
+        recalledIds: [],
+        timeCardText: ephemeral.tailText,
+        toolCalls: narrationToolCalls,
+      });
       if (outcome.timedOut || outcome.error) {
+        logWarn(
+          "PERSONA",
+          `agy narration prompt error (${outcome.error ?? "silent timeout"}); event=${params.eventSummary.slice(0, 80)}`,
+        );
         if (params.fallbackMessage) return [params.fallbackMessage];
         if (params.fallbackToSummary) return [params.eventSummary];
         return [];
@@ -811,12 +1006,17 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
           content: sentBubbles.join(delimiter),
           createdAt: Date.now(),
         });
+        trackBoundedId(this.ownPersistedMsgIds, saved.id);
         params.onAssistantMessagePersisted?.(saved.id);
         return sentBubbles;
       }
       if (noReplyCalled) {
         return ["[NO_REPLY]"];
       }
+      logWarn(
+        "PERSONA",
+        `agy narration ended without calling reply or no_reply (stopReason=${outcome.stopReason ?? "unknown"}); event=${params.eventSummary.slice(0, 80)}`,
+      );
       if (params.fallbackMessage) return [params.fallbackMessage];
       return [];
     } catch (err) {
@@ -828,6 +1028,8 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       this.mcpServer.setTurnSink(null);
       this.activePhotoSender = null;
       this.browserRuntime?.setPhotoSender(null);
+      this.activeNarrationToolCalls = null;
+      this.liveTraceTracker?.finish(liveTraceId);
     }
   }
 

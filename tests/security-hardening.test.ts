@@ -293,6 +293,7 @@ test("Persona send_file allows normal host files but requires extra confirmation
 
     const repo = new HatoRepository(dbHandle.db);
     const cfg = createDefaultHatoConfig();
+    cfg.paths.workspaces_dir = tempDir;
     const proxyRouter = new ScopedProxyRouter([]);
     const bus = new EventBus();
     const confirmEvents: Array<{ ticketId: string; promptText: string }> = [];
@@ -383,6 +384,7 @@ test("Home binding requires Console unbind before /sethome, and pairing code loc
   try {
     const repo = new HatoRepository(dbHandle.db);
     const cfg = createDefaultHatoConfig();
+    cfg.paths.workspaces_dir = tempDir;
     cfg.owner.channels.tg.user_ids = [];
     cfg.owner.channels.qq.open_ids = [];
     writeHatoConfig(hatoPath, cfg, { backup: false });
@@ -578,6 +580,94 @@ confirm_tools = ["danger"]
     await assert.rejects(() => tools[0]!.execute("c1", {}), /未接入确认流程/);
   } finally {
     await pool.closeAll();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Persona read_artifact, send_file, and send_message enforce PoLP directory allowlist and sensitive file blocklist", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-polp-files-"));
+  const workspaceRoot = join(tempDir, "workspaces");
+  const outsideRoot = join(tempDir, "outside");
+  const sshDir = join(workspaceRoot, ".ssh");
+  mkdirSync(sshDir, { recursive: true });
+  mkdirSync(outsideRoot, { recursive: true });
+
+  const allowedFile = join(workspaceRoot, "report.txt");
+  const outsideFile = join(outsideRoot, "host.txt");
+  const outsideEnv = join(outsideRoot, ".env");
+  const bakFile = join(workspaceRoot, "hato.toml.bak");
+  const mcpFile = join(workspaceRoot, "mcp.toml");
+  const pemFile = join(workspaceRoot, "server.pem");
+  const keyFile = join(workspaceRoot, "tls.key");
+  const sshCustom = join(sshDir, "custom_key");
+  writeFileSync(allowedFile, "ok", "utf8");
+  writeFileSync(outsideFile, "secret-outside", "utf8");
+  writeFileSync(outsideEnv, "TOP_SECRET=1", "utf8");
+  writeFileSync(bakFile, "bak", "utf8");
+  writeFileSync(mcpFile, "[servers]", "utf8");
+  writeFileSync(pemFile, "PEM", "utf8");
+  writeFileSync(keyFile, "KEY", "utf8");
+  writeFileSync(sshCustom, "SSH", "utf8");
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+    const cfg = createDefaultHatoConfig();
+    cfg.paths.sqlite = join(tempDir, "hato.db");
+    cfg.paths.workspaces_dir = workspaceRoot;
+    let sendCalls = 0;
+    const tools = createPersonaReadOnlyTools({
+      repo,
+      canonicalUserId: "owner",
+      getTimezone: () => "Asia/Shanghai",
+      getHatoConfig: () => cfg,
+      proxyRouter: new ScopedProxyRouter([]),
+      onSendFile: async () => {
+        sendCalls += 1;
+        return { ok: true, message: "sent" };
+      },
+      onSendMessage: async () => {
+        sendCalls += 1;
+        return { ok: true, message: "sent" };
+      },
+      onRequestSensitiveFileConfirm: async () => ({
+        ok: true,
+        ticketId: "t_confirm",
+        message: "confirm",
+      }),
+    });
+
+    const readArtifactTool = tools.find((t) => t.name === "read_artifact")!;
+    const sendFileTool = tools.find((t) => t.name === "send_file")!;
+    const sendMessageTool = tools.find((t) => t.name === "send_message")!;
+
+    assert.equal((await readArtifactTool.execute("r1", { path: allowedFile })).details.ok, true);
+    assert.equal((await sendFileTool.execute("sf1", { path: allowedFile })).details.ok, true);
+    assert.equal((await sendMessageTool.execute("sm1", { channel: "qq", file_path: allowedFile })).details.ok, true);
+    assert.equal(sendCalls, 2);
+
+    // Files outside allowed directories (including outside .env!) are denied outright
+    for (const blockedOutside of [outsideFile, outsideEnv]) {
+      assert.equal((await readArtifactTool.execute("ro", { path: blockedOutside })).details.ok, false);
+      assert.equal((await sendFileTool.execute("sfo", { path: blockedOutside })).details.ok, false);
+      assert.equal(
+        (await sendMessageTool.execute("smo", { channel: "qq", file_path: blockedOutside })).details.ok,
+        false,
+      );
+    }
+
+    // Sensitive files even inside workspace_dir are denied outright without triggering .env confirm
+    for (const sensitivePath of [bakFile, mcpFile, pemFile, keyFile, sshCustom]) {
+      assert.equal((await readArtifactTool.execute("rs", { path: sensitivePath })).details.ok, false);
+      assert.equal((await sendFileTool.execute("sfs", { path: sensitivePath })).details.ok, false);
+      assert.equal(
+        (await sendMessageTool.execute("sms", { channel: "qq", file_path: sensitivePath })).details.ok,
+        false,
+      );
+    }
+    assert.equal(sendCalls, 2);
+  } finally {
+    dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
 });

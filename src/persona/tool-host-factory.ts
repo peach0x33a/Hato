@@ -13,7 +13,7 @@ import type { MarkdownImageRenderer } from "../render/markdown-image.js";
 import { probeTelegramGateway, updateTelegramBotProfile } from "../setup/probe.js";
 import type { StickerService } from "../stickers/service.js";
 import type { StickerStore } from "../stickers/store.js";
-import { summarizeError } from "../utils/logger.js";
+import { logWarn, summarizeError } from "../utils/logger.js";
 import type { WebConsoleServer } from "../web-console/server.js";
 import type { ImageGenJobRunner } from "./image-gen-runner.js";
 import type {
@@ -190,7 +190,12 @@ export function createPersonaToolHost(deps: PersonaToolHostFactoryDeps): Persona
               }
               const out = deps.resolveOutboundTarget(originChannel);
               if (out) {
-                void out.adapter.sendText(out.targetId, msg).catch(() => undefined);
+                void out.adapter.sendText(out.targetId, msg).catch((err) => {
+                  logWarn(
+                    out.channel.toUpperCase(),
+                    `failed to send sticker import notice: ${summarizeError(err)}`,
+                  );
+                });
               }
             },
           });

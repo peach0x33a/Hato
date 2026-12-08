@@ -154,7 +154,7 @@ export interface PersistInterruptedTurnParams {
 export function persistInterruptedTurn(
   deps: { repo: HatoRepository; hatoConfig: HatoConfig },
   params: PersistInterruptedTurnParams,
-): void {
+): string {
   const errorSummary = summarizeErrorForContext(params.err);
   const createdAt = Math.max(Date.now(), params.minCreatedAt);
   const sentParts = params.sentParts.map((p) => p.trim()).filter(Boolean);
@@ -190,14 +190,14 @@ export function persistInterruptedTurn(
             }),
             createdAt,
           });
-          return;
+          return msg.id;
         }
       }
       break;
     }
   }
 
-  deps.repo.appendRawMessage({
+  const saved = deps.repo.appendRawMessage({
     canonicalUserId: params.canonicalUserId,
     channel: params.channel,
     role: "assistant",
@@ -209,6 +209,7 @@ export function persistInterruptedTurn(
     }),
     createdAt,
   });
+  return saved.id;
 }
 
 /**

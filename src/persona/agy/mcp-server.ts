@@ -73,7 +73,7 @@ export class HatoToolsHttpMcpServer {
   private readonly bearerToken = randomBytes(24).toString("hex");
   private readonly transports = new Map<string, WebStandardStreamableHTTPServerTransport>();
   private readonly server: ReturnType<typeof Bun.serve>;
-  private readonly coreToolsOnly: boolean;
+  private coreToolsOnly: boolean;
   private turnSink: HatoToolsTurnSink | null = null;
   private callSeq = 0;
 
@@ -101,6 +101,10 @@ export class HatoToolsHttpMcpServer {
 
   setTurnSink(sink: HatoToolsTurnSink | null): void {
     this.turnSink = sink;
+  }
+
+  setCoreToolsOnly(value: boolean): void {
+    this.coreToolsOnly = value;
   }
 
   getAcpMcpServerSpec(): McpServer {

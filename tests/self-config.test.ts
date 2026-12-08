@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { EventBus } from "../src/bus/actor-bus.js";
 import { ConfirmationService } from "../src/gateway/confirmation.js";
 import { loadHatoConfig } from "../src/config/app.js";
+import { AGY_PERSONA_SLOT_ERROR, resolveEffectiveSlotViews } from "../src/config/effective-slots.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { writeHatoConfig } from "../src/config/store.js";
@@ -626,6 +627,132 @@ name = "m"
     assert.equal(confirmEvents.length, 0);
     assert.equal(reloadCount, 2);
     assert.deepEqual(repo.listRelationshipFacts(), []);
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("AGY mode resolves effective persona slot, blocks set_model_slot/set_thinking_level on persona, and keeps worker mutable", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-agy-slots-"));
+  const hatoTomlPath = join(tempDir, "hato.toml");
+  const modelsTomlPath = join(tempDir, "models.toml");
+  const cfg = createDefaultHatoConfig();
+  cfg.paths.sqlite = join(tempDir, "hato.db");
+  cfg.paths.prompts_dir = join(tempDir, "prompts");
+  cfg.persona = {
+    loop: "agy",
+    agy: {
+      command: "agy",
+      model: "claude-opus-4-6-thinking",
+      effort: "high",
+    },
+  };
+  writeHatoConfig(hatoTomlPath, cfg, { backup: false });
+  writeFileSync(
+    modelsTomlPath,
+    `[slots]
+persona = "p/legacy"
+router = "p/legacy"
+curator = "p/legacy"
+worker = "p/legacy"
+hindsight_llm = "p/legacy"
+
+[providers.p]
+api = "openai-completions"
+base_url = "https://example.com/v1"
+
+[[providers.p.models]]
+id = "legacy"
+name = "legacy"
+reasoning = true
+`,
+    "utf8",
+  );
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const proxyRouter = new ScopedProxyRouter([]);
+
+    const views = resolveEffectiveSlotViews(cfg, registry);
+    const personaView = views.find((s) => s.slot === "persona")!;
+    assert.equal(personaView.target, "agy/claude-opus-4-6-thinking");
+    assert.equal(personaView.api, "agy-acp");
+    assert.equal(personaView.thinkingLevel, "high");
+    assert.equal(personaView.managedBy, "persona_agy");
+    assert.equal(views.find((s) => s.slot === "worker")?.target, "p/legacy");
+
+    const scDeps = {
+      hatoConfigPath: hatoTomlPath,
+      getHatoConfig: () => loadHatoConfig(hatoTomlPath),
+      getModelRegistry: () => registry,
+      repo,
+      onReloadRuntime: async () => {},
+    };
+    const inspected = await runSelfConfigAction(scDeps, { action: "inspect" });
+    assert.equal(inspected.ok, true);
+    const inspectedSlots = (inspected.details as { model_slots: Array<{ slot: string; target: string; api: string }> }).model_slots;
+    assert.equal(inspectedSlots.find((s) => s.slot === "persona")?.target, "agy/claude-opus-4-6-thinking");
+    assert.equal(inspectedSlots.find((s) => s.slot === "persona")?.api, "agy-acp");
+
+    const rejSlot = await runSelfConfigAction(scDeps, {
+      action: "set_model_slot",
+      slot: "persona",
+      target: "p/legacy",
+    });
+    assert.equal(rejSlot.ok, false);
+    assert.equal(rejSlot.summary, AGY_PERSONA_SLOT_ERROR);
+
+    const rejThinking = await runSelfConfigAction(scDeps, {
+      action: "set_thinking_level",
+      slot: "persona",
+      thinking_level: "low",
+    });
+    assert.equal(rejThinking.ok, false);
+    assert.equal(rejThinking.summary, AGY_PERSONA_SLOT_ERROR);
+
+    const workerOk = await runSelfConfigAction(scDeps, {
+      action: "set_thinking_level",
+      slot: "worker",
+      thinking_level: "low",
+    });
+    assert.equal(workerOk.ok, true);
+
+    const tools = createPersonaReadOnlyTools({
+      repo,
+      canonicalUserId: "owner",
+      getTimezone: () => "Asia/Shanghai",
+      getHatoConfig: () => loadHatoConfig(hatoTomlPath),
+      proxyRouter,
+      selfConfigDeps: scDeps,
+      onSetThinkingLevel: (input) => {
+        if ((input.slot ?? "persona") === "persona") {
+          return {
+            ok: false,
+            slot: "persona",
+            requested: input.level,
+            effective: "high",
+            scope: "persist",
+            reasoningSupported: false,
+            error: AGY_PERSONA_SLOT_ERROR,
+          };
+        }
+        return {
+          ok: true,
+          slot: input.slot ?? "worker",
+          requested: input.level,
+          effective: input.level,
+          scope: "persist",
+          reasoningSupported: true,
+        };
+      },
+    });
+    const setThinkingTool = tools.find((t) => t.name === "set_thinking_level")!;
+    const toolRes = await setThinkingTool.execute("t-agy-think", { level: "low", slot: "persona" });
+    assert.equal((toolRes.details as { ok?: boolean }).ok, false);
+    assert.match(JSON.stringify(toolRes.content), /persona\.agy/);
   } finally {
     dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });

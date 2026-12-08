@@ -413,7 +413,7 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
     })
     .register({
       command: "model",
-      description: "查看或热切换 5 个角色槽位模型",
+      description: "查看或热切换角色模型（persona.loop='agy' 时 persona 由 [persona.agy] 控制）",
       helpLine: "- `/model list` / `/model set <slot> <provider/model>`：查看或热切换槽位模型",
       async execute(ctx) {
         const sub = (ctx.args[0] ?? "list").toLowerCase();

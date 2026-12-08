@@ -25,7 +25,9 @@ test("PersonaRuntime runs pi-agent-core tool loop, scoped proxy context, bubbles
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
@@ -433,7 +435,9 @@ test("PersonaRuntime activates tools mid-turn, preserves multi-turn tool calls, 
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
@@ -675,7 +679,9 @@ test("PersonaRuntime freezes ephemeral tail across multi-step tool loops and rel
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
@@ -1118,7 +1124,9 @@ test("PersonaRuntime persists successful send_file into raw_messages and exposes
   const modelsTomlPath = join(tempDir, "models.toml");
   const sampleFilePath = join(tempDir, "avatar.png");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(sampleFilePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   writeFileSync(
     modelsTomlPath,
@@ -1215,7 +1223,9 @@ test("PersonaRuntime preserves prior toolCalls on superseded batch and persists 
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
@@ -1354,7 +1364,9 @@ test("PersonaRuntime records a failed turn_traces row when the LLM call returns 
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
@@ -1431,7 +1443,9 @@ test("PersonaRuntime.abortActiveTurn stops mid-turn cleanly without throwing Req
   const hatoTomlPath = join(tempDir, "hato.toml");
   const modelsTomlPath = join(tempDir, "models.toml");
 
-  writeHatoConfig(hatoTomlPath, createDefaultHatoConfig(), { backup: false });
+  const runtimeCfg = createDefaultHatoConfig();
+  runtimeCfg.paths.workspaces_dir = tempDir;
+  writeHatoConfig(hatoTomlPath, runtimeCfg, { backup: false });
   writeFileSync(
     modelsTomlPath,
     `
