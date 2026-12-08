@@ -8,6 +8,8 @@ import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { probeAcpHandshake } from "../src/worker/acp/client.js";
 import {
   buildExternalCliProbeEnv,
+  clearExternalCliCapabilityCache,
+  getCachedExternalCliAvailability,
   parseAgyModelsOutput,
   parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
@@ -227,5 +229,36 @@ test("probeAcpHandshake honors params.env.PATH in Bun.which pre-check", async ()
     assert.equal(foundRes.ok, false);
   } finally {
     rmSync(fakeDir, { recursive: true, force: true });
+  }
+});
+
+test("cli capability negative cache expires after TTL and clears via clearExternalCliCapabilityCache", async () => {
+  clearExternalCliCapabilityCache();
+  try {
+    const config = createDefaultHatoConfig();
+    const missingCmd = `/nonexistent/hato-missing-agy-${Date.now()}`;
+    config.worker.external_cli.antigravity_cli = { enabled: true, command: missingCmd };
+
+    const verifyRes = await verifyExternalCliBackend("antigravity-cli", config, { force: true });
+    assert.equal(verifyRes.ok, false);
+
+    const immediateHit = getCachedExternalCliAvailability("antigravity-cli", missingCmd);
+    assert.equal(immediateHit?.available, false);
+
+    // Negative cache remains valid within TTL, and expires past 60s
+    const expiredHit = getCachedExternalCliAvailability(
+      "antigravity-cli",
+      missingCmd,
+      Date.now() + 61_000,
+    );
+    assert.equal(expiredHit, undefined);
+
+    // Re-populate and verify explicit invalidation
+    await verifyExternalCliBackend("antigravity-cli", config, { force: true });
+    assert.equal(getCachedExternalCliAvailability("antigravity-cli", missingCmd)?.available, false);
+    clearExternalCliCapabilityCache();
+    assert.equal(getCachedExternalCliAvailability("antigravity-cli", missingCmd), undefined);
+  } finally {
+    clearExternalCliCapabilityCache();
   }
 });

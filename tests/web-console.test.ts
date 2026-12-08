@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,7 +65,13 @@ let consoleFixtureCount = 0;
 
 async function startConsoleFixture(
   t: TestContext,
-  options: { host?: string; missingToken?: boolean; anonymous?: boolean; personaAgy?: boolean } = {},
+  options: {
+    host?: string;
+    missingToken?: boolean;
+    anonymous?: boolean;
+    personaAgy?: boolean;
+    isolateDataDir?: boolean;
+  } = {},
 ) {
   const faux = fauxProvider({
     api: "hato-faux-api",
@@ -98,6 +104,9 @@ async function startConsoleFixture(
 
   const cfg = createDefaultHatoConfig();
   cfg.paths.prompts_dir = promptsDir;
+  if (options.isolateDataDir) {
+    cfg.paths.sqlite = join(tempDir, "data", "hato.sqlite");
+  }
   cfg.gateway.telegram.bot_token_env = tgTokenEnv;
   if (options.personaAgy) {
     cfg.persona = {
@@ -311,6 +320,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     authHeaders: { Authorization: `Bearer ${secretToken}` },
+    tempDir,
     promptsDir, envPath, tgTokenEnv, rawTgToken, tokenEnvName,
     faux, repo, liveTraceTracker, recordedKeyboard, recordedMouse,
   };
@@ -3007,4 +3017,50 @@ hindsight_llm = "faux-provider/faux-persona-1"
     dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("WebConsoleServer persists inbound WebUI images to disk and serves them via /api/chat/media", async (t) => {
+  const { baseUrl, authHeaders, faux, repo, tempDir } = await startConsoleFixture(t, {
+    isolateDataDir: true,
+  });
+  faux.setResponses([() => fauxAssistantMessage("收到图片啦")]);
+
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const sendRes = await fetch(`${baseUrl}/api/chat/send`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: "帮我看下这张图",
+      images: [{ data: pngBytes.toString("base64"), mimeType: "image/png" }],
+    }),
+  });
+  assert.equal(sendRes.status, 200);
+  const events = parseSseFrames(await sendRes.text());
+  assertCleanChatSse(events);
+
+  const histRes = await fetch(`${baseUrl}/api/chat/history`, { headers: authHeaders });
+  assert.equal(histRes.status, 200);
+  const histJson = (await histRes.json()) as {
+    ok: boolean;
+    messages: Array<{ id: string; role: string; images?: string[]; attachments?: Array<{ localPath?: string }> }>;
+  };
+  const userMsg = histJson.messages.find((m) => m.role === "user");
+  assert.ok(userMsg);
+  assert.equal(userMsg.images?.length, 1);
+  assert.match(userMsg.images![0]!, /^\/api\/chat\/media\?msgId=/);
+
+  const rawMsg = repo.getRawMessageById("owner", userMsg.id);
+  const localPath = rawMsg?.attachments[0]?.localPath;
+  assert.ok(localPath);
+  assert.ok(localPath.startsWith(join(tempDir, "data", "media", "inbound")));
+  assert.equal(existsSync(localPath), true);
+
+  const mediaRes = await fetch(`${baseUrl}${userMsg.images![0]!}`, { headers: authHeaders });
+  assert.equal(mediaRes.status, 200);
+  assert.equal(mediaRes.headers.get("content-type"), "image/png");
+  const mediaBuf = Buffer.from(await mediaRes.arrayBuffer());
+  assert.deepEqual(mediaBuf, pngBytes);
 });

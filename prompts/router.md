@@ -19,8 +19,8 @@ Rules:
      ```
      - `backend`: choose from `enabled_backends`:
        - When `[routing_mode]` is `smart` (and `default_backend` is an external CLI):
-         - Choose `"builtin-pi"` for workspace file edits, supported media generation or authorized worker tools. Shell commands, executing generated code, and registering scheduled scripts require `[builtin_host_execution]: true`. For tasks requiring execution otherwise, choose an available authorized external backend if configured.
-         - Choose `default_backend` for heavy or repository tasks: `host_repo` changes in `allowed_repos`, multi-file projects, dependency installation + build/test debugging loops, or complex research/coding workflows (or honor an explicitly requested backend from `enabled_backends`).
+         - Choose `"builtin-pi"` for workspace file edits, supported media generation or authorized worker tools. Shell commands, executing generated code, and registering scheduled scripts require `[builtin_host_execution]: true`. For tasks requiring execution otherwise, choose `default_backend` (when it is an external backend) or another enabled external backend.
+         - Choose `default_backend` for heavy or repository tasks: `host_repo` changes in `allowed_repos`, multi-file projects, dependency installation + build/test debugging loops, or complex research/coding workflows. Do NOT switch from `default_backend` to a different external CLI unless the user explicitly names that backend.
        - When `[routing_mode]` is `always_default`: choose `default_backend` (unless the user explicitly names another enabled backend).
      - `context_range`: contiguous `[from_msg_id .. to_msg_id]` covering all relevant constraints (err slightly wider rather than dropping context).
      - `workspace_mode`: `"host_repo"` ONLY if the target matches `allowed_repos` (with `repo_path`), otherwise `"isolated"`.

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import type { ActorLock } from "../bus/actor-bus.js";
 import { tryExecuteSlashCommand, type SlashCommandDeps } from "../commands/slash.js";
@@ -234,6 +234,7 @@ export class WebConsoleServer {
       },
       splitBubbles: (text, opts) => splitIntoBubbles(text, opts),
       getRepo: deps.getRepo,
+      getMediaDataDir: () => dirname(deps.getConfig().paths.sqlite),
       isPendingTakeover: () => deps.getBrowserRuntime().isPendingTakeover(),
       getSlotViews: () => resolveEffectiveSlotViews(deps.getConfig(), deps.getModelRegistry()),
       getAvailableModels: () => deps.getModelRegistry().listTargets(),

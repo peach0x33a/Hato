@@ -2,9 +2,10 @@ import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { HatoRepository } from "../db/repo.js";
-import { logError, summarizeError } from "../utils/logger.js";
+import { logError, logWarn, summarizeError } from "../utils/logger.js";
+import { saveInboundMediaBuffer } from "./media.js";
 import { formatGatewayMessageLog } from "./msg-log.js";
-import type { ChannelCapabilities, InboundBatch } from "./types.js";
+import type { ChannelCapabilities, InboundAttachment, InboundBatch } from "./types.js";
 
 export const WEB_CHANNEL_CAPABILITIES: ChannelCapabilities = {
   channel: "web",
@@ -21,6 +22,7 @@ export interface WebChatGatewayDeps {
     opts: { enabled: boolean; maxPerTurn: number; delimiter: string },
   ) => string[];
   getRepo: () => HatoRepository;
+  getMediaDataDir?: () => string;
   isPendingTakeover: () => boolean;
   getSlotViews: () => unknown[];
   getAvailableModels: () => string[];
@@ -171,11 +173,26 @@ export class WebChatGateway {
 
     const uid = this.deps.getOwnerUserId();
     const timeZone = this.deps.getTimezone();
-    const attachments = loadedImages.map((img, i) => ({
-      kind: "image" as const,
-      filename: `web-image-${i + 1}`,
-      mimeType: img.mimeType,
-    }));
+    const mediaDataDir = this.deps.getMediaDataDir?.()?.trim();
+    const attachments: InboundAttachment[] = loadedImages.map((img, i) => {
+      let localPath: string | undefined;
+      if (mediaDataDir) {
+        try {
+          const buf = Buffer.from(img.data, "base64");
+          if (buf.byteLength > 0) {
+            localPath = saveInboundMediaBuffer(mediaDataDir, buf, mimeToExt(img.mimeType));
+          }
+        } catch (err) {
+          logWarn("WEB", `failed to persist inbound web image ${i + 1}: ${summarizeError(err)}`);
+        }
+      }
+      return {
+        kind: "image",
+        filename: `web-image-${i + 1}`,
+        mimeType: img.mimeType,
+        ...(localPath ? { localPath } : {}),
+      };
+    });
 
     console.log(
       formatGatewayMessageLog({
@@ -259,5 +276,22 @@ export class WebChatGateway {
     } finally {
       if (!res.writableEnded) res.end();
     }
+  }
+}
+
+function mimeToExt(mimeType: string): string {
+  const normalized = mimeType.toLowerCase().split(";")[0]?.trim() ?? "";
+  switch (normalized) {
+    case "image/png":
+      return ".png";
+    case "image/webp":
+      return ".webp";
+    case "image/gif":
+      return ".gif";
+    case "image/jpeg":
+    case "image/jpg":
+      return ".jpg";
+    default:
+      return ".jpg";
   }
 }

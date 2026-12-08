@@ -70,13 +70,9 @@ import {
   type LightboxImage,
 } from "@/components/motion/morphing-lightbox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { mergeStoredWithLocalImages, type ChatItemLike } from "./chat-merge";
 
-interface UiChatItem {
-  id: string;
-  role: "user" | "assistant" | "system";
-  bubbles: string[];
-  images?: string[];
-  createdAt: number;
+interface UiChatItem extends ChatItemLike {
   telemetry?: TurnTelemetry;
 }
 
@@ -116,31 +112,6 @@ function mapStoredToUi(records: StoredMessageRecord[]): UiChatItem[] {
         : undefined,
     createdAt: rec.createdAt,
   }));
-}
-
-function mergeStoredWithLocalImages(next: UiChatItem[], prev: UiChatItem[]): UiChatItem[] {
-  const withImages = prev.filter((item) => item.images && item.images.length > 0);
-  if (withImages.length === 0) return next;
-
-  const used = new Set<string>();
-  return next.map((item) => {
-    if (item.images && item.images.length > 0) return item;
-    const itemText = item.bubbles.join("\n");
-    const match =
-      withImages.find((p) => !used.has(p.id) && p.id === item.id) ??
-      withImages.find(
-        (p) => !used.has(p.id) && p.role === item.role && p.bubbles.join("\n") === itemText,
-      ) ??
-      withImages.find(
-        (p) =>
-          !used.has(p.id) &&
-          p.role === item.role &&
-          Math.abs(p.createdAt - item.createdAt) < 120_000,
-      );
-    if (!match) return item;
-    used.add(match.id);
-    return { ...item, images: match.images };
-  });
 }
 
 const ACTIVE_TICKET_STATUSES = new Set([
@@ -636,6 +607,7 @@ export function ChatPanel({
 
     setDraft("");
     setPendingImages([]);
+    streamingRef.current = true;
     setStreaming(true);
     setEarlyStatus("正在生成回复…");
 
@@ -717,9 +689,11 @@ export function ChatPanel({
               m.bubbles.length > 0 || (m.images && m.images.length > 0) ? m : null,
             );
           } else if (evt.type === "done") {
+            streamingRef.current = false;
+            streamingAssistantRef.current = null;
             onPendingTakeoverChange(evt.pendingTakeover);
             setSessionEpoch((n) => n + 1);
-            void syncTicketsAndHistory(selectedSessionIdRef.current);
+            void syncTicketsAndHistory(selectedSessionIdRef.current, true);
           } else if (evt.type === "error") {
             onToast({ title: "消息发送失败", description: evt.message, status: "error" });
             applyToStreamingAssistant((m) => ({
@@ -749,6 +723,7 @@ export function ChatPanel({
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
+      streamingRef.current = false;
       streamingAssistantRef.current = null;
       setStreaming(false);
     }

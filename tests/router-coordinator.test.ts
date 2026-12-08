@@ -1064,3 +1064,140 @@ hindsight_llm = "faux-router-abort/r1"
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("NeutralRouter in smart mode honors default_backend over unrequested external CLIs while preserving builtin-pi and explicit requests", async () => {
+  const cfg = createDefaultHatoConfig();
+  cfg.worker.default_backend = "antigravity-cli";
+  cfg.worker.routing_mode = "smart";
+  cfg.worker.external_cli.antigravity_cli = { enabled: true };
+  cfg.worker.external_cli.codex_cli = { enabled: true };
+  cfg.worker.external_cli.opencode_v2 = { enabled: false };
+  cfg.worker.external_cli.external_pi = { enabled: false };
+  cfg.worker.external_cli.claude_code = { enabled: false };
+
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-router-smart-default-"));
+  const modelsToml = join(tempDir, "models.toml");
+  writeFileSync(
+    modelsToml,
+    `[slots]
+persona = "faux-router-smart/r1"
+router = "faux-router-smart/r1"
+curator = "faux-router-smart/r1"
+worker = "faux-router-smart/r1"
+hindsight_llm = "faux-router-smart/r1"
+
+[providers]
+`,
+    "utf8",
+  );
+
+  const fauxRouter = fauxProvider({
+    api: "hato-faux-router-smart-default",
+    provider: "faux-router-smart",
+    models: [{ id: "r1", name: "R1" }],
+    tokensPerSecond: 10_000,
+  });
+
+  fauxRouter.setResponses([
+    () =>
+      fauxAssistantMessage(
+        JSON.stringify({
+          decision: "ticket",
+          backend: "codex-cli",
+          brief_title: "修改仓库模块",
+          context_range: { from_msg_id: "m1", to_msg_id: "m1" },
+          workspace_mode: "isolated",
+        }),
+      ),
+    () =>
+      fauxAssistantMessage(
+        JSON.stringify({
+          decision: "ticket",
+          backend: "builtin-pi",
+          brief_title: "写一个小脚本",
+          context_range: { from_msg_id: "m1", to_msg_id: "m1" },
+          workspace_mode: "isolated",
+        }),
+      ),
+    () =>
+      fauxAssistantMessage(
+        JSON.stringify({
+          decision: "ticket",
+          backend: "codex-cli",
+          brief_title: "用 codex 重构",
+          context_range: { from_msg_id: "m1", to_msg_id: "m2" },
+          workspace_mode: "isolated",
+        }),
+      ),
+  ]);
+
+  const dbHandle = openDatabase(":memory:");
+  try {
+    const repo = new HatoRepository(dbHandle.db);
+    repo.ensureOwner({
+      canonicalUserId: "owner",
+      timezone: "Asia/Shanghai",
+      proactiveChannel: "web",
+    });
+    repo.appendRawMessage({
+      id: "m1",
+      canonicalUserId: "owner",
+      channel: "web",
+      role: "user",
+      content: "帮我排查这个项目的问题并修复",
+      createdAt: Date.now(),
+    });
+
+    const registry = new ModelRegistry(modelsToml, {
+      extraProviders: [fauxRouter.provider],
+    });
+    const router = new NeutralRouter({
+      getHatoConfig: () => cfg,
+      getMcpConfig: () => ({ servers: {} }),
+      modelRegistry: registry,
+      proxyRouter: new ScopedProxyRouter([]),
+      repo,
+    });
+
+    // 1. Unrequested external CLI choice ("codex-cli") must be overridden to default_backend ("antigravity-cli")
+    const d1 = await router.routeDelegation({
+      canonicalUserId: "owner",
+      hint: "排查修复项目问题",
+    });
+    assert.equal(d1.decision, "ticket");
+    if (d1.decision === "ticket") {
+      assert.equal(d1.backend, "antigravity-cli");
+    }
+
+    // 2. Lightweight builtin-pi choice in smart mode is preserved
+    const d2 = await router.routeDelegation({
+      canonicalUserId: "owner",
+      hint: "写一个小脚本整理数据",
+    });
+    assert.equal(d2.decision, "ticket");
+    if (d2.decision === "ticket") {
+      assert.equal(d2.backend, "builtin-pi");
+    }
+
+    // 3. Explicit user mention ("用 codex 帮我写") allows switching away from default_backend
+    repo.appendRawMessage({
+      id: "m2",
+      canonicalUserId: "owner",
+      channel: "web",
+      role: "user",
+      content: "用 codex 帮我写一个单元测试",
+      createdAt: Date.now() + 10,
+    });
+    const d3 = await router.routeDelegation({
+      canonicalUserId: "owner",
+      hint: "用 codex 帮我写单元测试",
+    });
+    assert.equal(d3.decision, "ticket");
+    if (d3.decision === "ticket") {
+      assert.equal(d3.backend, "codex-cli");
+    }
+  } finally {
+    dbHandle.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

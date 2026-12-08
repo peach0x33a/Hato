@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -150,4 +151,58 @@ test("buildCleanWorkerEnv falls back to system HOME when omitted and preserves e
     baseEnv: { PATH: "/usr/bin", HOME: "/tmp/worker-home" },
   });
   assert.equal(explicit.HOME, "/tmp/worker-home");
+});
+
+test("prepareExternalCliOverlay symlinks Antigravity CLI auth files in isolated mode without leaking host MCP config", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hato-overlay-agy-auth-"));
+  const fakeHome = join(tempDir, "host-home");
+  const runtimeRoot = join(tempDir, "worker-cli");
+  const ticketWorkspace = join(tempDir, "ws-isolated");
+
+  try {
+    mkdirSync(join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    mkdirSync(ticketWorkspace, { recursive: true });
+
+    writeFileSync(join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "token-json", "utf8");
+    writeFileSync(join(fakeHome, ".gemini", "antigravity-cli", "installation_id"), "install-123", "utf8");
+    writeFileSync(join(fakeHome, ".gemini", "antigravity-cli", "settings.json"), '{"agentMode":"auto"}', "utf8");
+    writeFileSync(join(fakeHome, ".gemini", "config", "mcp_config.json"), '{"mcpServers":{}}', "utf8");
+
+    const cfg = createDefaultHatoConfig();
+    cfg.worker.external_cli.reuse_host_auth_and_provider = true;
+    cfg.worker.external_cli.inherit_host_mcp = false;
+
+    const overlay = prepareExternalCliOverlay({
+      backend: "antigravity-cli",
+      ticketId: "tk-agy-auth-1",
+      workspaceDir: ticketWorkspace,
+      isHostRepo: false,
+      executionMode: "isolated",
+      hatoConfig: cfg,
+      mcpConfig: { servers: {} },
+      allowedMcpServers: [],
+      selectedSkills: [],
+      runtimeRootDir: runtimeRoot,
+      baseEnv: {
+        PATH: process.env.PATH ?? "/usr/bin",
+        HOME: fakeHome,
+      },
+    });
+
+    const shadowHome = overlay.env.HOME;
+    assert.ok(shadowHome && shadowHome !== fakeHome);
+    for (const fileName of ["antigravity-oauth-token", "installation_id", "settings.json"]) {
+      const dst = join(shadowHome, ".gemini", "antigravity-cli", fileName);
+      assert.equal(existsSync(dst), true, `expected ${fileName} symlinked into shadowHome`);
+      assert.equal(lstatSync(dst).isSymbolicLink(), true);
+    }
+    assert.equal(
+      existsSync(join(shadowHome, ".gemini", "config", "mcp_config.json")),
+      false,
+      "host mcp_config.json must stay isolated when inherit_host_mcp=false",
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

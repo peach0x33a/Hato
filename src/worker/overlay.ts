@@ -108,6 +108,9 @@ function prepareIsolatedCliEnvOverrides(params: {
       [".config", "opencode", "auth.json"],
       [".gemini", "oauth_creds.json"],
       [".gemini", "google_accounts.json"],
+      [".gemini", "antigravity-cli", "antigravity-oauth-token"],
+      [".gemini", "antigravity-cli", "installation_id"],
+      [".gemini", "antigravity-cli", "settings.json"],
     ];
     for (const parts of authFiles) {
       const src = join(params.realHome, ...parts);

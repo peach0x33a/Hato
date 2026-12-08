@@ -25,7 +25,10 @@ import type { IPersonaRuntime } from "../persona/runtime-interface.js";
 import type { MarkdownImageRenderer } from "../render/markdown-image.js";
 import { logWarn, setLogTimezone, summarizeError } from "../utils/logger.js";
 import type { WebConsoleServer } from "../web-console/server.js";
-import { warmExternalCliCapabilities } from "../worker/cli-probe.js";
+import {
+  clearExternalCliCapabilityCache,
+  warmExternalCliCapabilities,
+} from "../worker/cli-probe.js";
 
 export interface RuntimeReloaderDeps {
   envPath: string;
@@ -118,6 +121,7 @@ export function createRuntimeReloader(deps: RuntimeReloaderDeps) {
       deps.getWebConsoleServer()?.refreshStreamAuthorization();
     }
 
+    clearExternalCliCapabilityCache();
     void warmExternalCliCapabilities(nextConfig);
     deps.debouncer.updateDelay(nextConfig.gateway.debounce_ms);
     deps.compactionManager.syncScheduleMode();

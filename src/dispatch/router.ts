@@ -114,7 +114,20 @@ export class NeutralRouter {
     const effectiveDefaultBackend: WorkerBackend = enabledBackends.includes(rawDefaultBackend)
       ? rawDefaultBackend
       : (enabledBackends[0] ?? "builtin-pi");
+    if (!enabledBackends.includes(rawDefaultBackend)) {
+      logWarn(
+        "ROUTER",
+        `Configured default_backend "${rawDefaultBackend}" is unavailable; falling back to "${effectiveDefaultBackend}" (available: ${enabledBackends.join(", ")})`,
+      );
+    }
     const routingMode = cfg.worker.routing_mode ?? "smart";
+    const requestSearchText = [
+      params.hint,
+      ...recentMsgs
+        .filter((m) => m.role === "user")
+        .slice(-4)
+        .map((m) => m.content),
+    ].join("\n");
     const formattedMsgs = formatNumberedMessages(recentMsgs, cfg.owner.timezone);
     const userPayload = [
       `[builtin_host_execution]: ${resolveWorkerExecutionMode(cfg) === "vm_unrestricted"}`,
@@ -148,12 +161,21 @@ export class NeutralRouter {
             ? parsed.context_range.to_msg_id
             : (lastUserMsg?.id ?? recentMsgs[recentMsgs.length - 1]?.id ?? validFrom);
 
-          const backend =
-            routingMode === "always_default"
-              ? effectiveDefaultBackend
-              : enabledBackends.includes(parsed.backend)
-                ? parsed.backend
-                : effectiveDefaultBackend;
+          let backend: WorkerBackend;
+          if (routingMode === "always_default") {
+            backend = effectiveDefaultBackend;
+          } else if (!enabledBackends.includes(parsed.backend)) {
+            backend = effectiveDefaultBackend;
+          } else if (
+            parsed.backend === "builtin-pi" ||
+            parsed.backend === effectiveDefaultBackend ||
+            effectiveDefaultBackend === "builtin-pi" ||
+            isBackendExplicitlyRequested(parsed.backend, requestSearchText)
+          ) {
+            backend = parsed.backend;
+          } else {
+            backend = effectiveDefaultBackend;
+          }
 
           const validSkillSet = new Set(workerSkills.map((s) => s.name));
           const validMcpSet = new Set(workerMcpServers.map((m) => m.name));
@@ -531,4 +553,17 @@ function extractJsonObject(raw: string): unknown {
   } catch {
     return null;
   }
+}
+
+const BACKEND_EXPLICIT_REQUEST_PATTERNS: Record<WorkerBackend, RegExp> = {
+  "codex-cli": /\bcodex(?:[-\s_]?cli)?\b/i,
+  "antigravity-cli": /\b(?:antigravity(?:[-\s_]?cli)?|agy(?:[-\s_]?cli|[-\s_]?acp)?)\b/i,
+  "opencode-v2": /\bopencode(?:[-\s_]?v?2)?\b/i,
+  "external-pi": /\bexternal[-\s_]?pi\b|独立\s*pi(?:\s*cli)?|\bpi[-\s_]?acp\b/i,
+  "claude-code": /\bclaude(?:[-\s_]?code|[-\s_]?agent|[-\s_]?acp)\b/i,
+  "builtin-pi": /\bbuiltin[-\s_]?pi\b|内置\s*pi/i,
+};
+
+function isBackendExplicitlyRequested(backend: WorkerBackend, text: string): boolean {
+  return BACKEND_EXPLICIT_REQUEST_PATTERNS[backend].test(text);
 }

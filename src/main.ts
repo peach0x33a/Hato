@@ -179,7 +179,10 @@ async function main(): Promise<void> {
     getMemoryStore: () => memoryStoreFactory.getActiveStore(),
     filterAvailableBackends: (backends, cfg) => {
       const customEnv = cfg.worker.external_cli.env ?? {};
-      const searchPath = augmentPathWithUserBins(customEnv.PATH ?? process.env.PATH);
+      const searchPath = augmentPathWithUserBins(
+        customEnv.PATH ?? process.env.PATH,
+        customEnv.HOME?.trim() || resolveSystemHomeDir(),
+      );
       return backends.filter((backend) => {
         if (backend === "builtin-pi") return true;
         const cmd = resolveBackendCommand(backend, cfg);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { parse as parseToml } from "smol-toml";
 import {
+  isWorkerBackendEnabled,
   resolveBackendPermissionPreset,
   resolvePersonaLoopConfig,
   resolveWorkerExternalCliConfig,
@@ -81,6 +82,8 @@ export type ProbeAcpFn = (params: {
 }) => Promise<AcpHandshakeProbeResult>;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+const ACP_HANDSHAKE_PROBE_TIMEOUT_MS = 15_000;
+const NEGATIVE_CAPABILITY_CACHE_TTL_MS = 60_000;
 const MODEL_PROBE_TIMEOUT_MS = 15000;
 
 /**
@@ -564,6 +567,10 @@ interface CachedCliCapability {
 
 const cliCapabilityCache = new Map<string, CachedCliCapability>();
 
+export function clearExternalCliCapabilityCache(): void {
+  cliCapabilityCache.clear();
+}
+
 function recordCapabilityCache(
   backend: ExternalCliBackend,
   command: string,
@@ -580,9 +587,16 @@ function recordCapabilityCache(
 export function getCachedExternalCliAvailability(
   backend: ExternalCliBackend,
   command: string,
+  nowMs = Date.now(),
 ): { available: boolean; reason?: string } | undefined {
-  const hit = cliCapabilityCache.get(`${backend}::${command.trim()}`);
-  return hit ? { available: hit.available, reason: hit.reason } : undefined;
+  const cacheKey = `${backend}::${command.trim()}`;
+  const hit = cliCapabilityCache.get(cacheKey);
+  if (!hit) return undefined;
+  if (!hit.available && nowMs - hit.checkedAtMs > NEGATIVE_CAPABILITY_CACHE_TTL_MS) {
+    cliCapabilityCache.delete(cacheKey);
+    return undefined;
+  }
+  return { available: hit.available, reason: hit.reason };
 }
 
 function formatProbeFailureReason(
@@ -625,14 +639,14 @@ export async function verifyExternalCliBackend(
         command: p.command,
         args: p.args,
         env: p.env,
-        timeoutMs: p.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+        timeoutMs: p.timeoutMs ?? ACP_HANDSHAKE_PROBE_TIMEOUT_MS,
       }));
 
   const handshake = await probeFn({
     command: launch.command,
     args: launch.args,
     env: probeEnv,
-    timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
+    timeoutMs: ACP_HANDSHAKE_PROBE_TIMEOUT_MS,
   });
 
   const ok = handshake.ok;
@@ -645,8 +659,19 @@ export async function verifyExternalCliBackend(
 }
 
 export async function warmExternalCliCapabilities(config: HatoConfig): Promise<void> {
+  const enabledBackends = EXTERNAL_CLI_BACKENDS.filter((backend) =>
+    isWorkerBackendEnabled(config, backend),
+  );
+  const orderedBackends =
+    config.worker.default_backend !== "builtin-pi" &&
+    enabledBackends.includes(config.worker.default_backend)
+      ? [
+          config.worker.default_backend,
+          ...enabledBackends.filter((b) => b !== config.worker.default_backend),
+        ]
+      : enabledBackends;
   await Promise.all(
-    EXTERNAL_CLI_BACKENDS.map((backend) =>
+    orderedBackends.map((backend) =>
       verifyExternalCliBackend(backend, config, { force: true }).catch(() => undefined),
     ),
   );
@@ -678,7 +703,7 @@ export async function probeAllExternalClis(
         command: p.command,
         args: p.args,
         env: p.env,
-        timeoutMs: p.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+        timeoutMs: p.timeoutMs ?? ACP_HANDSHAKE_PROBE_TIMEOUT_MS,
       }));
 
   const resolveBinaryPath = !deps?.probeAcp;
@@ -723,7 +748,7 @@ export async function probeAllExternalClis(
         command: launch.command,
         args: launch.args,
         env: probeEnv,
-        timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
+        timeoutMs: ACP_HANDSHAKE_PROBE_TIMEOUT_MS,
       });
 
       const available = handshake.ok;
