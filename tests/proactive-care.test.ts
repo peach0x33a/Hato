@@ -244,10 +244,8 @@ describe("proactive-care", () => {
         return {
           capabilities: {
             channel,
-            maxBubblesPerTurn: 4,
             supportsInlineConfirm: false,
             supportsDirectFileUpload: false,
-            proactiveSupported: true,
           },
           start: async () => {},
           stop: async () => {},

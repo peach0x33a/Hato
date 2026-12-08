@@ -1,4 +1,4 @@
-import type { ResolvedHindsightConfig } from "../config/app.js";
+import { toConfigGetter, type ResolvedHindsightConfig } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import { getOptionalSecret } from "../config/secrets.js";
 import type { HatoRepository, MemorySyncBank } from "../db/repo.js";
@@ -28,40 +28,55 @@ function sanitizeBankSegment(raw: string): string {
 export class HindsightStore implements MemoryStore {
   readonly providerName = "hindsight";
   private readonly ensuredBanks = new Set<string>();
+  private readonly getConfig: () => ResolvedHindsightConfig;
+  private readonly pinnedEndpointKey: string | undefined;
+  private pinnedConfig: ResolvedHindsightConfig;
   private boundApiKey: string | undefined;
 
   get endpointKey(): string | undefined {
-    return normalizeMemoryEndpointKey(this.config.baseUrl);
+    return this.pinnedEndpointKey;
   }
 
   constructor(
-    private config: ResolvedHindsightConfig,
+    configOrGetter: ResolvedHindsightConfig | (() => ResolvedHindsightConfig),
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly apiKeyOverride?: string,
   ) {
-    this.boundApiKey = this.resolveInitialApiKey(config, apiKeyOverride);
+    this.getConfig = toConfigGetter(configOrGetter);
+    const initial = this.getConfig();
+    this.pinnedConfig = initial;
+    this.pinnedEndpointKey = normalizeMemoryEndpointKey(initial.baseUrl);
+    this.boundApiKey = this.resolveApiKey(initial);
   }
 
-  updateConfig(nextConfig: ResolvedHindsightConfig): void {
-    this.config = nextConfig;
-    this.boundApiKey = this.resolveInitialApiKey(nextConfig, this.apiKeyOverride);
-    this.ensuredBanks.clear();
+  private get config(): ResolvedHindsightConfig {
+    const latest = this.getConfig();
+    return normalizeMemoryEndpointKey(latest.baseUrl) === this.pinnedEndpointKey
+      ? latest
+      : this.pinnedConfig;
   }
 
-  private resolveInitialApiKey(
-    cfg: ResolvedHindsightConfig,
-    override?: string,
-  ): string | undefined {
-    if (override?.trim()) return override.trim();
+  onConfigReloaded(): void {
+    const latest = this.getConfig();
+    if (normalizeMemoryEndpointKey(latest.baseUrl) === this.pinnedEndpointKey) {
+      this.pinnedConfig = latest;
+      this.boundApiKey = this.resolveApiKey(latest);
+      this.ensuredBanks.clear();
+    }
+  }
+
+  private resolveApiKey(cfg: ResolvedHindsightConfig): string | undefined {
+    if (this.apiKeyOverride?.trim()) return this.apiKeyOverride.trim();
     return getOptionalSecret(cfg.apiKeyEnv);
   }
 
   private captureRequestTarget(): { baseUrl: string; apiKey: string | undefined; timeoutMs: number } {
+    const cfg = this.config;
     return {
-      baseUrl: this.config.baseUrl.trim().replace(/\/+$/, ""),
+      baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ""),
       apiKey: this.boundApiKey,
-      timeoutMs: this.config.timeoutMs,
+      timeoutMs: cfg.timeoutMs,
     };
   }
 

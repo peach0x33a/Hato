@@ -5,10 +5,8 @@ export type { ChannelName, HomeChannelPlatform, ProactiveChannelOption };
 
 export interface ChannelCapabilities {
   channel: ChannelName;
-  maxBubblesPerTurn: number;
   supportsInlineConfirm: boolean;
   supportsDirectFileUpload: boolean;
-  proactiveSupported: boolean;
 }
 
 export interface InboundAttachment {

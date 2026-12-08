@@ -272,9 +272,8 @@ test("slash /forget uses replyToText fallback and /help filters unavailable comm
   }
 });
 
-test("TelegramAdapter handles unbound /help and schemas accept omitted hindsight_llm & worker.sandbox", async () => {
+test("TelegramAdapter handles unbound /help and schemas accept omitted hindsight_llm", async () => {
   const cfg = createDefaultHatoConfig();
-  delete (cfg.worker as any).sandbox;
   assert.equal(Value.Check(HatoConfigSchema, cfg), true);
 
   const modelsCfg = {

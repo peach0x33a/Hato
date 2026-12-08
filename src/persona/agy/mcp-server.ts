@@ -4,6 +4,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { HATO_VERSION } from "../../version.js";
 
 export const AGY_CORE_TOOL_NAMES = new Set([
   "recall_memory",
@@ -168,7 +169,7 @@ export class HatoToolsHttpMcpServer {
 
   private createMcpServerInstance(): Server {
     const server = new Server(
-      { name: "hato_tools", version: "0.1.0" },
+      { name: "hato_tools", version: HATO_VERSION },
       { capabilities: { tools: {} } },
     );
 

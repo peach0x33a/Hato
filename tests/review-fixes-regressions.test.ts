@@ -371,7 +371,7 @@ worker = "faux-provider/faux-model-1"
 
     const dbHandle = openDatabase(":memory:");
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
     const proxyRouter = new ScopedProxyRouter([]);
 
     const makeMockStore = (
@@ -521,7 +521,7 @@ worker = "faux-provider/faux-model-1"
 
     const dbHandle = openDatabase(":memory:");
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);

@@ -130,10 +130,10 @@ name = "m"
   try {
     let activeConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
     const proxyRouter = new ScopedProxyRouter([]);
     const runtime = new PersonaRuntime(
-      activeConfig,
+      () => activeConfig,
       registry,
       proxyRouter,
       repo,
@@ -146,7 +146,7 @@ name = "m"
     const reloadHandler = async () => {
       reloadCount++;
       activeConfig = loadHatoConfig(hatoTomlPath);
-      runtime.updateConfig(activeConfig);
+      runtime.onConfigReloaded();
     };
     runtime.setReloadHandler(reloadHandler);
 
@@ -395,7 +395,7 @@ name = "m"
   const dbHandle = openDatabase(":memory:");
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo, {
+    const registry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const thinkingUpdates: Array<[string, string]> = [];
@@ -479,7 +479,7 @@ name = "m"
   const dbHandle = openDatabase(":memory:");
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const registry = new ModelRegistry(modelsTomlPath);
     const proxyRouter = new ScopedProxyRouter([]);
     let confirmedPatch: Record<string, unknown> | undefined;
     const scDeps = {
@@ -569,7 +569,7 @@ name = "m"
   const dbHandle = openDatabase(":memory:");
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const registry = new ModelRegistry(modelsTomlPath);
     const proxyRouter = new ScopedProxyRouter([]);
     const bus = new EventBus();
     const confirmEvents: string[] = [];
@@ -682,7 +682,7 @@ reasoning = true
   const dbHandle = openDatabase(":memory:");
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const registry = new ModelRegistry(modelsTomlPath);
     const proxyRouter = new ScopedProxyRouter([]);
 
     const views = resolveEffectiveSlotViews(cfg, registry);
@@ -826,7 +826,7 @@ test("Tier 2 preflight fails fast on disabled backend, failing CLI probe, invali
   const dbHandle = openDatabase(":memory:");
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const registry = new ModelRegistry(modelsTomlPath);
     const baseDeps = {
       hatoConfigPath: hatoTomlPath,
       getHatoConfig: () => loadHatoConfig(hatoTomlPath),
@@ -922,7 +922,7 @@ test("Tier 2 self_config enforces exact diff, short TTL one-time confirm token, 
   const dbHandle = openDatabase(cfg.paths.sqlite);
   try {
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo);
+    const registry = new ModelRegistry(modelsTomlPath);
     const proxyRouter = new ScopedProxyRouter([]);
     const bus = new EventBus();
     let reloadCount = 0;

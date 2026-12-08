@@ -105,7 +105,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);

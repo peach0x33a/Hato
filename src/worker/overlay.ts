@@ -3,7 +3,6 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import {
-  resolveExternalCliCustomEnv,
   resolveWorkerExternalCliConfig,
   type HatoConfig,
 } from "../config/app.js";
@@ -255,7 +254,7 @@ export function prepareExternalCliOverlay(
     launchArgs.push("--strict-mcp-config");
   }
 
-  const customEnv = resolveExternalCliCustomEnv(params.hatoConfig);
+  const customEnv = params.hatoConfig.worker.external_cli.env ?? {};
   const realHome = params.baseEnv?.HOME?.trim() || homedir();
   const isolatedHomeEnv = prepareIsolatedCliEnvOverrides({
     runtimeRootDir,

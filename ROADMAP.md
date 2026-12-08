@@ -38,7 +38,9 @@
 
 ---
 
-## 2. 配置系统 SSOT 与 KISS 深度减法
+## 2. 配置系统 SSOT 与 KISS 深度减法 ✅ 已落地
+
+> Phase 2 已完成：移除 SQLite `model_slot_*` 覆盖与 `home_unbound:*` 墓碑及 `owners.proactive_channel` 镜像（统一经 `ConfigMutationService` 原子写回 `models.toml`/`hato.toml` 并触发 `reload()`）；配置消费方切换为 `getConfig()` 按需拉取与有状态变更钩子，写入/热重载统一串行入队；移除无用 `worker.sandbox`、死事件与死能力字段；新增 `src/version.ts`（`HATO_VERSION`）并在 `loadHatoConfig()` 归一化全局默认配置（`HATO_CONFIG_DEFAULTS`）。
 
 ### 核心目标
 消除当前配置链路中叠加的「双源覆盖 + 局部缓存 + 样板转换 + 死代码」，回归 **单一事实来源（SSOT）** 与 **简单设计（KISS / YAGNI）**。

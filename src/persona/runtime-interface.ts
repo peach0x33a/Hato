@@ -1,6 +1,7 @@
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { ImageContent, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { SendPhotoToUserFn } from "../browser/runtime.js";
 import type { HatoConfig } from "../config/app.js";
+import type { ModelSlot } from "../config/models.js";
 import type { RawMessageRecord } from "../db/repo.js";
 import type { InboundBatch, InboundMessage } from "../gateway/types.js";
 import type { MemoryStore } from "../memory/store.js";
@@ -140,6 +141,16 @@ export type BotProfileHandlerFn = (input: {
 
 export type ReloadHandlerFn = () => Promise<void>;
 
+export type SetModelSlotThinkingHandlerFn = (
+  slot: string,
+  level: string | null,
+) => Promise<{
+  slot: ModelSlot;
+  requested: ModelThinkingLevel | null;
+  effective: ModelThinkingLevel;
+  reasoningSupported: boolean;
+}>;
+
 export type RenderMarkdownImageHandlerFn = (
   markdown: string,
   options?: { theme?: "light" | "dark" },
@@ -160,6 +171,7 @@ export interface PersonaToolHost {
   sendMessage: SendMessageHandlerFn | null;
   botProfile: BotProfileHandlerFn | null;
   reload: ReloadHandlerFn | null;
+  setModelSlotThinking?: SetModelSlotThinkingHandlerFn | null;
   renderMarkdownImage: RenderMarkdownImageHandlerFn | null;
 }
 
@@ -195,7 +207,7 @@ export interface PersonaCompactionBlockParams {
  */
 export interface IPersonaRuntime {
   attachToolHost(host: Partial<PersonaToolHost>): void;
-  updateConfig(nextConfig: HatoConfig, nextMemoryStore?: MemoryStore | null): void;
+  onConfigReloaded(): void;
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void;
   syncThinkingLevelFromRegistry(): void;
   getToolIndexText(): string;

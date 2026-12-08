@@ -23,7 +23,6 @@ import type {
   ChannelName,
   HomeChannelPlatform,
   InboundAttachment,
-  ProactiveChannelOption,
 } from "../gateway/types.js";
 
 export interface ChatSessionRecord {
@@ -1651,96 +1650,9 @@ export class HatoRepository {
     return `${prefix}:${channel}`;
   }
 
-  setHomeChannel(params: {
-    canonicalUserId: string;
-    channel: HomeChannelPlatform;
-    targetId: string;
-    defaultProactiveChannel?: ProactiveChannelOption;
-  }): void {
-    const now = Date.now();
-    this.setRuntimeSetting(this.homeKey("home_channel", params.channel), {
-      channel: params.channel,
-      targetId: params.targetId,
-      updatedAt: now,
-    });
-    this.deleteRuntimeSetting(this.homeKey("home_unbound", params.channel));
-    this.deleteRuntimeSetting(this.homeKey("home_pairing_code", params.channel));
-    this.deleteRuntimeSetting(this.homeKey("home_pairing_failures", params.channel));
-
-    const existing = this.db
-      .select()
-      .from(owners)
-      .where(eq(owners.canonicalUserId, params.canonicalUserId))
-      .get();
-
-    if (existing) {
-      this.db
-        .update(owners)
-        .set({
-          ...(params.channel === "tg" ? { tgUserId: params.targetId } : { qqOpenId: params.targetId }),
-          updatedAt: now,
-        })
-        .where(eq(owners.canonicalUserId, params.canonicalUserId))
-        .run();
-    } else {
-      this.ensureOwner({
-        canonicalUserId: params.canonicalUserId,
-        tgUserId: params.channel === "tg" ? params.targetId : null,
-        qqOpenId: params.channel === "qq" ? params.targetId : null,
-        timezone: "Asia/Shanghai",
-        proactiveChannel: params.defaultProactiveChannel ?? "last_active",
-      });
-    }
-  }
-
-  getHomeChannel(
-    channel: HomeChannelPlatform,
-  ): { channel: HomeChannelPlatform; targetId: string; updatedAt: number } | null {
-    return this.getRuntimeSetting<{
-      channel: HomeChannelPlatform;
-      targetId: string;
-      updatedAt: number;
-    }>(this.homeKey("home_channel", channel));
-  }
-
-  clearHomeChannel(params: {
-    channel: HomeChannelPlatform;
-    canonicalUserId?: string;
-    clearWhitelist?: boolean;
-  }): void {
-    const now = Date.now();
-    this.deleteRuntimeSetting(this.homeKey("home_channel", params.channel));
-    this.deleteRuntimeSetting(this.homeKey("home_pairing_code", params.channel));
-    this.deleteRuntimeSetting(this.homeKey("home_pairing_failures", params.channel));
-    this.setRuntimeSetting(this.homeKey("home_unbound", params.channel), {
-      unbound: true,
-      updatedAt: now,
-    });
-
-    if (params.canonicalUserId && params.clearWhitelist) {
-      const existing = this.db
-        .select()
-        .from(owners)
-        .where(eq(owners.canonicalUserId, params.canonicalUserId))
-        .get();
-      if (existing) {
-        this.db
-          .update(owners)
-          .set({
-            ...(params.channel === "tg" ? { tgUserId: null } : { qqOpenId: null }),
-            updatedAt: now,
-          })
-          .where(eq(owners.canonicalUserId, params.canonicalUserId))
-          .run();
-      }
-    }
-  }
-
-  isHomeExplicitlyUnbound(channel: HomeChannelPlatform): boolean {
-    const raw = this.getRuntimeSetting<{ unbound?: boolean }>(
-      this.homeKey("home_unbound", channel),
-    );
-    return Boolean(raw?.unbound);
+  clearHomePairingState(channel: HomeChannelPlatform): void {
+    this.deleteRuntimeSetting(this.homeKey("home_pairing_code", channel));
+    this.deleteRuntimeSetting(this.homeKey("home_pairing_failures", channel));
   }
 
   getHomePairingCodeInfo(
@@ -1834,28 +1746,6 @@ export class HatoRepository {
     this.deleteRuntimeSetting(codeKey);
     this.deleteRuntimeSetting(failuresKey);
     return true;
-  }
-
-  setProactiveChannel(canonicalUserId: string, proactiveChannel: ProactiveChannelOption): void {
-    const now = Date.now();
-    const existing = this.db
-      .select()
-      .from(owners)
-      .where(eq(owners.canonicalUserId, canonicalUserId))
-      .get();
-    if (existing) {
-      this.db
-        .update(owners)
-        .set({ proactiveChannel, updatedAt: now })
-        .where(eq(owners.canonicalUserId, canonicalUserId))
-        .run();
-      return;
-    }
-    this.ensureOwner({
-      canonicalUserId,
-      timezone: "Asia/Shanghai",
-      proactiveChannel,
-    });
   }
 
   getLastActiveImChannel(canonicalUserId: string): HomeChannelPlatform | null {

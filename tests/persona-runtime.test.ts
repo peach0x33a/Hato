@@ -47,7 +47,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
@@ -457,7 +457,7 @@ hindsight_llm = "faux-provider/faux-persona-thinking"
   try {
     const repo = new HatoRepository(dbHandle.db);
     const config = loadHatoConfig(hatoTomlPath);
-    const registry = new ModelRegistry(modelsTomlPath, repo, {
+    const registry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(config.network?.proxies ?? []);
@@ -701,7 +701,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
@@ -825,7 +825,7 @@ curator = "minimal"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
@@ -926,7 +926,7 @@ curator = "minimal"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
@@ -1066,7 +1066,7 @@ curator = "minimal"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
@@ -1147,7 +1147,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
@@ -1245,7 +1245,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
@@ -1386,7 +1386,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
@@ -1465,7 +1465,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);

@@ -56,7 +56,7 @@ hindsight_llm = "faux/r"
     cfg.paths.prompts_dir = dir;
     const router = new NeutralRouter({
       repo, getHatoConfig: () => cfg, getMcpConfig: () => ({}),
-      modelRegistry: new ModelRegistry(modelsPath, repo, { extraProviders: [faux.provider] }),
+      modelRegistry: new ModelRegistry(modelsPath, { extraProviders: [faux.provider] }),
       proxyRouter: new ScopedProxyRouter([]),
     });
     const script = repo.registerScript({ ticketId: "t", name: "job", scriptPath: "/job", cronExpr: "0 9 * * *", notifyChannel: "tg" });
@@ -154,7 +154,7 @@ hindsight_llm = "faux-router/r1"
       proactiveChannel: "tg",
     });
 
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [fauxPersona.provider, fauxRouter.provider, fauxWorker.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
@@ -425,7 +425,7 @@ hindsight_llm = "faux-router/r1"
       content: "帮我改一下仓库代码",
       createdAt: Date.now(),
     });
-    const registry = new ModelRegistry(modelsToml, repo, {
+    const registry = new ModelRegistry(modelsToml, {
       extraProviders: [fauxRouter.provider],
     });
     const router = new NeutralRouter({
@@ -488,7 +488,7 @@ hindsight_llm = "faux-worker/w1"
       proactiveChannel: "tg",
     });
 
-    const registry = new ModelRegistry(modelsToml, repo, {
+    const registry = new ModelRegistry(modelsToml, {
       extraProviders: [fauxWorker.provider],
     });
     const runner = new BuiltinPiRunner({
@@ -654,7 +654,7 @@ hindsight_llm = "faux-router/r1"
       createdAt: Date.now(),
     });
 
-    const registry = new ModelRegistry(modelsToml, repo, {
+    const registry = new ModelRegistry(modelsToml, {
       extraProviders: [fauxRouter.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
@@ -816,7 +816,7 @@ hindsight_llm = "faux-router-ttft/r1"
       timezone: "Asia/Shanghai",
       proactiveChannel: "tg",
     });
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [fauxRouter.provider],
     });
 
@@ -925,7 +925,7 @@ hindsight_llm = "faux-router-abort/r1"
       provider: "faux-router-abort",
       models: [{ id: "r1" }],
     });
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [fauxRouter.provider],
     });
 

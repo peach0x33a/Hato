@@ -64,7 +64,7 @@ export interface SlashCommandDeps {
   repo: HatoRepository;
   listModelSlots(): ModelSlotView[];
   listAvailableModels(): string[];
-  setModelSlot(slot: string, target: string): ModelSlotView;
+  setModelSlot(slot: string, target: string): ModelSlotView | Promise<ModelSlotView>;
   reloadAll(): Promise<{ slots: ModelSlotView[]; proxyCount: number; changes?: string[] }>;
   forceCompact(canonicalUserId: string): Promise<boolean>;
   resetContext?(canonicalUserId: string): Promise<ResetContextResult>;
@@ -442,7 +442,7 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
             return `模型选择必须带 Provider 前缀 \`<provider>/<model_id>\`，不能省略前缀（\`${target}\`）。${hint}`;
           }
           try {
-            const updated = ctx.deps.setModelSlot(slot, target);
+            const updated = await ctx.deps.setModelSlot(slot, target);
             return `已热切换槽位 \`${updated.slot}\` -> \`${updated.target}\` (${updated.api})`;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);

@@ -8,7 +8,7 @@ import { buildTelegramBotCommands, tryHandleSlashCommand } from "../src/commands
 import { AGY_PERSONA_SLOT_ERROR, isAgyPersonaActive, resolveEffectiveSlotViews } from "../src/config/effective-slots.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
-import { writeHatoConfig } from "../src/config/store.js";
+import { updateModelSlotInFile, writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { TelegramAdapter } from "../src/gateway/tg.js";
@@ -140,12 +140,12 @@ test("buildTelegramBotCommands and TelegramAdapter.syncBotCommands dynamically r
   assert.ok(addr && typeof addr !== "string");
 
   try {
-    const cfg = createDefaultHatoConfig();
-    cfg.gateway.telegram.base_url = `http://127.0.0.1:${addr.port}`;
-    cfg.owner.channels.tg.user_ids = [];
+    let activeCfg = createDefaultHatoConfig();
+    activeCfg.gateway.telegram.base_url = `http://127.0.0.1:${addr.port}`;
+    activeCfg.owner.channels.tg.user_ids = [];
 
     const adapter = new TelegramAdapter({
-      config: cfg,
+      getConfig: () => activeCfg,
       botToken: "123456:test-token",
       proxyRouter: new ScopedProxyRouter([]),
       onInboundMessage: () => undefined,
@@ -167,11 +167,12 @@ test("buildTelegramBotCommands and TelegramAdapter.syncBotCommands dynamically r
 
     // 3. Owner bound + MemoryEcho enabled: clears default/public scopes and sets full commands for owner chat_id
     botApiCalls.length = 0;
-    const nextCfg = structuredClone(cfg);
+    const nextCfg = structuredClone(activeCfg);
     nextCfg.owner.channels.tg.user_ids = [2017924851];
     nextCfg.memory.provider = "memoryecho";
     nextCfg.memory.memoryecho!.enabled = true;
-    adapter.updateConfig(nextCfg);
+    activeCfg = nextCfg;
+    adapter.onConfigReloaded();
     const didSync2 = await adapter.syncBotCommands();
     assert.equal(didSync2, true);
 
@@ -218,7 +219,7 @@ name = "minimax"
 `,
       "utf8",
     );
-    const registry = new ModelRegistry(modelsPath, repo);
+    const registry = new ModelRegistry(modelsPath);
     const deps = {
       repo,
       listModelSlots: () =>
@@ -233,7 +234,7 @@ name = "minimax"
         if (slot === "persona" && isAgyPersonaActive(cfg)) {
           throw new Error(AGY_PERSONA_SLOT_ERROR);
         }
-        const updated = registry.setSlotOverride(slot, target);
+        const { resolved: updated } = updateModelSlotInFile(registry, slot, target);
         return { slot: updated.slot, target: updated.target, api: String(updated.model.api), baseUrl: updated.model.baseUrl };
       },
       reloadAll: async () => ({ slots: [], proxyCount: 0 }),

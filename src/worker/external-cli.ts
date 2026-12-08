@@ -3,9 +3,9 @@ import type { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_SKILLS_DIR,
   isWorkerBackendEnabled,
   resolveBackendPermissionPreset,
-  resolveSkillsDir,
   resolveWorkerExternalCliConfig,
   type HatoConfig,
 } from "../config/app.js";
@@ -661,7 +661,10 @@ export class ExternalCliRunner implements ExecutionRunner {
       ? undefined
       : snapshotWorkspaceFiles(mandate.workspace_dir);
 
-    const selectedSkills = selectWorkerSkills(resolveSkillsDir(hatoConfig), mandate.skills);
+    const selectedSkills = selectWorkerSkills(
+      hatoConfig.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR,
+      mandate.skills,
+    );
     const workerProxyEnv =
       mandate.network === "none"
         ? {

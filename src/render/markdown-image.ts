@@ -11,6 +11,7 @@ export interface MarkdownRenderOptions {
 
 export interface MarkdownImageRendererOptions {
   browserConfig?: Pick<ResolvedWebBrowserConfig, "channel" | "executablePath">;
+  getBrowserConfig?: () => Pick<ResolvedWebBrowserConfig, "channel" | "executablePath">;
   idleTimeoutMs?: number;
   viewportWidth?: number;
   deviceScaleFactor?: number;
@@ -248,24 +249,32 @@ export class MarkdownImageRenderer {
   private queue: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
-  private browserConfig: Pick<ResolvedWebBrowserConfig, "channel" | "executablePath">;
+  private readonly getBrowserConfig: () => Pick<
+    ResolvedWebBrowserConfig,
+    "channel" | "executablePath"
+  >;
+  private lastBrowserConfigKey = "";
   private readonly idleTimeoutMs: number;
   private readonly viewportWidth: number;
   private readonly deviceScaleFactor: number;
 
   constructor(options?: MarkdownImageRendererOptions) {
-    this.browserConfig = options?.browserConfig ?? { channel: "chrome", executablePath: "" };
+    const staticCfg = options?.browserConfig ?? { channel: "chrome", executablePath: "" };
+    this.getBrowserConfig = options?.getBrowserConfig ?? (() => staticCfg);
     this.idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.viewportWidth = options?.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
     this.deviceScaleFactor = options?.deviceScaleFactor ?? DEFAULT_DEVICE_SCALE_FACTOR;
   }
 
-  updateBrowserConfig(browserConfig: Pick<ResolvedWebBrowserConfig, "channel" | "executablePath">): void {
-    const changed =
-      browserConfig.channel !== this.browserConfig.channel ||
-      browserConfig.executablePath !== this.browserConfig.executablePath;
-    this.browserConfig = browserConfig;
-    if (changed) {
+  private formatBrowserConfigKey(
+    cfg: Pick<ResolvedWebBrowserConfig, "channel" | "executablePath">,
+  ): string {
+    return `${cfg.channel}\0${cfg.executablePath ?? ""}`;
+  }
+
+  onConfigReloaded(): void {
+    const nextKey = this.formatBrowserConfigKey(this.getBrowserConfig());
+    if (this.lastBrowserConfigKey && nextKey !== this.lastBrowserConfigKey) {
       void this.enqueue(() => this.closeBrowser());
     }
   }
@@ -361,7 +370,9 @@ export class MarkdownImageRenderer {
       return this.browser;
     }
 
-    const candidates = resolveBrowserLaunchCandidates({ config: this.browserConfig });
+    const browserConfig = this.getBrowserConfig();
+    this.lastBrowserConfigKey = this.formatBrowserConfigKey(browserConfig);
+    const candidates = resolveBrowserLaunchCandidates({ config: browserConfig });
     const errors: string[] = [];
 
     for (const candidate of candidates) {

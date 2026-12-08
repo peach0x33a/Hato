@@ -1,7 +1,7 @@
 import {
+  DEFAULT_SKILLS_DIR,
   resolvePromptDisabled,
   resolvePromptOrder,
-  resolveSkillsDir,
   type HatoConfig,
 } from "../config/app.js";
 import {
@@ -28,7 +28,10 @@ export function loadPersonaPromptBundle(hatoConfig: HatoConfig): LoadedPersonaPr
     resolvePromptOrder(hatoConfig),
     resolvePromptDisabled(hatoConfig),
   );
-  const personalSkills = loadZoneSkills(resolveSkillsDir(hatoConfig), "personal");
+  const personalSkills = loadZoneSkills(
+    hatoConfig.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR,
+    "personal",
+  );
   return {
     layeredPrompts,
     basePersonaPrompt: layeredPrompts.combinedText,

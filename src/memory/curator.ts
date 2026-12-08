@@ -5,6 +5,7 @@ import {
   resolveHindsightConfig,
   resolveMemoryCuratorConfig,
   resolveMemoryEchoConfig,
+  toConfigGetter,
   type HatoConfig,
   type ResolvedMemoryCuratorConfig,
 } from "../config/app.js";
@@ -188,24 +189,37 @@ export class MemoryCurator {
   private disposePromise: Promise<void> | null = null;
   private readonly disposeController = new AbortController();
   private curatorPrompt = DEFAULT_CURATOR_PROMPT;
+  private readonly getHatoConfig: () => HatoConfig;
+  private readonly getMemoryStore: () => MemoryStore | null;
 
   constructor(
-    private hatoConfig: HatoConfig,
+    hatoConfigOrGetter: HatoConfig | (() => HatoConfig),
     private readonly modelRegistry: ModelRegistry,
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
-    private memoryStore: MemoryStore | null,
+    memoryStoreOrGetter: MemoryStore | null | (() => MemoryStore | null),
     providerStores?: readonly MemoryStore[],
   ) {
+    this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
+    this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
     if (providerStores) {
       for (const store of providerStores) {
         this.registerProviderStore(store);
       }
     }
-    if (memoryStore) {
-      this.registerProviderStore(memoryStore);
+    const initialStore = this.memoryStore;
+    if (initialStore) {
+      this.registerProviderStore(initialStore);
     }
     this.reloadPrompt();
+  }
+
+  private get hatoConfig(): HatoConfig {
+    return this.getHatoConfig();
+  }
+
+  private get memoryStore(): MemoryStore | null {
+    return this.getMemoryStore();
   }
 
   private storeRegistrationKey(provider: string, endpointKey?: string | null): string {
@@ -220,13 +234,10 @@ export class MemoryCurator {
     );
   }
 
-  updateConfig(nextConfig: HatoConfig, nextStore?: MemoryStore | null): void {
-    this.hatoConfig = nextConfig;
-    if (nextStore !== undefined) {
-      this.memoryStore = nextStore;
-      if (nextStore !== null) {
-        this.registerProviderStore(nextStore);
-      }
+  onConfigReloaded(): void {
+    const activeStore = this.memoryStore;
+    if (activeStore) {
+      this.registerProviderStore(activeStore);
     }
     this.reloadPrompt();
   }

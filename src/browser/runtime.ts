@@ -1,7 +1,12 @@
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, type Usage } from "@earendil-works/pi-ai";
 import { bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { resolveLlmRetryConfig, resolveWebBrowserConfig, type HatoConfig } from "../config/app.js";
+import {
+  resolveLlmRetryConfig,
+  resolveWebBrowserConfig,
+  toConfigGetter,
+  type HatoConfig,
+} from "../config/app.js";
 import { supportsCustomFetchOption, type ModelRegistry } from "../config/models.js";
 import { streamSimpleWithRetry } from "../utils/llm-retry.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
@@ -88,18 +93,21 @@ export class BrowserRuntime {
   private activePhotoSender: SendPhotoToUserFn | null = null;
   private activeTaskCount = 0;
 
+  private readonly getHatoConfig: () => HatoConfig;
+
   constructor(
-    private hatoConfig: HatoConfig,
+    hatoConfigOrGetter: HatoConfig | (() => HatoConfig),
     private readonly modelRegistry: ModelRegistry,
     private readonly proxyRouter: ScopedProxyRouter,
     controller?: BrowserController,
     private readonly repo?: HatoRepository,
   ) {
+    this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
     this.controller = controller ?? new BrowserController(proxyRouter);
   }
 
-  updateConfig(nextConfig: HatoConfig): void {
-    this.hatoConfig = nextConfig;
+  private get hatoConfig(): HatoConfig {
+    return this.getHatoConfig();
   }
 
   setPhotoSender(sender: SendPhotoToUserFn | null): void {

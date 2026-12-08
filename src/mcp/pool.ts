@@ -18,6 +18,7 @@ import {
 } from "../config/mcp.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import { logInfo, logWarn, summarizeError } from "../utils/logger.js";
+import { HATO_VERSION } from "../version.js";
 
 export interface McpServerRuntimeStatus {
   name: string;
@@ -288,7 +289,7 @@ export class McpClientPool {
         });
       }
 
-      const client = new Client({ name: "hato-mcp-client", version: "0.1.0" }, { capabilities: {} });
+      const client = new Client({ name: "hato-mcp-client", version: HATO_VERSION }, { capabilities: {} });
       await withTimeout(
         client.connect(transport),
         server.timeoutMs || DEFAULT_CONNECT_TIMEOUT_MS,
@@ -312,7 +313,7 @@ export class McpClientPool {
       requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
     });
     const streamableClient = new Client(
-      { name: "hato-mcp-client", version: "0.1.0" },
+      { name: "hato-mcp-client", version: HATO_VERSION },
       { capabilities: {} },
     );
 
@@ -332,7 +333,7 @@ export class McpClientPool {
         requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
       });
       const sseClient = new Client(
-        { name: "hato-mcp-client", version: "0.1.0" },
+        { name: "hato-mcp-client", version: HATO_VERSION },
         { capabilities: {} },
       );
       try {

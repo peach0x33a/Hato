@@ -7,6 +7,7 @@ import {
   resolveGatewayRetryConfig,
   resolveMemoryEchoConfig,
   resolveMemoryProvider,
+  toConfigGetter,
   type HatoConfig,
 } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
@@ -37,7 +38,8 @@ export interface ClaimHomeParams {
 }
 
 export interface TelegramAdapterDeps {
-  config: HatoConfig;
+  config?: HatoConfig;
+  getConfig?: () => HatoConfig;
   botToken: string;
   proxyRouter: ScopedProxyRouter;
   onInboundMessage: (msg: InboundMessage) => void | Promise<void>;
@@ -105,14 +107,12 @@ const TG_CLIENT_TIMEOUT_SECONDS = 60;
 export class TelegramAdapter implements ChannelAdapter {
   readonly capabilities: ChannelCapabilities = {
     channel: "tg",
-    maxBubblesPerTurn: 4,
     supportsInlineConfirm: true,
     supportsDirectFileUpload: true,
-    proactiveSupported: true,
   };
 
   private bot: Bot;
-  private config: HatoConfig;
+  private readonly getConfig: () => HatoConfig;
   private currentBotToken: string;
   private currentBaseUrl: string;
   private running = false;
@@ -133,10 +133,19 @@ export class TelegramAdapter implements ChannelAdapter {
   private readonly pendingStopTasks = new Set<Promise<void>>();
 
   constructor(private readonly deps: TelegramAdapterDeps) {
-    this.config = deps.config;
+    const initialSource = deps.getConfig ?? deps.config;
+    if (!initialSource) {
+      throw new Error("TelegramAdapter requires getConfig or config");
+    }
+    this.getConfig = toConfigGetter(initialSource);
+    const initialConfig = this.getConfig();
     this.currentBotToken = deps.botToken;
-    this.currentBaseUrl = deps.config.gateway.telegram.base_url;
+    this.currentBaseUrl = initialConfig.gateway.telegram.base_url;
     this.bot = this.createBot(this.currentBotToken, this.currentBaseUrl);
+  }
+
+  private get config(): HatoConfig {
+    return this.getConfig();
   }
 
   private createBot(botToken: string, baseUrl: string): Bot {
@@ -158,8 +167,8 @@ export class TelegramAdapter implements ChannelAdapter {
     return bot;
   }
 
-  updateConfig(next: HatoConfig): void {
-    this.config = next;
+  onConfigReloaded(): void {
+    const next = this.config;
     const nextToken =
       process.env[next.gateway.telegram.bot_token_env]?.trim() || this.currentBotToken;
     const nextBaseUrl = next.gateway.telegram.base_url;

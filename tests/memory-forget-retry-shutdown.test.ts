@@ -57,7 +57,7 @@ hindsight_llm = "faux-mem/faux-curator-1"
   const dbHandle = openDatabase(dbPath);
   const repo = new HatoRepository(dbHandle.db);
   const proxyRouter = new ScopedProxyRouter([]);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+  const modelRegistry = new ModelRegistry(modelsTomlPath, {
     extraProviders: [faux.provider],
   });
 

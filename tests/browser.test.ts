@@ -179,7 +179,7 @@ name = "Unused"
       () => fauxAssistantMessage("登录后查看余额成功：100 元。", { stopReason: "stop" }),
     ]);
 
-    const registry = new ModelRegistry(modelsToml, undefined, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelsToml, { extraProviders: [faux.provider] });
     const hatoCfg = createDefaultHatoConfig();
     const proxyRouter = new ScopedProxyRouter([]);
 

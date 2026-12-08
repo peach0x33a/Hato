@@ -3,10 +3,10 @@ import { resolve } from "node:path";
 import type { AssistantMessage, Message, TextContent } from "@earendil-works/pi-ai";
 import { Value } from "@sinclair/typebox/value";
 import {
+  DEFAULT_SKILLS_DIR,
   listEnabledWorkerBackends,
   resolveEffectiveDefaultBackend,
   resolveWorkerExecutionMode,
-  resolveSkillsDir,
   type HatoConfig,
 } from "../config/app.js";
 import { resolveMcpServerEntries, type McpConfig } from "../config/mcp.js";
@@ -78,7 +78,7 @@ export class NeutralRouter {
     const recentIds = new Set(recentMsgs.map((m) => m.id));
     const lastUserMsg = [...recentMsgs].reverse().find((m) => m.role === "user") ?? recentMsgs[recentMsgs.length - 1];
 
-    const workerSkills = loadZoneSkills(resolveSkillsDir(cfg), "worker");
+    const workerSkills = loadZoneSkills(cfg.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR, "worker");
     const workerMcpServers = resolveMcpServerEntries(this.deps.getMcpConfig(), "worker").filter(
       (s) => s.enabled,
     );

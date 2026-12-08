@@ -121,7 +121,7 @@ args = [${JSON.stringify(serverScript)}, "worker"]
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     await mcpPool.syncConfig(loadMcpConfig(mcpTomlPath), { eagerZones: ["personal"] });
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);

@@ -51,7 +51,7 @@ hindsight_llm = "faux-provider/faux-worker-1"
 
   const dbHandle = openDatabase(":memory:");
   const repo = new HatoRepository(dbHandle.db);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+  const modelRegistry = new ModelRegistry(modelsTomlPath, {
     extraProviders: [faux.provider],
   });
   const proxyRouter = new ScopedProxyRouter([]);
@@ -352,7 +352,7 @@ test("BuiltinPiRunner emits live workerActivityHub progress while paused and res
       models: [{ id: "faux-worker-1", name: "Faux Worker" }],
       tokensPerSecond: 10000,
     });
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
 

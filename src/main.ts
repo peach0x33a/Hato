@@ -18,7 +18,6 @@ import {
   resolveUpdatesConfig,
   resolveWebBrowserConfig,
   resolveWebConsoleConfig,
-  resolveExternalCliCustomEnv,
   type HatoConfig,
 } from "./config/app.js";
 import { collectReloadDiff, fingerprintSecret, type ReloadSnapshot } from "./config/diff.js";
@@ -38,7 +37,6 @@ import {
   bindTelegramHomeChannel,
   resolvePlatformHomeBinding,
   unbindHomeChannel,
-  updateProactiveChannel,
   writeHatoConfig,
 } from "./config/store.js";
 import { openDatabase } from "./db/client.js";
@@ -157,13 +155,13 @@ async function main(): Promise<void> {
     proactiveChannel: hatoConfig.owner.proactive_channel,
   });
 
-  const modelRegistry = new ModelRegistry(MODELS_CONFIG_PATH, repo);
+  const modelRegistry = new ModelRegistry(MODELS_CONFIG_PATH);
   let mcpConfig: McpConfig = loadMcpConfig(MCP_CONFIG_PATH);
   const mcpPool = new McpClientPool(proxyRouter);
   await mcpPool.syncConfig(mcpConfig, { eagerZones: ["personal"] });
-  const browserRuntime = new BrowserRuntime(hatoConfig, modelRegistry, proxyRouter, undefined, repo);
+  const browserRuntime = new BrowserRuntime(() => hatoConfig, modelRegistry, proxyRouter, undefined, repo);
   const liveTraceTracker = new LiveTraceTracker();
-  let memoryStore = buildMemoryStore(hatoConfig, proxyRouter, repo);
+  let memoryStore = buildMemoryStore(() => hatoConfig, proxyRouter, repo);
   const personaLoopCfg = resolvePersonaLoopConfig(hatoConfig);
   if (personaLoopCfg.loop === "agy") {
     assertAgyPersonaCompliance(hatoConfig);
@@ -172,32 +170,32 @@ async function main(): Promise<void> {
   const personaRuntime: IPersonaRuntime =
     personaLoopCfg.loop === "agy"
       ? new AgyPersonaRuntime(
-          hatoConfig,
+          () => hatoConfig,
           modelRegistry,
           proxyRouter,
           repo,
           browserRuntime,
-          memoryStore,
+          () => memoryStore,
           HATO_CONFIG_PATH,
           mcpPool,
         )
       : new PersonaRuntime(
-          hatoConfig,
+          () => hatoConfig,
           modelRegistry,
           proxyRouter,
           repo,
           browserRuntime,
-          memoryStore,
+          () => memoryStore,
           HATO_CONFIG_PATH,
           mcpPool,
         );
   personaRuntime.setLiveTraceTracker(liveTraceTracker);
   const memoryCurator = new MemoryCurator(
-    hatoConfig,
+    () => hatoConfig,
     modelRegistry,
     proxyRouter,
     repo,
-    memoryStore,
+    () => memoryStore,
   );
   const actorLock = new ActorLock();
   const bus = new EventBus();
@@ -210,7 +208,7 @@ async function main(): Promise<void> {
     repo,
     getMemoryStore: () => memoryStore,
     filterAvailableBackends: (backends, cfg) => {
-      const customEnv = resolveExternalCliCustomEnv(cfg);
+      const customEnv = cfg.worker.external_cli.env ?? {};
       const searchPath = augmentPathWithUserBins(customEnv.PATH ?? process.env.PATH);
       return backends.filter((backend) => {
         if (backend === "builtin-pi") return true;
@@ -253,8 +251,10 @@ async function main(): Promise<void> {
   });
   const configMutation = new ConfigMutationService({
     hatoConfigPath: HATO_CONFIG_PATH,
+    modelsConfigPath: MODELS_CONFIG_PATH,
     envPath: APP_PATHS.envPath,
     getFallbackConfig: () => hatoConfig,
+    getModelRegistry: () => modelRegistry,
     onReload: () => reloadAll(),
   });
   let confirmationService: ConfirmationService;
@@ -489,7 +489,7 @@ async function main(): Promise<void> {
   };
 
   const compactionManager = new CompactionManager(
-    buildCompactionConfig(hatoConfig),
+    () => buildCompactionConfig(hatoConfig),
     repo,
     actorLock,
     {
@@ -528,13 +528,6 @@ async function main(): Promise<void> {
   let tgAdapter: TelegramAdapter | null = null;
   let qqAdapter: QqAdapter | null = null;
   let webConsoleServer: WebConsoleServer | null = null;
-
-  const syncConfigToConsumers = (nextConfig: HatoConfig) => {
-    personaRuntime.updateConfig(nextConfig);
-    memoryCurator.updateConfig(nextConfig);
-    tgAdapter?.updateConfig(nextConfig);
-    qqAdapter?.updateConfig(nextConfig);
-  };
 
   const debouncer = new MessageDebouncer(hatoConfig.gateway.debounce_ms, (batch) => {
     return bus.emit({ type: "user_batch", batch });
@@ -575,15 +568,15 @@ async function main(): Promise<void> {
     }
     void warmExternalCliCapabilities(nextConfig);
     debouncer.updateDelay(nextConfig.gateway.debounce_ms);
-    compactionManager.updateConfig(buildCompactionConfig(nextConfig));
-    memoryStore = buildMemoryStore(nextConfig, proxyRouter, repo, memoryStore);
+    compactionManager.syncScheduleMode();
+    memoryStore = buildMemoryStore(() => hatoConfig, proxyRouter, repo, memoryStore);
     mcpConfig = loadMcpConfig(MCP_CONFIG_PATH);
     await mcpPool.syncConfig(mcpConfig, { eagerZones: ["personal"] });
-    personaRuntime.updateConfig(nextConfig, memoryStore);
-    memoryCurator.updateConfig(nextConfig, memoryStore);
-    markdownRenderer.updateBrowserConfig(resolveWebBrowserConfig(nextConfig));
-    tgAdapter?.updateConfig(nextConfig);
-    qqAdapter?.updateConfig(nextConfig);
+    personaRuntime.onConfigReloaded();
+    memoryCurator.onConfigReloaded();
+    markdownRenderer.onConfigReloaded();
+    tgAdapter?.onConfigReloaded();
+    qqAdapter?.onConfigReloaded();
 
     if (nextConfig.gateway.telegram.enabled && !tgAdapter && ensureTelegramStartedRef) {
       await ensureTelegramStartedRef().catch((err) => {
@@ -640,7 +633,7 @@ async function main(): Promise<void> {
   };
 
   const markdownRenderer = new MarkdownImageRenderer({
-    browserConfig: resolveWebBrowserConfig(hatoConfig),
+    getBrowserConfig: () => resolveWebBrowserConfig(hatoConfig),
   });
 
   personaRuntime.attachToolHost(
@@ -659,7 +652,13 @@ async function main(): Promise<void> {
       notebookService,
       markdownRenderer,
       reloadAll: async () => {
-        await reloadAll();
+        await configMutation.reloadRuntime();
+      },
+      setModelSlotThinking: async (slot, level) => {
+        const updated = await configMutation.setModelSlotThinkingAndReload(slot, level, {
+          backup: true,
+        });
+        return updated.result;
       },
       resolveStrictOutboundTarget,
       resolveOutboundTarget: (preferred) => resolveOutboundTarget(preferred),
@@ -680,11 +679,13 @@ async function main(): Promise<void> {
         baseUrl: s.baseUrl,
       })),
     listAvailableModels: () => modelRegistry.listTargets(),
-    setModelSlot: (slot: string, target: string) => {
+    setModelSlot: async (slot: string, target: string) => {
       if (slot === "persona" && isAgyPersonaActive(hatoConfig)) {
         throw new Error(AGY_PERSONA_SLOT_ERROR);
       }
-      const updated = modelRegistry.setSlotOverride(slot, target);
+      const { resolved: updated } = await configMutation.setModelSlotAndReload(slot, target, {
+        backup: true,
+      });
       return {
         slot: updated.slot,
         target: updated.target,
@@ -728,72 +729,61 @@ async function main(): Promise<void> {
     stopTickets,
     ...(platformInfo?.channel === "tg" || platformInfo?.channel === "qq"
       ? {
-          setHomeChannel: async () => {
-            const platformChannel: HomeChannelPlatform =
-              platformInfo.channel === "tg" ? "tg" : "qq";
-            const activeHome = resolvePlatformHomeBinding(platformChannel, hatoConfig, repo);
-            if (activeHome.bound) {
-              const channelLabel = platformInfo.channel === "tg" ? "Telegram" : "QQ";
-              throw new Error(
-                `当前 ${channelLabel} 已绑定原 Home Channel（${activeHome.targetId ?? ""}），必须先前往 Web 控制台解绑该平台原 Home 后，/sethome 才能生效。`,
-              );
-            }
-            if (platformInfo.channel === "tg") {
-              const bound = bindTelegramHomeChannel({
+          setHomeChannel: () =>
+            configMutation.runExclusive(async () => {
+              const platformChannel: HomeChannelPlatform =
+                platformInfo.channel === "tg" ? "tg" : "qq";
+              const activeHome = resolvePlatformHomeBinding(platformChannel, hatoConfig);
+              if (activeHome.bound) {
+                const channelLabel = platformInfo.channel === "tg" ? "Telegram" : "QQ";
+                throw new Error(
+                  `当前 ${channelLabel} 已绑定原 Home Channel（${activeHome.targetId ?? ""}），必须先前往 Web 控制台解绑该平台原 Home 后，/sethome 才能生效。`,
+                );
+              }
+              if (platformInfo.channel === "tg") {
+                const bound = bindTelegramHomeChannel({
+                  hatoConfigPath: HATO_CONFIG_PATH,
+                  repo,
+                  canonicalUserId,
+                  tgUserId: platformInfo.platformUserId,
+                  currentConfig: hatoConfig,
+                });
+                hatoConfig = bound.updatedConfig;
+                await reloadAll();
+                return {
+                  channel: platformInfo.channel,
+                  targetId: platformInfo.platformUserId,
+                  addedToWhitelist: bound.addedToWhitelist,
+                  savedToConfig: bound.savedToConfig,
+                };
+              }
+              const bound = bindQqHomeChannel({
                 hatoConfigPath: HATO_CONFIG_PATH,
                 repo,
                 canonicalUserId,
-                tgUserId: platformInfo.platformUserId,
+                qqOpenId: platformInfo.platformUserId,
                 currentConfig: hatoConfig,
               });
               hatoConfig = bound.updatedConfig;
-              syncConfigToConsumers(hatoConfig);
+              await reloadAll();
               return {
                 channel: platformInfo.channel,
                 targetId: platformInfo.platformUserId,
                 addedToWhitelist: bound.addedToWhitelist,
                 savedToConfig: bound.savedToConfig,
               };
-            }
-            const bound = bindQqHomeChannel({
-              hatoConfigPath: HATO_CONFIG_PATH,
-              repo,
-              canonicalUserId,
-              qqOpenId: platformInfo.platformUserId,
-              currentConfig: hatoConfig,
-            });
-            hatoConfig = bound.updatedConfig;
-            syncConfigToConsumers(hatoConfig);
-            return {
-              channel: platformInfo.channel,
-              targetId: platformInfo.platformUserId,
-              addedToWhitelist: bound.addedToWhitelist,
-              savedToConfig: bound.savedToConfig,
-            };
-          },
+            }),
         }
       : {}),
   });
 
   bus.on("user_batch", ({ batch }) => turnOrchestrator.enqueueUserBatch(batch));
 
-  const resolveTgTarget = (): string | null => {
-    const binding = resolvePlatformHomeBinding("tg", hatoConfig, repo);
-    if (binding.bound && binding.targetId) {
-      return binding.targetId;
-    }
-    const first = hatoConfig.owner.channels.tg.user_ids[0];
-    return first !== undefined ? String(first) : null;
-  };
+  const resolveTgTarget = (): string | null =>
+    resolvePlatformHomeBinding("tg", hatoConfig).targetId;
 
-  const resolveQqTarget = (): string | null => {
-    const binding = resolvePlatformHomeBinding("qq", hatoConfig, repo);
-    if (binding.bound && binding.targetId) {
-      return binding.targetId;
-    }
-    const first = hatoConfig.owner.channels.qq.open_ids[0];
-    return first !== undefined ? String(first) : null;
-  };
+  const resolveQqTarget = (): string | null =>
+    resolvePlatformHomeBinding("qq", hatoConfig).targetId;
 
   const resolveOutboundTarget = (
     preferredChannel?: ChannelName | "last_active",
@@ -1093,8 +1083,8 @@ async function main(): Promise<void> {
 
   const ensureTelegramStarted = async () => {
     if (tgAdapter) return;
-    const activeHome = resolvePlatformHomeBinding("tg", hatoConfig, repo);
-    if (!activeHome.bound && hatoConfig.owner.channels.tg.user_ids.length === 0) {
+    const activeHome = resolvePlatformHomeBinding("tg", hatoConfig);
+    if (!activeHome.bound) {
       const pairingCode = repo.getOrCreateHomePairingCode("tg");
       logInfo(
         "TG",
@@ -1104,7 +1094,7 @@ async function main(): Promise<void> {
 
     const botToken = requireSecret(hatoConfig.gateway.telegram.bot_token_env, "Telegram gateway");
     const adapter = new TelegramAdapter({
-      config: hatoConfig,
+      getConfig: () => hatoConfig,
       botToken,
       proxyRouter,
       onConfirmAction: (ticketId, approved, _platformUserId, confirmToken, options) =>
@@ -1112,44 +1102,45 @@ async function main(): Promise<void> {
           confirmToken,
           requireConfirmToken: options?.requireConfirmToken ?? true,
         }),
-      onClaimHome: async ({ platformUserId, code, username }) => {
-        const currentHome = resolvePlatformHomeBinding("tg", hatoConfig, repo);
-        if (currentHome.bound) {
+      onClaimHome: ({ platformUserId, code, username }) =>
+        configMutation.runExclusive(async () => {
+          const currentHome = resolvePlatformHomeBinding("tg", hatoConfig);
+          if (currentHome.bound) {
+            return {
+              ok: false,
+              reply: `当前 Telegram 已绑定原 Home Channel（${currentHome.targetId ?? ""}），必须先在 Web 控制台解绑 Telegram 原 Home 后，/sethome 才能生效。`,
+            };
+          }
+          if (!repo.verifyAndConsumeHomePairingCode("tg", code)) {
+            return {
+              ok: false,
+              reply: "配对码无效、已过期或尝试次数过多，请前往 Web 控制台查看最新 Telegram `/sethome <配对码>`。",
+            };
+          }
+          const bound = bindTelegramHomeChannel({
+            hatoConfigPath: HATO_CONFIG_PATH,
+            repo,
+            canonicalUserId: hatoConfig.owner.canonical_user_id,
+            tgUserId: platformUserId,
+            currentConfig: hatoConfig,
+          });
+          hatoConfig = bound.updatedConfig;
+          await reloadAll();
+          logInfo(
+            "TG",
+            `owner paired via /sethome: tgUserId=${platformUserId}${username ? ` (@${username})` : ""}`,
+          );
           return {
-            ok: false,
-            reply: `当前 Telegram 已绑定原 Home Channel（${currentHome.targetId ?? ""}），必须先在 Web 控制台解绑 Telegram 原 Home 后，/sethome 才能生效。`,
+            ok: true,
+            reply: [
+              `认领成功！已绑定主人 Telegram ID \`${platformUserId}\`，并将当前私聊设为 Home Channel。`,
+              bound.savedToConfig ? "已自动同步写入 `config/hato.toml`（原配置已备份为 `.bak`）。" : "",
+              "现在可以直接开始聊天，或发送 `/help` 查看系统指令。",
+            ]
+              .filter(Boolean)
+              .join("\n"),
           };
-        }
-        if (!repo.verifyAndConsumeHomePairingCode("tg", code)) {
-          return {
-            ok: false,
-            reply: "配对码无效、已过期或尝试次数过多，请前往 Web 控制台查看最新 Telegram `/sethome <配对码>`。",
-          };
-        }
-        const bound = bindTelegramHomeChannel({
-          hatoConfigPath: HATO_CONFIG_PATH,
-          repo,
-          canonicalUserId: hatoConfig.owner.canonical_user_id,
-          tgUserId: platformUserId,
-          currentConfig: hatoConfig,
-        });
-        hatoConfig = bound.updatedConfig;
-        syncConfigToConsumers(hatoConfig);
-        logInfo(
-          "TG",
-          `owner paired via /sethome: tgUserId=${platformUserId}${username ? ` (@${username})` : ""}`,
-        );
-        return {
-          ok: true,
-          reply: [
-            `认领成功！已绑定主人 Telegram ID \`${platformUserId}\`，并将当前私聊设为 Home Channel。`,
-            bound.savedToConfig ? "已自动同步写入 `config/hato.toml`（原配置已备份为 `.bak`）。" : "",
-            "现在可以直接开始聊天，或发送 `/help` 查看系统指令。",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        };
-      },
+        }),
       onInboundMessage: async (msg) => {
         if (msg.text.trim().startsWith("/")) {
           const slashOut = await tryExecuteSlashCommand({
@@ -1202,8 +1193,8 @@ async function main(): Promise<void> {
 
   const ensureQqStarted = async () => {
     if (qqAdapter) return;
-    const activeHome = resolvePlatformHomeBinding("qq", hatoConfig, repo);
-    if (!activeHome.bound && hatoConfig.owner.channels.qq.open_ids.length === 0) {
+    const activeHome = resolvePlatformHomeBinding("qq", hatoConfig);
+    if (!activeHome.bound) {
       const pairingCode = repo.getOrCreateHomePairingCode("qq");
       logInfo(
         "QQ",
@@ -1216,44 +1207,45 @@ async function main(): Promise<void> {
     }
     const clientSecret = requireSecret(hatoConfig.gateway.qq.client_secret_env, "QQ gateway");
     const adapter = new QqAdapter({
-      config: hatoConfig,
+      getConfig: () => hatoConfig,
       appId,
       clientSecret,
       proxyRouter,
-      onClaimHome: async ({ platformUserId, code }) => {
-        const currentHome = resolvePlatformHomeBinding("qq", hatoConfig, repo);
-        if (currentHome.bound) {
+      onClaimHome: ({ platformUserId, code }) =>
+        configMutation.runExclusive(async () => {
+          const currentHome = resolvePlatformHomeBinding("qq", hatoConfig);
+          if (currentHome.bound) {
+            return {
+              ok: false,
+              reply: `当前 QQ 已绑定原 Home Channel（${currentHome.targetId ?? ""}），必须先在 Web 控制台解绑 QQ 原 Home 后，/sethome 才能生效。`,
+            };
+          }
+          if (!repo.verifyAndConsumeHomePairingCode("qq", code)) {
+            return {
+              ok: false,
+              reply: "配对码无效、已过期或尝试次数过多，请前往 Web 控制台查看最新 QQ /sethome <配对码>。",
+            };
+          }
+          const bound = bindQqHomeChannel({
+            hatoConfigPath: HATO_CONFIG_PATH,
+            repo,
+            canonicalUserId: hatoConfig.owner.canonical_user_id,
+            qqOpenId: platformUserId,
+            currentConfig: hatoConfig,
+          });
+          hatoConfig = bound.updatedConfig;
+          await reloadAll();
+          logInfo("QQ", `owner paired via /sethome: qqOpenId=${platformUserId}`);
           return {
-            ok: false,
-            reply: `当前 QQ 已绑定原 Home Channel（${currentHome.targetId ?? ""}），必须先在 Web 控制台解绑 QQ 原 Home 后，/sethome 才能生效。`,
+            ok: true,
+            reply: [
+              `认领成功！已绑定主人 QQ OpenID ${platformUserId}，并将当前私聊设为 Home Channel。`,
+              bound.savedToConfig ? "已同步写入 config/hato.toml。" : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
           };
-        }
-        if (!repo.verifyAndConsumeHomePairingCode("qq", code)) {
-          return {
-            ok: false,
-            reply: "配对码无效、已过期或尝试次数过多，请前往 Web 控制台查看最新 QQ /sethome <配对码>。",
-          };
-        }
-        const bound = bindQqHomeChannel({
-          hatoConfigPath: HATO_CONFIG_PATH,
-          repo,
-          canonicalUserId: hatoConfig.owner.canonical_user_id,
-          qqOpenId: platformUserId,
-          currentConfig: hatoConfig,
-        });
-        hatoConfig = bound.updatedConfig;
-        syncConfigToConsumers(hatoConfig);
-        logInfo("QQ", `owner paired via /sethome: qqOpenId=${platformUserId}`);
-        return {
-          ok: true,
-          reply: [
-            `认领成功！已绑定主人 QQ OpenID ${platformUserId}，并将当前私聊设为 Home Channel。`,
-            bound.savedToConfig ? "已同步写入 config/hato.toml。" : "",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        };
-      },
+        }),
       onInboundMessage: async (msg) => {
         if (msg.text.trim().startsWith("/")) {
           const slashOut = await tryExecuteSlashCommand({
@@ -1376,7 +1368,7 @@ async function main(): Promise<void> {
             }
           }
           writeHatoConfig(HATO_CONFIG_PATH, nextConfig, { backup: true });
-          syncConfigToConsumers(hatoConfig);
+          await reloadAll();
           return { ok: true };
         } catch (err) {
           hatoConfig = prevConfig;
@@ -1391,10 +1383,9 @@ async function main(): Promise<void> {
           repo,
           canonicalUserId: hatoConfig.owner.canonical_user_id,
           currentConfig: hatoConfig,
-          clearChannelWhitelist: opts.clearChannelWhitelist,
         });
         hatoConfig = res.updatedConfig;
-        syncConfigToConsumers(hatoConfig);
+        await reloadAll();
         logInfo(
           "HATO",
           `unbound ${opts.channel} home channel via Web Console (prev=${res.previousHome.channel}:${res.previousHome.targetId ?? ""}, clearedWhitelist=${res.clearedWhitelist})`,
@@ -1402,24 +1393,24 @@ async function main(): Promise<void> {
         return {
           ok: true,
           previousHome: res.previousHome,
-          home: resolvePlatformHomeBinding(opts.channel, hatoConfig, repo),
+          home: resolvePlatformHomeBinding(opts.channel, hatoConfig),
           clearedWhitelist: res.clearedWhitelist,
         };
       }),
-    setProactiveChannel: (proactiveChannel: ProactiveChannelOption) =>
-      configMutation.runExclusive(async () => {
-        const res = updateProactiveChannel({
-          hatoConfigPath: HATO_CONFIG_PATH,
-          repo,
-          canonicalUserId: hatoConfig.owner.canonical_user_id,
-          proactiveChannel,
-          currentConfig: hatoConfig,
-        });
-        hatoConfig = res.updatedConfig;
-        syncConfigToConsumers(hatoConfig);
-        logInfo("HATO", `updated default proactive_channel=${proactiveChannel} via Web Console`);
-        return { ok: true, proactiveChannel };
-      }),
+    setProactiveChannel: async (proactiveChannel: ProactiveChannelOption) => {
+      await configMutation.patchHatoConfigAndReload(
+        (base) => ({
+          ...base,
+          owner: {
+            ...base.owner,
+            proactive_channel: proactiveChannel,
+          },
+        }),
+        { backup: true },
+      );
+      logInfo("HATO", `updated default proactive_channel=${proactiveChannel} via Web Console`);
+      return { ok: true, proactiveChannel };
+    },
     tryHandleConfirmText: (canonicalUserId, text) =>
       confirmationService.tryHandleConfirmText(canonicalUserId, text),
   });
@@ -1663,11 +1654,12 @@ main().catch((err) => {
 });
 
 function buildMemoryStore(
-  config: HatoConfig,
+  getConfig: () => HatoConfig,
   proxyRouter: ScopedProxyRouter,
   repo: HatoRepository,
   existing?: MemoryStore | null,
 ): MemoryStore | null {
+  const config = getConfig();
   const provider = resolveMemoryProvider(config);
   if (provider === "memoryecho") {
     const meConfig = resolveMemoryEchoConfig(config);
@@ -1676,10 +1668,10 @@ function buildMemoryStore(
       normalizeMemoryEndpointKey(existing.endpointKey) ===
         normalizeMemoryEndpointKey(meConfig.baseUrl)
     ) {
-      existing.updateConfig(meConfig);
+      existing.onConfigReloaded();
       return existing;
     }
-    return new MemoryEchoStore(meConfig, proxyRouter, repo);
+    return new MemoryEchoStore(() => resolveMemoryEchoConfig(getConfig()), proxyRouter, repo);
   }
   if (provider === "hindsight") {
     const hsConfig = resolveHindsightConfig(config);
@@ -1688,10 +1680,10 @@ function buildMemoryStore(
       normalizeMemoryEndpointKey(existing.endpointKey) ===
         normalizeMemoryEndpointKey(hsConfig.baseUrl)
     ) {
-      existing.updateConfig(hsConfig);
+      existing.onConfigReloaded();
       return existing;
     }
-    return new HindsightStore(hsConfig, proxyRouter, repo);
+    return new HindsightStore(() => resolveHindsightConfig(getConfig()), proxyRouter, repo);
   }
   return null;
 }

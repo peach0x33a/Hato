@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { logWarn } from "../utils/logger.js";
 import {
   clampThinkingLevel,
   createModels,
@@ -27,7 +26,6 @@ import { piMessagesApi } from "@earendil-works/pi-ai/api/pi-messages.lazy";
 import { Type, type Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { parse as parseToml } from "smol-toml";
-import type { HatoRepository } from "../db/repo.js";
 import { requireSecret } from "./secrets.js";
 
 export const KNOWN_APIS: readonly KnownApi[] = [
@@ -268,9 +266,6 @@ export interface ModelRegistryOptions {
   extraProviders?: Provider[];
 }
 
-const SLOT_OVERRIDES_SETTING_KEY = "model_slot_overrides";
-const SLOT_THINKING_OVERRIDES_SETTING_KEY = "model_slot_thinking_overrides";
-
 function parseHostname(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
@@ -375,12 +370,13 @@ interface BuiltModelsCatalog {
 export function validateModelsConfigObject(
   rawParsed: unknown,
   sourceLabel = "models config",
+  extraProviders: readonly Provider[] = [],
 ): ModelsFileConfig {
-  return buildValidatedModelsCatalog(rawParsed, sourceLabel, []).config;
+  return buildValidatedModelsCatalog(rawParsed, sourceLabel, extraProviders).config;
 }
 
 /**
- * Parse and validate config/models.toml without mutating a runtime registry or SQLite overrides.
+ * Parse and validate config/models.toml without mutating a runtime registry.
  */
 export function loadModelsFileConfig(configPath = "config/models.toml"): ModelsFileConfig {
   const absPath = resolve(configPath);
@@ -587,26 +583,31 @@ function buildValidatedModelsCatalog(
 }
 
 /**
- * Loads config/models.toml, derives `<SLUG>_API_KEY` env vars from provider slugs,
- * allows N:M provider<->model mappings with mandatory `<provider>/<model_id>` selection prefixes,
- * and supports runtime slot hot-switching persisted in SQLite.
+ * Loads config/models.toml (the sole SSOT for model slots and slot thinking levels),
+ * derives `<SLUG>_API_KEY` env vars from provider slugs, and supports N:M provider<->model mappings
+ * with mandatory `<provider>/<model_id>` selection prefixes.
  */
 export class ModelRegistry {
   readonly models: MutableModels = createModels();
   private fileConfig!: ModelsFileConfig;
-  private slotOverrides: Partial<Record<ModelSlot, string>> = {};
-  private slotThinkingOverrides: Partial<Record<ModelSlot, ModelThinkingLevel>> = {};
   private readonly extraProviders: Provider[];
   private readonly providersBySlug = new Map<string, StoredProviderRecord>();
   private readonly modelsByTarget = new Map<string, ResolvedTargetModel>();
 
   constructor(
     private readonly configPath: string,
-    private readonly repo?: HatoRepository,
     options?: ModelRegistryOptions,
   ) {
     this.extraProviders = options?.extraProviders ?? [];
     this.reload();
+  }
+
+  getConfigPath(): string {
+    return this.configPath;
+  }
+
+  getExtraProviders(): readonly Provider[] {
+    return this.extraProviders;
   }
 
   reload(): void {
@@ -624,70 +625,7 @@ export class ModelRegistry {
       providers: nextProviders,
     } = buildValidatedModelsCatalog(parseToml(raw), absPath, this.extraProviders);
 
-    const persistedOverrides =
-      this.repo?.getRuntimeSetting<Partial<Record<ModelSlot, string>>>(SLOT_OVERRIDES_SETTING_KEY) ?? {};
-    const validOverrides: Partial<Record<ModelSlot, string>> = {};
-    let overridesChanged = false;
-
-    for (const slot of MODEL_SLOTS) {
-      const slotTargetRaw = parsed.slots[slot] ?? parsed.slots.persona;
-      const normalizedSlotTarget = resolveTargetFromMap(
-        nextMap,
-        slotTargetRaw,
-        `slot "${slot}" in ${absPath}`,
-      ).target;
-
-      let activeTarget = normalizedSlotTarget;
-      const overrideRaw = persistedOverrides[slot];
-      if (overrideRaw) {
-        try {
-          const parsedOverride = parseQualifiedModelTarget(overrideRaw);
-          if (nextMap.has(parsedOverride.target)) {
-            activeTarget = parsedOverride.target;
-            validOverrides[slot] = parsedOverride.target;
-          } else {
-            throw new Error("missing");
-          }
-        } catch {
-          logWarn(
-            "MODELS",
-            `Clearing stale runtime override "${overrideRaw}" for slot "${slot}"; falling back to "${normalizedSlotTarget}"`,
-          );
-          overridesChanged = true;
-        }
-      }
-
-      if (!nextMap.has(activeTarget)) {
-        throw new Error(`Slot "${slot}" references unknown model target "${activeTarget}" in ${absPath}`);
-      }
-    }
-
-    if (overridesChanged) {
-      this.repo?.setRuntimeSetting(SLOT_OVERRIDES_SETTING_KEY, validOverrides);
-    }
-
-    const persistedThinking =
-      this.repo?.getRuntimeSetting<Record<string, unknown>>(SLOT_THINKING_OVERRIDES_SETTING_KEY) ?? {};
-    const validThinking: Partial<Record<ModelSlot, ModelThinkingLevel>> = {};
-    let thinkingChanged = false;
-    for (const [k, v] of Object.entries(persistedThinking)) {
-      if (
-        MODEL_SLOTS.includes(k as ModelSlot) &&
-        typeof v === "string" &&
-        THINKING_LEVEL_OPTIONS.includes(v as ConfiguredThinkingLevel)
-      ) {
-        validThinking[k as ModelSlot] = v as ModelThinkingLevel;
-      } else {
-        thinkingChanged = true;
-      }
-    }
-    if (thinkingChanged) {
-      this.repo?.setRuntimeSetting(SLOT_THINKING_OVERRIDES_SETTING_KEY, validThinking);
-    }
-
     this.fileConfig = parsed;
-    this.slotOverrides = validOverrides;
-    this.slotThinkingOverrides = validThinking;
     this.providersBySlug.clear();
     for (const [k, v] of nextProvidersBySlug) {
       this.providersBySlug.set(k, v);
@@ -709,12 +647,11 @@ export class ModelRegistry {
 
   resolveSlot(slot: ModelSlot): ResolvedModelSlot {
     const rawTarget =
-      this.slotOverrides[slot] ??
       this.fileConfig.slots[slot] ??
       (slot === "vision"
-        ? this.slotOverrides.persona ?? this.fileConfig.slots.persona
+        ? this.fileConfig.slots.persona
         : slot === "hindsight_llm"
-          ? this.slotOverrides.curator ?? this.fileConfig.slots.curator
+          ? this.fileConfig.slots.curator
           : undefined);
     if (!rawTarget) {
       throw new Error(`Slot "${slot}" is not configured`);
@@ -737,20 +674,6 @@ export class ModelRegistry {
     return requireSecret(provider.apiKeyEnv, `provider "${provider.slug}"`);
   }
 
-  setSlotOverride(slotInput: string, targetInput: string): ResolvedModelSlot {
-    if (!MODEL_SLOTS.includes(slotInput as ModelSlot)) {
-      throw new Error(`Unknown slot "${slotInput}". Valid slots: ${MODEL_SLOTS.join(", ")}`);
-    }
-    const resolved = resolveTargetFromMap(this.modelsByTarget, targetInput, `slot "${slotInput}"`);
-    const slot = slotInput as ModelSlot;
-    this.slotOverrides = { ...this.slotOverrides, [slot]: resolved.target };
-    this.repo?.setRuntimeSetting(SLOT_OVERRIDES_SETTING_KEY, this.slotOverrides);
-    return {
-      slot,
-      ...resolved,
-    };
-  }
-
   resolveSlotThinkingLevel(slot: ModelSlot, overrideLevel?: ModelThinkingLevel): ModelThinkingLevel {
     const resolved = this.resolveSlot(slot);
     if (!resolved.model.reasoning) {
@@ -758,29 +681,57 @@ export class ModelRegistry {
     }
     const requested =
       overrideLevel ??
-      this.slotThinkingOverrides[slot] ??
       this.fileConfig.slot_thinking?.[slot] ??
       DEFAULT_SLOT_THINKING_LEVEL[slot];
     return clampThinkingLevel(resolved.model, requested);
   }
 
   getEffectiveSlotThinkingMap(): Partial<Record<ModelSlot, ModelThinkingLevel>> {
-    const merged: Partial<Record<ModelSlot, ModelThinkingLevel>> = {
+    return {
       ...(this.fileConfig.slot_thinking ?? {}),
     };
-    for (const slot of MODEL_SLOTS) {
-      const ov = this.slotThinkingOverrides[slot];
-      if (ov !== undefined) {
-        merged[slot] = ov;
-      }
-    }
-    return merged;
   }
 
-  setSlotThinkingOverride(
+  getEffectiveSlots(): ModelsFileConfig["slots"] {
+    const fileSlots = this.fileConfig.slots;
+    return {
+      persona: fileSlots.persona,
+      router: fileSlots.router,
+      curator: fileSlots.curator,
+      worker: fileSlots.worker,
+      hindsight_llm: fileSlots.hindsight_llm,
+      ...(fileSlots.vision ? { vision: fileSlots.vision } : {}),
+    };
+  }
+
+  prepareSlotChange(
+    slotInput: string,
+    targetInput: string,
+  ): { nextConfig: ModelsFileConfig; resolved: ResolvedModelSlot } {
+    if (!MODEL_SLOTS.includes(slotInput as ModelSlot)) {
+      throw new Error(`Unknown slot "${slotInput}". Valid slots: ${MODEL_SLOTS.join(", ")}`);
+    }
+    const resolved = resolveTargetFromMap(this.modelsByTarget, targetInput, `slot "${slotInput}"`);
+    const slot = slotInput as ModelSlot;
+    const nextConfig = this.getFileConfig();
+    nextConfig.slots = {
+      ...nextConfig.slots,
+      [slot]: resolved.target,
+    };
+    return {
+      nextConfig,
+      resolved: {
+        slot,
+        ...resolved,
+      },
+    };
+  }
+
+  prepareSlotThinkingChange(
     slotInput: string,
     levelInput: string | null,
   ): {
+    nextConfig: ModelsFileConfig;
     slot: ModelSlot;
     requested: ModelThinkingLevel | null;
     effective: ModelThinkingLevel;
@@ -791,52 +742,42 @@ export class ModelRegistry {
     }
     const slot = slotInput as ModelSlot;
     const normalized = levelInput?.trim().toLowerCase() ?? "";
-    const nextOverrides = { ...this.slotThinkingOverrides };
+    const nextConfig = this.getFileConfig();
+    const nextSlotThinking: Partial<Record<ModelSlot, ConfiguredThinkingLevel>> = {
+      ...(nextConfig.slot_thinking ?? {}),
+    };
     let requested: ModelThinkingLevel | null = null;
 
     if (!normalized || normalized === "auto") {
-      delete nextOverrides[slot];
+      delete nextSlotThinking[slot];
     } else if (THINKING_LEVEL_OPTIONS.includes(normalized as ConfiguredThinkingLevel)) {
-      requested = normalized as ModelThinkingLevel;
-      nextOverrides[slot] = requested;
+      const configured = normalized as ConfiguredThinkingLevel;
+      requested = configured;
+      nextSlotThinking[slot] = configured;
     } else {
       throw new Error(
         `Invalid thinking level "${levelInput}". Valid levels: auto, ${THINKING_LEVEL_OPTIONS.join(", ")}`,
       );
     }
 
-    this.slotThinkingOverrides = nextOverrides;
-    this.repo?.setRuntimeSetting(SLOT_THINKING_OVERRIDES_SETTING_KEY, this.slotThinkingOverrides);
+    if (Object.keys(nextSlotThinking).length > 0) {
+      nextConfig.slot_thinking = nextSlotThinking;
+    } else {
+      delete nextConfig.slot_thinking;
+    }
+
     const resolved = this.resolveSlot(slot);
+    const effective: ModelThinkingLevel = resolved.model.reasoning
+      ? clampThinkingLevel(resolved.model, requested ?? DEFAULT_SLOT_THINKING_LEVEL[slot])
+      : "off";
+
     return {
+      nextConfig,
       slot,
       requested,
-      effective: this.resolveSlotThinkingLevel(slot),
+      effective,
       reasoningSupported: Boolean(resolved.model.reasoning),
     };
-  }
-
-  clearSlotThinkingOverrides(): void {
-    this.slotThinkingOverrides = {};
-    this.repo?.setRuntimeSetting(SLOT_THINKING_OVERRIDES_SETTING_KEY, {});
-  }
-
-  getEffectiveSlots(): ModelsFileConfig["slots"] {
-    const fileSlots = this.fileConfig.slots;
-    const vision = this.slotOverrides.vision ?? fileSlots.vision;
-    return {
-      persona: this.slotOverrides.persona ?? fileSlots.persona,
-      router: this.slotOverrides.router ?? fileSlots.router,
-      curator: this.slotOverrides.curator ?? fileSlots.curator,
-      worker: this.slotOverrides.worker ?? fileSlots.worker,
-      hindsight_llm: this.slotOverrides.hindsight_llm ?? fileSlots.hindsight_llm,
-      ...(vision ? { vision } : {}),
-    };
-  }
-
-  clearSlotOverrides(): void {
-    this.slotOverrides = {};
-    this.repo?.setRuntimeSetting(SLOT_OVERRIDES_SETTING_KEY, {});
   }
 
   listProviders(): ResolvedProviderMeta[] {

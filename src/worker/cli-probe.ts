@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 import { parse as parseToml } from "smol-toml";
 import {
   resolveBackendPermissionPreset,
-  resolveExternalCliCustomEnv,
   resolvePersonaLoopConfig,
   resolveWorkerExternalCliConfig,
   type HatoConfig,
@@ -98,7 +97,7 @@ export function buildExternalCliProbeEnv(
       env[key] = val;
     }
   }
-  const customEnv = resolveExternalCliCustomEnv(config);
+  const customEnv = config.worker.external_cli.env ?? {};
   for (const [key, val] of Object.entries(customEnv)) {
     env[key] = val;
   }

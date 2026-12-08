@@ -12,7 +12,7 @@ import { loadHatoConfig } from "../src/config/app.js";
 import { ModelRegistry } from "../src/config/models.js";
 import { ScopedProxyRouter } from "../src/config/proxy.js";
 import { reloadSecretEnv } from "../src/config/secrets.js";
-import { readEnvMap, writeHatoConfig } from "../src/config/store.js";
+import { readEnvMap, updateModelSlotInFile, writeHatoConfig } from "../src/config/store.js";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
 import { TicketCoordinator } from "../src/dispatch/coordinator.js";
@@ -137,13 +137,13 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const dbHandle = openDatabase(":memory:");
   let currentConfig = loadHatoConfig(hatoTomlPath);
   const repo = new HatoRepository(dbHandle.db);
-  let modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+  let modelRegistry = new ModelRegistry(modelsTomlPath, {
     extraProviders: [faux.provider],
   });
   let proxyRouter = new ScopedProxyRouter(currentConfig.network?.proxies ?? []);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
-  const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
+  const runtime = new PersonaRuntime(() => currentConfig, modelRegistry, proxyRouter, repo);
   runtime.setLiveTraceTracker(liveTraceTracker);
   const compaction = new CompactionManager(
     {
@@ -240,7 +240,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     server.refreshStreamAuthorization();
     modelRegistry.reload();
     proxyRouter.reload(currentConfig.network?.proxies ?? []);
-    runtime.updateConfig(currentConfig);
+    runtime.onConfigReloaded();
     return {
       slots: modelRegistry.listSlots().map((s) => ({
         slot: s.slot,
@@ -278,7 +278,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
         })),
       listAvailableModels: () => modelRegistry.listTargets(),
       setModelSlot: (slot, target) => {
-        const updated = modelRegistry.setSlotOverride(slot as "persona", target);
+        const { resolved: updated } = updateModelSlotInFile(modelRegistry, slot, target);
         return {
           slot: updated.slot,
           target: updated.target,
@@ -1002,11 +1002,11 @@ reasoning = true
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter(currentConfig.network?.proxies ?? []);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
-  const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
+  const runtime = new PersonaRuntime(() => currentConfig, modelRegistry, proxyRouter, repo);
   const compaction = new CompactionManager(
     {
       hotMessagesHighWatermark: 60,
@@ -1028,7 +1028,7 @@ reasoning = true
     currentConfig = loadHatoConfig(hatoTomlPath);
     modelRegistry.reload();
     proxyRouter.reload(currentConfig.network?.proxies ?? []);
-    runtime.updateConfig(currentConfig);
+    runtime.onConfigReloaded();
     return {
       slots: modelRegistry.listSlots().map((s) => ({
         slot: s.slot,
@@ -1246,7 +1246,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const dbHandle = openDatabase(":memory:");
   const currentConfig = loadHatoConfig(hatoTomlPath);
   const repo = new HatoRepository(dbHandle.db);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -1366,7 +1366,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const currentConfig = loadHatoConfig(hatoTomlPath);
   const uid = currentConfig.owner.canonical_user_id;
   const repo = new HatoRepository(dbHandle.db);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -1661,7 +1661,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -1907,7 +1907,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -2109,7 +2109,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const liveTraceTracker = new LiveTraceTracker();
@@ -2274,7 +2274,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const compaction = new CompactionManager(
@@ -2453,7 +2453,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
     provider: "faux-provider",
     models: [{ id: "faux-persona-1", name: "Faux Persona" }],
   });
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const compaction = new CompactionManager(
@@ -2635,7 +2635,7 @@ hindsight_llm = "faux-recall/p1"
     models: [{ id: "p1" }],
   });
   fauxRecall.setResponses([fauxAssistantMessage("ok")]);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+  const modelRegistry = new ModelRegistry(modelsTomlPath, {
     extraProviders: [fauxRecall.provider],
   });
   const proxyRouter = new ScopedProxyRouter([]);

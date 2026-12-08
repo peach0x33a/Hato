@@ -13,21 +13,6 @@ export type BusEvent =
       silent?: boolean;
     }
   | {
-      type: "open_loop_due";
-      canonicalUserId: string;
-      loopId: string;
-      content: string;
-      notifyChannel: ChannelName;
-    }
-  | {
-      type: "job_failed";
-      canonicalUserId: string;
-      scriptId: string;
-      scriptName: string;
-      errorSummary: string;
-      notifyChannel: ChannelName;
-    }
-  | {
       type: "ticket_result";
       canonicalUserId: string;
       originChannel: ChannelName;

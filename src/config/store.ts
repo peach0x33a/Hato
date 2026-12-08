@@ -9,12 +9,19 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
+import type { ModelThinkingLevel, Provider } from "@earendil-works/pi-ai";
 import dotenv from "dotenv";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import type { HatoRepository } from "../db/repo.js";
 import type { HomeChannelPlatform, ProactiveChannelOption } from "./types.js";
 import { loadHatoConfig, validateHatoConfigObject, type HatoConfig } from "./app.js";
-import { validateModelsConfigObject, type ModelsFileConfig } from "./models.js";
+import {
+  ModelRegistry,
+  validateModelsConfigObject,
+  type ModelSlot,
+  type ModelsFileConfig,
+  type ResolvedModelSlot,
+} from "./models.js";
 
 const DEFAULT_HATO_TOML_HEADER = [
   "# ==========================================",
@@ -177,28 +184,81 @@ export function writeHatoConfig(
 export function writeModelsConfig(
   configPath: string,
   config: ModelsFileConfig,
-  options?: { backup?: boolean; headerComment?: string },
+  options?: {
+    backup?: boolean;
+    headerComment?: string;
+    extraProviders?: readonly Provider[];
+  },
 ): { path: string; backupPath?: string } {
   const cleanConfig = stripUndefined(config) as ModelsFileConfig;
-  validateModelsConfigObject(cleanConfig, configPath);
+  validateModelsConfigObject(cleanConfig, configPath, options?.extraProviders);
   const serialized = serializeValidatedToml(
     cleanConfig,
     options?.headerComment ?? DEFAULT_MODELS_TOML_HEADER,
-    (parsed) => validateModelsConfigObject(parsed, configPath),
+    (parsed) => validateModelsConfigObject(parsed, configPath, options?.extraProviders),
   );
   return writeTomlFileWithBackup(configPath, serialized, options?.backup ?? true);
 }
 
 /**
+ * Validate and atomically write a slot target change into models.toml and reload ModelRegistry.
+ */
+export function updateModelSlotInFile(
+  registry: ModelRegistry,
+  slotInput: string,
+  targetInput: string,
+  options?: { backup?: boolean },
+): { resolved: ResolvedModelSlot; path: string; backupPath?: string } {
+  const { nextConfig, resolved } = registry.prepareSlotChange(slotInput, targetInput);
+  const writeRes = writeModelsConfig(registry.getConfigPath(), nextConfig, {
+    backup: options?.backup ?? true,
+    extraProviders: registry.getExtraProviders(),
+  });
+  registry.reload();
+  return { resolved, ...writeRes };
+}
+
+/**
+ * Validate and atomically write a slot thinking-level change into models.toml and reload ModelRegistry.
+ */
+export function updateModelSlotThinkingInFile(
+  registry: ModelRegistry,
+  slotInput: string,
+  levelInput: string | null,
+  options?: { backup?: boolean },
+): {
+  result: {
+    slot: ModelSlot;
+    requested: ModelThinkingLevel | null;
+    effective: ModelThinkingLevel;
+    reasoningSupported: boolean;
+  };
+  path: string;
+  backupPath?: string;
+} {
+  const { nextConfig, slot, requested, effective, reasoningSupported } =
+    registry.prepareSlotThinkingChange(slotInput, levelInput);
+  const writeRes = writeModelsConfig(registry.getConfigPath(), nextConfig, {
+    backup: options?.backup ?? true,
+    extraProviders: registry.getExtraProviders(),
+  });
+  registry.reload();
+  return {
+    result: { slot, requested, effective, reasoningSupported },
+    ...writeRes,
+  };
+}
+
+/**
  * Bind a Telegram private DM as Telegram's Home Channel (Hermes-style per-platform /sethome):
- * - Ensures tgUserId is present in owner.channels.tg.user_ids
- * - Updates config/hato.toml (with .bak backup when present) and SQLite per-platform home state
+ * - Ensures tgUserId is present in owner.channels.tg.user_ids (sole binding SSOT in hato.toml)
+ * - Clears pending pairing code/failure state in SQLite when repo is provided
  * - Does NOT overwrite owner.proactive_channel
  */
 export function bindTelegramHomeChannel(params: {
   hatoConfigPath: string;
-  repo: HatoRepository;
-  canonicalUserId: string;
+  repo?: HatoRepository;
+  canonicalUserId?: string;
   tgUserId: string;
   currentConfig: HatoConfig;
 }): {
@@ -239,12 +299,7 @@ export function bindTelegramHomeChannel(params: {
     backupPath = written.backupPath;
   }
 
-  params.repo.setHomeChannel({
-    canonicalUserId: params.canonicalUserId,
-    channel: "tg",
-    targetId: params.tgUserId,
-    defaultProactiveChannel: updatedConfig.owner.proactive_channel,
-  });
+  params.repo?.clearHomePairingState("tg");
 
   return {
     updatedConfig,
@@ -256,14 +311,14 @@ export function bindTelegramHomeChannel(params: {
 
 /**
  * Bind QQ private chat as QQ's Home Channel (per-platform):
- * - Ensures qqOpenId is present in owner.channels.qq.open_ids
- * - Updates config/hato.toml (with .bak backup when present) and SQLite per-platform home state
+ * - Ensures qqOpenId is present in owner.channels.qq.open_ids (sole binding SSOT in hato.toml)
+ * - Clears pending pairing code/failure state in SQLite when repo is provided
  * - Does NOT overwrite owner.proactive_channel
  */
 export function bindQqHomeChannel(params: {
   hatoConfigPath: string;
-  repo: HatoRepository;
-  canonicalUserId: string;
+  repo?: HatoRepository;
+  canonicalUserId?: string;
   qqOpenId: string;
   currentConfig: HatoConfig;
 }): {
@@ -301,12 +356,7 @@ export function bindQqHomeChannel(params: {
     backupPath = written.backupPath;
   }
 
-  params.repo.setHomeChannel({
-    canonicalUserId: params.canonicalUserId,
-    channel: "qq",
-    targetId: params.qqOpenId,
-    defaultProactiveChannel: updatedConfig.owner.proactive_channel,
-  });
+  params.repo?.clearHomePairingState("qq");
 
   return {
     updatedConfig,
@@ -318,12 +368,12 @@ export function bindQqHomeChannel(params: {
 
 /**
  * Update the global default proactive push channel (`owner.proactive_channel`)
- * independently from per-platform Home Channel bindings.
+ * independently from per-platform Home Channel bindings (`hato.toml` SSOT).
  */
 export function updateProactiveChannel(params: {
   hatoConfigPath: string;
-  repo: HatoRepository;
-  canonicalUserId: string;
+  repo?: HatoRepository;
+  canonicalUserId?: string;
   proactiveChannel: ProactiveChannelOption;
   currentConfig: HatoConfig;
 }): {
@@ -350,8 +400,6 @@ export function updateProactiveChannel(params: {
     backupPath = written.backupPath;
   }
 
-  params.repo.setProactiveChannel(params.canonicalUserId, params.proactiveChannel);
-
   return {
     updatedConfig,
     savedToConfig,
@@ -363,7 +411,7 @@ export interface PlatformHomeBinding {
   bound: boolean;
   channel: HomeChannelPlatform;
   targetId: string | null;
-  source: "runtime" | "config" | null;
+  source: "config" | null;
 }
 
 export interface HomeChannelsState {
@@ -373,28 +421,12 @@ export interface HomeChannelsState {
 }
 
 /**
- * Determine whether a specific platform's Home Channel is currently bound
- * (either explicitly recorded in SQLite or configured via `hato.toml` owner whitelist,
- * unless explicitly unbound via Web Console).
+ * Determine whether a specific platform's Home Channel is bound from `hato.toml` owner whitelist.
  */
 export function resolvePlatformHomeBinding(
   channel: HomeChannelPlatform,
   config: HatoConfig,
-  repo: HatoRepository,
 ): PlatformHomeBinding {
-  const runtimeHome = repo.getHomeChannel(channel);
-  if (runtimeHome && runtimeHome.channel === channel && runtimeHome.targetId) {
-    return {
-      bound: true,
-      channel,
-      targetId: runtimeHome.targetId,
-      source: "runtime",
-    };
-  }
-  if (repo.isHomeExplicitlyUnbound(channel)) {
-    return { bound: false, channel, targetId: null, source: null };
-  }
-
   if (channel === "tg") {
     const firstTg = config.owner.channels.tg.user_ids[0];
     if (firstTg !== undefined) {
@@ -410,29 +442,24 @@ export function resolvePlatformHomeBinding(
   return { bound: false, channel: "qq", targetId: null, source: null };
 }
 
-export function resolveAllHomeBindings(
-  config: HatoConfig,
-  repo: HatoRepository,
-): HomeChannelsState {
+export function resolveAllHomeBindings(config: HatoConfig): HomeChannelsState {
   return {
-    tg: resolvePlatformHomeBinding("tg", config, repo),
-    qq: resolvePlatformHomeBinding("qq", config, repo),
+    tg: resolvePlatformHomeBinding("tg", config),
+    qq: resolvePlatformHomeBinding("qq", config),
     proactiveChannel: config.owner.proactive_channel,
   };
 }
 
 /**
- * Unbind a single platform's Home Channel from Web Console so a subsequent `/sethome` on that
- * platform can take effect without affecting other platforms.
- * Optionally clears that platform's owner whitelist in `hato.toml` to allow pairing a new account.
+ * Unbind a single platform's Home Channel by clearing its owner whitelist in `hato.toml`
+ * (with `.bak` backup) and resetting any transient pairing state so a new `/sethome` can bind.
  */
 export function unbindHomeChannel(params: {
   channel: HomeChannelPlatform;
   hatoConfigPath: string;
-  repo: HatoRepository;
-  canonicalUserId: string;
+  repo?: HatoRepository;
+  canonicalUserId?: string;
   currentConfig: HatoConfig;
-  clearChannelWhitelist?: boolean;
 }): {
   previousHome: PlatformHomeBinding;
   updatedConfig: HatoConfig;
@@ -440,58 +467,47 @@ export function unbindHomeChannel(params: {
   savedToConfig: boolean;
   backupPath?: string;
 } {
-  const previousHome = resolvePlatformHomeBinding(params.channel, params.currentConfig, params.repo);
+  const previousHome = resolvePlatformHomeBinding(params.channel, params.currentConfig);
   const absConfigPath = resolve(params.hatoConfigPath);
   const baseConfig = existsSync(absConfigPath) ? loadHatoConfig(absConfigPath) : params.currentConfig;
 
-  let updatedConfig: HatoConfig = baseConfig;
-  let clearedWhitelist = false;
+  const updatedConfig: HatoConfig =
+    params.channel === "tg"
+      ? {
+          ...baseConfig,
+          owner: {
+            ...baseConfig.owner,
+            channels: {
+              ...baseConfig.owner.channels,
+              tg: { ...baseConfig.owner.channels.tg, user_ids: [] },
+            },
+          },
+        }
+      : {
+          ...baseConfig,
+          owner: {
+            ...baseConfig.owner,
+            channels: {
+              ...baseConfig.owner.channels,
+              qq: { ...baseConfig.owner.channels.qq, open_ids: [] },
+            },
+          },
+        };
+
   let savedToConfig = false;
   let backupPath: string | undefined;
-
-  const shouldClearWhitelist = Boolean(params.clearChannelWhitelist);
-  if (shouldClearWhitelist && params.channel === "tg") {
-    updatedConfig = {
-      ...baseConfig,
-      owner: {
-        ...baseConfig.owner,
-        channels: {
-          ...baseConfig.owner.channels,
-          tg: { ...baseConfig.owner.channels.tg, user_ids: [] },
-        },
-      },
-    };
-    clearedWhitelist = true;
-  } else if (shouldClearWhitelist && params.channel === "qq") {
-    updatedConfig = {
-      ...baseConfig,
-      owner: {
-        ...baseConfig.owner,
-        channels: {
-          ...baseConfig.owner.channels,
-          qq: { ...baseConfig.owner.channels.qq, open_ids: [] },
-        },
-      },
-    };
-    clearedWhitelist = true;
-  }
-
-  if (clearedWhitelist && existsSync(absConfigPath)) {
+  if (existsSync(absConfigPath)) {
     const written = writeHatoConfig(absConfigPath, updatedConfig, { backup: true });
     savedToConfig = true;
     backupPath = written.backupPath;
   }
 
-  params.repo.clearHomeChannel({
-    channel: params.channel,
-    canonicalUserId: params.canonicalUserId,
-    clearWhitelist: clearedWhitelist,
-  });
+  params.repo?.clearHomePairingState(params.channel);
 
   return {
     previousHome,
     updatedConfig,
-    clearedWhitelist,
+    clearedWhitelist: true,
     savedToConfig,
     backupPath,
   };

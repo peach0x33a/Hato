@@ -307,9 +307,6 @@ export function OverviewPanel({
   const [refreshingChannel, setRefreshingChannel] = useState<HomeChannelPlatform | null>(null);
   const [unbindingChannel, setUnbindingChannel] = useState<HomeChannelPlatform | null>(null);
   const [savingProactive, setSavingProactive] = useState(false);
-  const [clearWhitelistByChannel, setClearWhitelistByChannel] = useState<
-    Record<HomeChannelPlatform, boolean>
-  >({ tg: false, qq: false });
   const [copiedChannel, setCopiedChannel] = useState<HomeChannelPlatform | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -427,9 +424,8 @@ export function OverviewPanel({
 
   const handleUnbindHome = async (channel: HomeChannelPlatform) => {
     setUnbindingChannel(channel);
-    const clearWhitelist = clearWhitelistByChannel[channel];
     try {
-      const res = await api.unbindHome(channel, clearWhitelist);
+      const res = await api.unbindHome(channel);
       setPairingInfo({
         ok: res.ok,
         proactiveChannel: res.proactiveChannel,
@@ -441,9 +437,7 @@ export function OverviewPanel({
       const label = channel === "tg" ? "Telegram" : "QQ";
       onToast({
         title: `已解绑 ${label} Home Channel`,
-        description: res.clearedWhitelist
-          ? `已同时清空 ${label} 主人白名单，现在可使用 /sethome 绑定新账号。`
-          : `现在可在 ${label} 私聊发送 /sethome 重新绑定。`,
+        description: `已清空 ${label} 主人白名单并重置配对状态，现在可使用 /sethome 绑定新账号。`,
         status: "success",
       });
     } catch (err) {
@@ -674,23 +668,9 @@ export function OverviewPanel({
                               {entry.targetId}
                             </code>
                             <span className="text-muted-foreground">
-                              如需执行 /sethome 更换，需先解绑
+                              解绑将清空该平台白名单，之后可使用 /sethome 绑定新账号
                             </span>
                           </div>
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground select-none">
-                            <input
-                              type="checkbox"
-                              className="size-3.5 rounded border-border accent-primary"
-                              checked={clearWhitelistByChannel[channel]}
-                              onChange={(e) =>
-                                setClearWhitelistByChannel((prev) => ({
-                                  ...prev,
-                                  [channel]: e.target.checked,
-                                }))
-                              }
-                            />
-                            同时清空 {label} 主人白名单（换绑同平台新账号时勾选）
-                          </label>
                         </div>
                         <div className="flex items-center gap-2">
                           <Button

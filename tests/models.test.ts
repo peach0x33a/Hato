@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,8 +10,10 @@ import {
   resolveModelCompat,
   supportsCustomFetchOption,
 } from "../src/config/models.js";
-import { openDatabase } from "../src/db/client.js";
-import { HatoRepository } from "../src/db/repo.js";
+import {
+  updateModelSlotInFile,
+  updateModelSlotThinkingInFile,
+} from "../src/config/store.js";
 
 test("deriveApiKeyEnvFromSlug converts provider slug to <UPPER_SNAKE>_API_KEY", () => {
   assert.equal(deriveApiKeyEnvFromSlug("CustomRelay"), "CUSTOMRELAY_API_KEY");
@@ -40,7 +42,6 @@ test("parseQualifiedModelTarget requires <provider>/<model_id> prefix and preser
 test("ModelRegistry loads TOML N:M providers, enforces provider prefix on selection, and resolves <SLUG>_API_KEY", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-models-nm-"));
   const modelsToml = join(tempDir, "models.toml");
-  const handle = openDatabase(":memory:");
   const prevCustomKey = process.env.CUSTOM_RELAY_API_KEY;
   const prevRelayKey = process.env.ANTHROPIC_RELAY_API_KEY;
   try {
@@ -105,8 +106,7 @@ base_url = "https://relay.example.com/openai"
     process.env.CUSTOM_RELAY_API_KEY = "custom-secret-token";
     process.env.ANTHROPIC_RELAY_API_KEY = "relay-secret-token";
 
-    const repo = new HatoRepository(handle.db);
-    const registry = new ModelRegistry(modelsToml, repo);
+    const registry = new ModelRegistry(modelsToml);
 
     // 1 Provider -> Multiple Models
     const persona = registry.resolveSlot("persona");
@@ -135,7 +135,7 @@ base_url = "https://relay.example.com/openai"
 
     // Selecting a model WITHOUT provider prefix must be rejected with prefixed candidates listed
     assert.throws(
-      () => registry.setSlotOverride("worker", "claude-sonnet-4-5"),
+      () => updateModelSlotInFile(registry, "worker", "claude-sonnet-4-5"),
       (err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         return (
@@ -146,13 +146,13 @@ base_url = "https://relay.example.com/openai"
       },
     );
 
-    const updated = registry.setSlotOverride("worker", "custom-relay/claude-sonnet-4-5");
+    const { resolved: updated } = updateModelSlotInFile(registry, "worker", "custom-relay/claude-sonnet-4-5");
     assert.equal(updated.model.api, "anthropic-messages");
     assert.equal(updated.providerSlug, "custom-relay");
     assert.equal(updated.cacheTtlMinutes, 5);
 
-    // Reloading in a fresh instance must preserve the SQLite runtime override.
-    const reloaded = new ModelRegistry(modelsToml, repo);
+    // Reloading in a fresh instance reads updated models.toml SSOT directly
+    const reloaded = new ModelRegistry(modelsToml);
     assert.equal(reloaded.resolveSlot("worker").target, "custom-relay/claude-sonnet-4-5");
 
     // Missing derived env var raises an informative error naming <SLUG>_API_KEY
@@ -163,7 +163,6 @@ base_url = "https://relay.example.com/openai"
     else process.env.CUSTOM_RELAY_API_KEY = prevCustomKey;
     if (prevRelayKey === undefined) delete process.env.ANTHROPIC_RELAY_API_KEY;
     else process.env.ANTHROPIC_RELAY_API_KEY = prevRelayKey;
-    handle.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
@@ -296,12 +295,10 @@ input = ["text", "image"]
   }
 });
 
-test("ModelRegistry supports [slot_thinking], slot defaults/clamping, and persisted runtime thinking overrides", () => {
+test("ModelRegistry supports [slot_thinking], slot defaults/clamping, and persists updates directly to models.toml SSOT", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "hato-models-thinking-"));
   const modelsToml = join(tempDir, "models.toml");
-  const dbHandle = openDatabase(":memory:");
   try {
-    const repo = new HatoRepository(dbHandle.db);
     writeFileSync(
       modelsToml,
       `
@@ -334,14 +331,14 @@ reasoning = false
       "utf8",
     );
 
-    const registry = new ModelRegistry(modelsToml, repo);
+    const registry = new ModelRegistry(modelsToml);
     assert.equal(registry.resolveSlotThinkingLevel("persona"), "high");
     assert.equal(registry.resolveSlotThinkingLevel("worker"), "medium");
     assert.equal(registry.resolveSlotThinkingLevel("router"), "minimal");
     assert.equal(registry.resolveSlotThinkingLevel("curator"), "minimal");
     assert.equal(registry.resolveSlotThinkingLevel("hindsight_llm"), "off");
 
-    const updated = registry.setSlotThinkingOverride("persona", "low");
+    const { result: updated } = updateModelSlotThinkingInFile(registry, "persona", "low");
     assert.deepEqual(updated, {
       slot: "persona",
       requested: "low",
@@ -351,26 +348,29 @@ reasoning = false
     assert.equal(registry.resolveSlotThinkingLevel("persona"), "low");
     assert.equal(registry.getEffectiveSlotThinkingMap().persona, "low");
 
-    // Overrides persist across ModelRegistry reload/re-instantiation via runtime_settings
-    const reloadedRegistry = new ModelRegistry(modelsToml, repo);
+    // Atomic file write persists to models.toml across fresh ModelRegistry instances
+    const reloadedRegistry = new ModelRegistry(modelsToml);
     assert.equal(reloadedRegistry.resolveSlotThinkingLevel("persona"), "low");
 
-    reloadedRegistry.clearSlotThinkingOverrides();
-    assert.equal(reloadedRegistry.resolveSlotThinkingLevel("persona"), "high");
+    // Clearing slot_thinking ("auto" -> null) reverts to DEFAULT_SLOT_THINKING_LEVEL ("medium")
+    updateModelSlotThinkingInFile(reloadedRegistry, "persona", null);
+    assert.equal(reloadedRegistry.resolveSlotThinkingLevel("persona"), "medium");
 
-    assert.throws(() => reloadedRegistry.setSlotThinkingOverride("unknown_slot", "high"), /Unknown slot/);
-    assert.throws(() => reloadedRegistry.setSlotThinkingOverride("persona", "invalid_level"), /Invalid thinking level/);
+    assert.throws(() => updateModelSlotThinkingInFile(reloadedRegistry, "unknown_slot", "high"), /Unknown slot/);
+    assert.throws(() => updateModelSlotThinkingInFile(reloadedRegistry, "persona", "invalid_level"), /Invalid thinking level/);
 
-    // Runtime slot target override: getEffectiveSlots reflects it, and clearSlotOverrides resets it
-    reloadedRegistry.setSlotOverride("worker", "relay/plain-model");
-    assert.equal(reloadedRegistry.getEffectiveSlots().worker, "relay/plain-model");
-    const persistedRegistry = new ModelRegistry(modelsToml, repo);
-    assert.equal(persistedRegistry.getEffectiveSlots().worker, "relay/plain-model");
-    persistedRegistry.clearSlotOverrides();
-    assert.equal(persistedRegistry.getEffectiveSlots().worker, "relay/reasoning-model");
-    assert.equal(new ModelRegistry(modelsToml, repo).getEffectiveSlots().worker, "relay/reasoning-model");
+    // Atomic slot change writes models.toml directly; manual models.toml edits take immediate effect on reload()
+    updateModelSlotInFile(reloadedRegistry, "worker", "relay/plain-model");
+    assert.equal(new ModelRegistry(modelsToml).getEffectiveSlots().worker, "relay/plain-model");
+
+    const manuallyEditedToml = readFileSync(modelsToml, "utf8").replace(
+      'worker = "relay/plain-model"',
+      'worker = "relay/reasoning-model"',
+    );
+    writeFileSync(modelsToml, manuallyEditedToml, "utf8");
+    reloadedRegistry.reload();
+    assert.equal(reloadedRegistry.getEffectiveSlots().worker, "relay/reasoning-model");
   } finally {
-    dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
 });

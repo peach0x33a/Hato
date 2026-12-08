@@ -460,12 +460,6 @@ export interface HatoConfig {
     execution_mode?: "isolated" | "vm_unrestricted";
     vm_workdir?: string;
     workspace_ttl_days: number;
-    sandbox?: {
-      image: string;
-      memory_limit: string;
-      cpus: string;
-      pids_limit: number;
-    };
     external_cli: {
       allowed_repos: string[];
       reuse_host_auth_and_provider?: boolean;
@@ -837,7 +831,7 @@ export interface PlatformHomeBinding {
   bound: boolean;
   channel: HomeChannelPlatform;
   targetId: string | null;
-  source: "runtime" | "config" | null;
+  source: "config" | null;
 }
 
 export interface PlatformHomeEntry extends PlatformHomeBinding {
@@ -1313,7 +1307,7 @@ export const api = {
     const qs = params.toString();
     return requestJson<HomeBindingsResponse>(qs ? `/api/pairing-code?${qs}` : "/api/pairing-code");
   },
-  unbindHome: (channel: HomeChannelPlatform, clearChannelWhitelist = false) =>
+  unbindHome: (channel: HomeChannelPlatform) =>
     requestJson<
       HomeBindingsResponse & {
         channel: HomeChannelPlatform;
@@ -1323,7 +1317,7 @@ export const api = {
     >("/api/home/unbind", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel, clearChannelWhitelist }),
+      body: JSON.stringify({ channel }),
     }),
   setProactiveChannel: (proactiveChannel: ProactiveChannelOption) =>
     requestJson<HomeBindingsResponse>("/api/home/proactive-channel", {

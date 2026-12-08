@@ -263,14 +263,6 @@ export const HatoConfigSchema = Type.Object({
     ),
     vm_workdir: Type.Optional(Type.String()),
     workspace_ttl_days: Type.Number({ minimum: 1 }),
-    sandbox: Type.Optional(
-      Type.Object({
-        image: Type.String({ minLength: 1 }),
-        memory_limit: Type.String({ minLength: 1 }),
-        cpus: Type.String({ minLength: 1 }),
-        pids_limit: Type.Number({ minimum: 1 }),
-      }),
-    ),
     external_cli: Type.Object({
       allowed_repos: Type.Array(Type.String()),
       reuse_host_auth_and_provider: Type.Optional(Type.Boolean()),
@@ -360,6 +352,168 @@ export type WebBrowserConfig = Static<typeof WebBrowserConfigSchema>;
 export type WebConsoleConfig = Static<typeof WebConsoleConfigSchema>;
 export type HatoConfig = Static<typeof HatoConfigSchema>;
 
+export const HATO_CONFIG_DEFAULTS = {
+  paths: {
+    sqlite: "./data/hato.db",
+    workspacesDir: "./data/workspaces",
+    promptsDir: "./prompts",
+    skillsDir: "./data/skills",
+  },
+  prompts: {
+    order: ["blocks", "system", "soul"] as const,
+    disabled: [] as const,
+  },
+  owner: {
+    canonicalUserId: "owner",
+    proactiveChannel: "tg" as const,
+    quietHours: { start: "00:00", end: "00:00" },
+  },
+  web: {
+    maxToolCallsPerTurn: 6,
+    maxConsecutiveFailures: 2,
+    search: {
+      provider: "tavily" as const,
+      enabled: true,
+      apiKeyEnv: "TAVILY_API_KEY",
+      baseUrl: "https://api.tavily.com",
+      maxResults: 5,
+      searchDepth: "basic" as const,
+    },
+    fetch: {
+      enabled: true,
+      timeoutMs: 15_000,
+      maxChars: 12_000,
+    },
+    browser: {
+      enabled: true,
+      headless: "auto" as const,
+      channel: "chrome",
+      profileDir: "./data/browser-profile",
+      maxSteps: 15,
+      actionTimeoutMs: 15_000,
+      idleTimeoutMinutes: 5,
+      xvfb: "auto" as const,
+      modelSlot: "persona" as const,
+    },
+    console: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 3820,
+    },
+  },
+  gateway: {
+    debounceMs: 3000,
+    retry: {
+      maxRetries: 3,
+      initialDelayMs: 500,
+      backoffMultiplier: 2,
+      maxDelayMs: 8000,
+      jitter: true,
+    },
+    bubbles: {
+      enabled: true,
+      maxPerTurn: 3,
+      delayMsRange: [500, 1500] as [number, number],
+    },
+    telegram: {
+      enabled: true,
+      baseUrl: "https://api.telegram.org",
+      botTokenEnv: "TG_BOT_TOKEN",
+      mode: "polling" as const,
+    },
+    qq: {
+      enabled: false,
+      baseUrl: "https://api.sgroup.qq.com",
+      appId: "",
+      clientSecretEnv: "QQ_BOT_SECRET",
+      fallbackChannel: "tg" as const,
+    },
+  },
+  context: {
+    hotMessagesHighWatermark: 60,
+    hotMessagesKeepAfterCompact: 10,
+    minMessagesToCompact: 10,
+    preCompactAfterMinutes: 50,
+    idleCommitAfterMinutes: 60,
+    clearMode: "idle" as const,
+    compactionMode: "curator" as const,
+    scheduledClearTime: "01:00",
+    scheduledDeferMinutes: 30,
+    gapMarkerThresholdMinutes: 30,
+    lookback: {
+      maxStepCount: 10,
+      maxTotalMessages: 20,
+      maxHours: 24,
+    },
+  },
+  persona: {
+    loop: "builtin" as const,
+    agy: {
+      command: "agy",
+      model: "gemini-4-hydrogen-low",
+      appDataDir: "hato-persona",
+      steerDebounceMs: 1500,
+      silentTimeoutMs: 120_000,
+      allowBuiltinTools: false,
+      coreToolsOnly: true,
+    },
+  },
+  memory: {
+    provider: "none" as const,
+    recall: {
+      mode: "hybrid" as const,
+      maxResults: 6,
+      minQueryChars: 4,
+    },
+    curator: {
+      enabled: true,
+      idleRetainAfterMinutes: 10,
+      batchMessageThreshold: 12,
+      maxBatchMessages: 24,
+    },
+    memoryecho: {
+      enabled: true,
+      baseUrl: "https://api.artific.social",
+      apiKeyEnv: "MEMORYECHO_API_KEY",
+      timeoutMs: 15_000,
+      autoCreateVaults: true,
+    },
+    hindsight: {
+      baseUrl: "http://127.0.0.1:8888",
+      apiKeyEnv: "HINDSIGHT_API_KEY",
+      timeoutMs: 15_000,
+      embeddingDimensions: 1024,
+      banks: {
+        persona: "persona",
+        tech: "tech",
+        notebook: "notebook",
+      },
+    },
+    openLoops: {
+      deferAfterChatMinutes: 5,
+      maxUnansweredStreak: 2,
+    },
+  },
+  worker: {
+    defaultBackend: "builtin-pi" as const,
+    routingMode: "smart" as const,
+    executionMode: "isolated" as const,
+    workspaceTtlDays: 14,
+    externalCli: {
+      reuseHostAuthAndProvider: true,
+      inheritHostMcp: false,
+      permissionPreset: "auto_safe" as const,
+      timeoutMs: 600_000,
+    },
+  },
+  updates: {
+    checkEnabled: true,
+    channel: "stable" as const,
+    imNotifyEnabled: false,
+    checkIntervalHours: 24,
+  },
+} as const;
+
 export interface ResolvedWebConsoleConfig {
   enabled: boolean;
   host: string;
@@ -374,14 +528,22 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
+ * Normalize either a static config snapshot or a pull getter into a getter closure.
+ */
+export function toConfigGetter<T>(source: T | (() => T)): () => T {
+  return typeof source === "function" ? (source as () => T) : () => source;
+}
+
+/**
  * Resolve effective web console HTTP server config with loopback defaults.
  */
 export function resolveWebConsoleConfig(config: HatoConfig): ResolvedWebConsoleConfig {
   const c = config.web?.console;
+  const d = HATO_CONFIG_DEFAULTS.web.console;
   return {
-    enabled: c?.enabled ?? true,
-    host: c?.host ?? "127.0.0.1",
-    port: c?.port ?? 3820,
+    enabled: c?.enabled ?? d.enabled,
+    host: c?.host ?? d.host,
+    port: c?.port ?? d.port,
     authTokenEnv: c?.auth_token_env,
   };
 }
@@ -398,11 +560,12 @@ export interface ResolvedUpdatesConfig {
  */
 export function resolveUpdatesConfig(config: HatoConfig): ResolvedUpdatesConfig {
   const u = config.updates;
+  const d = HATO_CONFIG_DEFAULTS.updates;
   return {
-    checkEnabled: u?.check_enabled ?? true,
-    channel: u?.channel ?? "stable",
-    imNotifyEnabled: u?.im_notify_enabled ?? false,
-    checkIntervalHours: u?.check_interval_hours ?? 24,
+    checkEnabled: u?.check_enabled ?? d.checkEnabled,
+    channel: u?.channel ?? d.channel,
+    imNotifyEnabled: u?.im_notify_enabled ?? d.imNotifyEnabled,
+    checkIntervalHours: u?.check_interval_hours ?? d.checkIntervalHours,
   };
 }
 
@@ -437,8 +600,10 @@ export interface ResolvedWebToolLimitsConfig {
  */
 export function resolveWebToolLimitsConfig(config: HatoConfig): ResolvedWebToolLimitsConfig {
   return {
-    maxToolCallsPerTurn: config.web?.max_tool_calls_per_turn ?? 6,
-    maxConsecutiveFailures: config.web?.max_consecutive_failures ?? 2,
+    maxToolCallsPerTurn:
+      config.web?.max_tool_calls_per_turn ?? HATO_CONFIG_DEFAULTS.web.maxToolCallsPerTurn,
+    maxConsecutiveFailures:
+      config.web?.max_consecutive_failures ?? HATO_CONFIG_DEFAULTS.web.maxConsecutiveFailures,
   };
 }
 
@@ -447,10 +612,11 @@ export function resolveWebToolLimitsConfig(config: HatoConfig): ResolvedWebToolL
  */
 export function resolveWebFetchConfig(config: HatoConfig): ResolvedWebFetchConfig {
   const fetchCfg = config.web?.fetch;
+  const d = HATO_CONFIG_DEFAULTS.web.fetch;
   return {
-    enabled: fetchCfg?.enabled ?? true,
-    timeoutMs: fetchCfg?.timeout_ms ?? 15_000,
-    maxChars: fetchCfg?.max_chars ?? 12_000,
+    enabled: fetchCfg?.enabled ?? d.enabled,
+    timeoutMs: fetchCfg?.timeout_ms ?? d.timeoutMs,
+    maxChars: fetchCfg?.max_chars ?? d.maxChars,
   };
 }
 
@@ -459,18 +625,19 @@ export function resolveWebFetchConfig(config: HatoConfig): ResolvedWebFetchConfi
  */
 export function resolveWebBrowserConfig(config: HatoConfig): ResolvedWebBrowserConfig {
   const b = config.web?.browser;
+  const d = HATO_CONFIG_DEFAULTS.web.browser;
   return {
-    enabled: b?.enabled ?? true,
-    headless: b?.headless ?? "auto",
-    channel: b?.channel ?? "chrome",
+    enabled: b?.enabled ?? d.enabled,
+    headless: b?.headless ?? d.headless,
+    channel: b?.channel ?? d.channel,
     executablePath: b?.executable_path,
-    profileDir: b?.profile_dir ?? "./data/browser-profile",
-    maxSteps: b?.max_steps ?? 15,
-    actionTimeoutMs: b?.action_timeout_ms ?? 15_000,
-    idleTimeoutMinutes: b?.idle_timeout_minutes ?? 5,
-    xvfb: b?.xvfb ?? "auto",
+    profileDir: b?.profile_dir ?? d.profileDir,
+    maxSteps: b?.max_steps ?? d.maxSteps,
+    actionTimeoutMs: b?.action_timeout_ms ?? d.actionTimeoutMs,
+    idleTimeoutMinutes: b?.idle_timeout_minutes ?? d.idleTimeoutMinutes,
+    xvfb: b?.xvfb ?? d.xvfb,
     display: b?.display,
-    modelSlot: b?.model_slot ?? "persona",
+    modelSlot: b?.model_slot ?? d.modelSlot,
     novncHint: b?.novnc_hint,
   };
 }
@@ -480,12 +647,13 @@ export function resolveWebBrowserConfig(config: HatoConfig): ResolvedWebBrowserC
  */
 export function resolveGatewayRetryConfig(config: HatoConfig): RetryPolicyConfig {
   const retry = config.gateway.retry;
+  const d = HATO_CONFIG_DEFAULTS.gateway.retry;
   return {
-    maxRetries: retry?.max_retries ?? 3,
-    initialDelayMs: retry?.initial_delay_ms ?? 500,
-    backoffMultiplier: retry?.backoff_multiplier ?? 2,
-    maxDelayMs: retry?.max_delay_ms ?? 8000,
-    jitter: retry?.jitter ?? true,
+    maxRetries: retry?.max_retries ?? d.maxRetries,
+    initialDelayMs: retry?.initial_delay_ms ?? d.initialDelayMs,
+    backoffMultiplier: retry?.backoff_multiplier ?? d.backoffMultiplier,
+    maxDelayMs: retry?.max_delay_ms ?? d.maxDelayMs,
+    jitter: retry?.jitter ?? d.jitter,
   };
 }
 
@@ -562,7 +730,7 @@ export interface ResolvedMemoryCuratorConfig {
 export function resolveMemoryProvider(config: HatoConfig): MemoryProviderName {
   if (config.memory.provider) return config.memory.provider;
   if (config.memory.memoryecho?.enabled) return "memoryecho";
-  return "none";
+  return HATO_CONFIG_DEFAULTS.memory.provider;
 }
 
 /**
@@ -570,13 +738,14 @@ export function resolveMemoryProvider(config: HatoConfig): MemoryProviderName {
  */
 export function resolveMemoryEchoConfig(config: HatoConfig): ResolvedMemoryEchoConfig {
   const me = config.memory.memoryecho;
+  const d = HATO_CONFIG_DEFAULTS.memory.memoryecho;
   const provider = resolveMemoryProvider(config);
   return {
-    enabled: provider === "memoryecho" && (me?.enabled ?? true),
-    baseUrl: me?.base_url ?? "https://api.artific.social",
-    apiKeyEnv: me?.api_key_env ?? "MEMORYECHO_API_KEY",
-    timeoutMs: me?.timeout_ms ?? 15_000,
-    autoCreateVaults: me?.auto_create_vaults ?? true,
+    enabled: provider === "memoryecho" && (me?.enabled ?? d.enabled),
+    baseUrl: me?.base_url ?? d.baseUrl,
+    apiKeyEnv: me?.api_key_env ?? d.apiKeyEnv,
+    timeoutMs: me?.timeout_ms ?? d.timeoutMs,
+    autoCreateVaults: me?.auto_create_vaults ?? d.autoCreateVaults,
     vaults: {
       persona: me?.vaults?.persona?.trim() ?? "",
       tech: me?.vaults?.tech?.trim() ?? "",
@@ -590,22 +759,23 @@ export function resolveMemoryEchoConfig(config: HatoConfig): ResolvedMemoryEchoC
  */
 export function resolveHindsightConfig(config: HatoConfig): ResolvedHindsightConfig {
   const hs = config.memory.hindsight;
+  const d = HATO_CONFIG_DEFAULTS.memory.hindsight;
   const provider = resolveMemoryProvider(config);
   return {
     enabled: provider === "hindsight",
-    baseUrl: hs?.base_url ?? "http://127.0.0.1:8888",
-    apiKeyEnv: "HINDSIGHT_API_KEY",
-    timeoutMs: 15_000,
-    embeddingDimensions: hs?.embedding_dimensions ?? 1024,
+    baseUrl: hs?.base_url ?? d.baseUrl,
+    apiKeyEnv: d.apiKeyEnv,
+    timeoutMs: d.timeoutMs,
+    embeddingDimensions: hs?.embedding_dimensions ?? d.embeddingDimensions,
     banks: {
-      persona: hs?.banks?.persona?.trim() || "persona",
-      tech: hs?.banks?.tech?.trim() || "tech",
-      notebook: hs?.banks?.notebook?.trim() || "notebook",
+      persona: hs?.banks?.persona?.trim() || d.banks.persona,
+      tech: hs?.banks?.tech?.trim() || d.banks.tech,
+      notebook: hs?.banks?.notebook?.trim() || d.banks.notebook,
     },
   };
 }
 
-export const DEFAULT_PROMPT_ORDER = ["blocks", "system", "soul"] as const;
+export const DEFAULT_PROMPT_ORDER = HATO_CONFIG_DEFAULTS.prompts.order;
 
 /**
  * Resolve Layer 1 static prompt assembly order from `[prompts].order`
@@ -636,10 +806,11 @@ export function resolvePromptDisabled(config: HatoConfig): string[] {
  */
 export function resolveMemoryRecallConfig(config: HatoConfig): ResolvedMemoryRecallConfig {
   const r = config.memory.recall;
+  const d = HATO_CONFIG_DEFAULTS.memory.recall;
   return {
-    mode: r?.mode ?? "hybrid",
-    maxResults: r?.max_results ?? 6,
-    minQueryChars: r?.min_query_chars ?? 4,
+    mode: r?.mode ?? d.mode,
+    maxResults: r?.max_results ?? d.maxResults,
+    minQueryChars: r?.min_query_chars ?? d.minQueryChars,
   };
 }
 
@@ -653,37 +824,30 @@ export interface ResolvedContextClearConfig {
  * Resolve effective hot-zone clear timing config ("cache" vs "scheduled").
  */
 export function resolveContextClearConfig(config: HatoConfig): ResolvedContextClearConfig {
+  const d = HATO_CONFIG_DEFAULTS.context;
   const rawTime = config.context.scheduled_clear_time?.trim() ?? "";
-  const validTime = /^([01]?\d|2[0-3]):([0-5]\d)$/.test(rawTime) ? rawTime : "01:00";
+  const validTime = /^([01]?\d|2[0-3]):([0-5]\d)$/.test(rawTime) ? rawTime : d.scheduledClearTime;
   const [hh, mm] = validTime.split(":");
   return {
-    clearMode: config.context.clear_mode ?? "idle",
+    clearMode: config.context.clear_mode ?? d.clearMode,
     scheduledClearTime: `${hh!.padStart(2, "0")}:${mm!}`,
-    scheduledDeferMinutes: Math.max(1, config.context.scheduled_defer_minutes ?? 30),
+    scheduledDeferMinutes: Math.max(1, config.context.scheduled_defer_minutes ?? d.scheduledDeferMinutes),
   };
 }
 
 export type ContextCompactionMode = "curator" | "reuse_conversation";
 
 /**
- * Resolve effective context compaction strategy ("curator" vs "reuse_conversation").
- */
-export function resolveContextCompactionMode(config: HatoConfig): ContextCompactionMode {
-  return config.context.compaction_mode === "reuse_conversation"
-    ? "reuse_conversation"
-    : "curator";
-}
-
-/**
  * Resolve effective Memory Curator distillation and batching config.
  */
 export function resolveMemoryCuratorConfig(config: HatoConfig): ResolvedMemoryCuratorConfig {
   const c = config.memory.curator;
+  const d = HATO_CONFIG_DEFAULTS.memory.curator;
   return {
-    enabled: c?.enabled ?? true,
-    idleRetainAfterMinutes: c?.idle_retain_after_minutes ?? 10,
-    batchMessageThreshold: c?.batch_message_threshold ?? 12,
-    maxBatchMessages: c?.max_batch_messages ?? 24,
+    enabled: c?.enabled ?? d.enabled,
+    idleRetainAfterMinutes: c?.idle_retain_after_minutes ?? d.idleRetainAfterMinutes,
+    batchMessageThreshold: c?.batch_message_threshold ?? d.batchMessageThreshold,
+    maxBatchMessages: c?.max_batch_messages ?? d.maxBatchMessages,
   };
 }
 
@@ -692,24 +856,18 @@ export function resolveMemoryCuratorConfig(config: HatoConfig): ResolvedMemoryCu
  */
 export function resolveTavilySearchConfig(config: HatoConfig): ResolvedTavilySearchConfig {
   const search = config.web?.search;
+  const d = HATO_CONFIG_DEFAULTS.web.search;
   return {
-    provider: "tavily",
-    enabled: search?.enabled ?? true,
-    apiKeyEnv: search?.api_key_env ?? "TAVILY_API_KEY",
-    baseUrl: search?.base_url ?? "https://api.tavily.com",
-    maxResults: search?.max_results ?? 5,
-    searchDepth: search?.search_depth ?? "basic",
+    provider: d.provider,
+    enabled: search?.enabled ?? d.enabled,
+    apiKeyEnv: search?.api_key_env ?? d.apiKeyEnv,
+    baseUrl: search?.base_url ?? d.baseUrl,
+    maxResults: search?.max_results ?? d.maxResults,
+    searchDepth: search?.search_depth ?? d.searchDepth,
   };
 }
 
-export const DEFAULT_SKILLS_DIR = "./data/skills";
-
-/**
- * Resolve configured skills root directory (containing `personal/` and `worker/` zones).
- */
-export function resolveSkillsDir(config: HatoConfig): string {
-  return config.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR;
-}
+export const DEFAULT_SKILLS_DIR = HATO_CONFIG_DEFAULTS.paths.skillsDir;
 
 export interface ResolvedWorkerExternalCliConfig {
   allowedRepos: string[];
@@ -745,7 +903,7 @@ export function resolveBackendPermissionPreset(
           : backend === "external-pi"
             ? ext.external_pi?.permission_preset
             : ext.claude_code?.permission_preset;
-  return perBackend ?? ext.permission_preset ?? "auto_safe";
+  return perBackend ?? ext.permission_preset ?? HATO_CONFIG_DEFAULTS.worker.externalCli.permissionPreset;
 }
 
 /**
@@ -804,25 +962,12 @@ export function resolveEffectiveDefaultBackend(config: HatoConfig): WorkerBacken
 }
 
 /**
- * Resolve custom environment variables configured for external CLI workers.
- */
-export function resolveExternalCliCustomEnv(config: HatoConfig): Record<string, string> {
-  const raw = config.worker.external_cli.env;
-  if (!raw || typeof raw !== "object") return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const key = k.trim();
-    if (!key || typeof v !== "string") continue;
-    out[key] = v;
-  }
-  return out;
-}
-
-/**
  * Resolve worker execution mode: "isolated" (default per-ticket sandbox) or "vm_unrestricted".
  */
 export function resolveWorkerExecutionMode(config: HatoConfig): "isolated" | "vm_unrestricted" {
-  return config.worker.execution_mode === "vm_unrestricted" ? "vm_unrestricted" : "isolated";
+  return config.worker.execution_mode === "vm_unrestricted"
+    ? "vm_unrestricted"
+    : HATO_CONFIG_DEFAULTS.worker.executionMode;
 }
 
 /**
@@ -845,13 +990,14 @@ export function resolveWorkerExternalCliConfig(
   config: HatoConfig,
 ): ResolvedWorkerExternalCliConfig {
   const ext = config.worker.external_cli;
+  const d = HATO_CONFIG_DEFAULTS.worker.externalCli;
   return {
     allowedRepos: [...ext.allowed_repos],
-    reuseHostAuthAndProvider: ext.reuse_host_auth_and_provider ?? true,
-    inheritHostMcp: ext.inherit_host_mcp ?? false,
+    reuseHostAuthAndProvider: ext.reuse_host_auth_and_provider ?? d.reuseHostAuthAndProvider,
+    inheritHostMcp: ext.inherit_host_mcp ?? d.inheritHostMcp,
     hostMcpAllowlist: [...(ext.host_mcp_allowlist ?? [])],
-    permissionPreset: ext.permission_preset ?? "auto_safe",
-    timeoutMs: ext.timeout_ms ?? 600_000,
+    permissionPreset: ext.permission_preset ?? d.permissionPreset,
+    timeoutMs: ext.timeout_ms ?? d.timeoutMs,
   };
 }
 
@@ -888,6 +1034,139 @@ export function validateHatoConfigObject(parsed: unknown, sourceLabel = "hato co
 }
 
 /**
+ * Normalize optional config sections and safe defaults once during `loadHatoConfig()`
+ * without synthesizing unconfigured external endpoints (`memoryecho`, `hindsight`, `web.search`, `persona.agy`).
+ */
+export function normalizeLoadedHatoConfig(config: HatoConfig): HatoConfig {
+  const d = HATO_CONFIG_DEFAULTS;
+  const promptOrder = resolvePromptOrder(config);
+  const promptDisabled = resolvePromptDisabled(config);
+  const webConsole = resolveWebConsoleConfig(config);
+  const webFetch = resolveWebFetchConfig(config);
+  const webBrowser = resolveWebBrowserConfig(config);
+  const webLimits = resolveWebToolLimitsConfig(config);
+  const gatewayRetry = resolveGatewayRetryConfig(config);
+  const llmRetry = resolveLlmRetryConfig(config);
+  const contextClear = resolveContextClearConfig(config);
+  const memoryRecall = resolveMemoryRecallConfig(config);
+  const memoryCurator = resolveMemoryCuratorConfig(config);
+  const updates = resolveUpdatesConfig(config);
+
+  const rawEnv = config.worker.external_cli.env;
+  const normalizedEnv = rawEnv
+    ? Object.fromEntries(
+        Object.entries(rawEnv)
+          .map(([k, v]) => [k.trim(), v] as const)
+          .filter(([k, v]) => k.length > 0 && typeof v === "string"),
+      )
+    : undefined;
+
+  return {
+    ...config,
+    paths: {
+      ...config.paths,
+      skills_dir: config.paths.skills_dir?.trim() || d.paths.skillsDir,
+    },
+    prompts: {
+      order: promptOrder.length > 0 ? promptOrder : [...d.prompts.order],
+      ...(promptDisabled.length > 0 ? { disabled: promptDisabled } : {}),
+    },
+    network: {
+      proxies: config.network?.proxies ?? [],
+    },
+    llm_retry: {
+      max_retries: llmRetry.maxRetries,
+      initial_delay_ms: llmRetry.initialDelayMs,
+      backoff_multiplier: llmRetry.backoffMultiplier,
+      max_delay_ms: llmRetry.maxDelayMs,
+      jitter: llmRetry.jitter,
+      notify_after_retry: llmRetry.notifyAfterRetry,
+    },
+    web: {
+      max_tool_calls_per_turn: webLimits.maxToolCallsPerTurn,
+      max_consecutive_failures: webLimits.maxConsecutiveFailures,
+      ...(config.web?.search ? { search: config.web.search } : {}),
+      fetch: {
+        enabled: webFetch.enabled,
+        timeout_ms: webFetch.timeoutMs,
+        max_chars: webFetch.maxChars,
+      },
+      browser: {
+        enabled: webBrowser.enabled,
+        headless: webBrowser.headless,
+        channel: webBrowser.channel,
+        ...(webBrowser.executablePath ? { executable_path: webBrowser.executablePath } : {}),
+        profile_dir: webBrowser.profileDir,
+        max_steps: webBrowser.maxSteps,
+        action_timeout_ms: webBrowser.actionTimeoutMs,
+        idle_timeout_minutes: webBrowser.idleTimeoutMinutes,
+        xvfb: webBrowser.xvfb,
+        ...(webBrowser.display ? { display: webBrowser.display } : {}),
+        model_slot: webBrowser.modelSlot,
+        ...(webBrowser.novncHint ? { novnc_hint: webBrowser.novncHint } : {}),
+      },
+      console: {
+        enabled: webConsole.enabled,
+        host: webConsole.host,
+        port: webConsole.port,
+        ...(webConsole.authTokenEnv ? { auth_token_env: webConsole.authTokenEnv } : {}),
+      },
+    },
+    gateway: {
+      ...config.gateway,
+      retry: {
+        max_retries: gatewayRetry.maxRetries,
+        initial_delay_ms: gatewayRetry.initialDelayMs,
+        backoff_multiplier: gatewayRetry.backoffMultiplier,
+        max_delay_ms: gatewayRetry.maxDelayMs,
+        jitter: gatewayRetry.jitter,
+      },
+    },
+    context: {
+      ...config.context,
+      clear_mode: contextClear.clearMode,
+      compaction_mode: config.context.compaction_mode ?? d.context.compactionMode,
+      scheduled_clear_time: contextClear.scheduledClearTime,
+      scheduled_defer_minutes: contextClear.scheduledDeferMinutes,
+    },
+    persona: {
+      loop: config.persona?.loop ?? d.persona.loop,
+      ...(config.persona?.agy ? { agy: config.persona.agy } : {}),
+    },
+    memory: {
+      ...config.memory,
+      provider: resolveMemoryProvider(config),
+      recall: {
+        mode: memoryRecall.mode,
+        max_results: memoryRecall.maxResults,
+        min_query_chars: memoryRecall.minQueryChars,
+      },
+      curator: {
+        enabled: memoryCurator.enabled,
+        idle_retain_after_minutes: memoryCurator.idleRetainAfterMinutes,
+        batch_message_threshold: memoryCurator.batchMessageThreshold,
+        max_batch_messages: memoryCurator.maxBatchMessages,
+      },
+    },
+    worker: {
+      ...config.worker,
+      routing_mode: config.worker.routing_mode ?? d.worker.routingMode,
+      execution_mode: config.worker.execution_mode ?? d.worker.executionMode,
+      external_cli: {
+        ...config.worker.external_cli,
+        ...(normalizedEnv !== undefined ? { env: normalizedEnv } : {}),
+      },
+    },
+    updates: {
+      check_enabled: updates.checkEnabled,
+      channel: updates.channel,
+      im_notify_enabled: updates.imNotifyEnabled,
+      check_interval_hours: updates.checkIntervalHours,
+    },
+  };
+}
+
+/**
  * Parse and validate config/hato.toml using smol-toml and TypeBox.
  */
 export function loadHatoConfig(configPath = "config/hato.toml"): HatoConfig {
@@ -899,7 +1178,7 @@ export function loadHatoConfig(configPath = "config/hato.toml"): HatoConfig {
   }
   const raw = readFileSync(absPath, "utf8");
   const parsed = parseToml(raw);
-  return validateHatoConfigObject(parsed, absPath);
+  return normalizeLoadedHatoConfig(validateHatoConfigObject(parsed, absPath));
 }
 
 export interface ResolvedPersonaLoopConfig {
@@ -921,22 +1200,23 @@ export interface ResolvedPersonaLoopConfig {
 
 export function resolvePersonaLoopConfig(config: HatoConfig): ResolvedPersonaLoopConfig {
   const agy = config.persona?.agy;
+  const d = HATO_CONFIG_DEFAULTS.persona;
   return {
-    loop: config.persona?.loop ?? "builtin",
+    loop: config.persona?.loop ?? d.loop,
     agy: {
-      command: agy?.command?.trim() || "agy",
-      model: agy?.model?.trim() || "gemini-4-hydrogen-low",
+      command: agy?.command?.trim() || d.agy.command,
+      model: agy?.model?.trim() || d.agy.model,
       effort: agy?.effort?.trim() || undefined,
-      appDataDir: agy?.app_data_dir?.trim() || "hato-persona",
+      appDataDir: agy?.app_data_dir?.trim() || d.agy.appDataDir,
       acpArgs: (agy?.acp_args ?? []).map((v) => v.trim()).filter(Boolean),
-      steerDebounceMs: agy?.steer_debounce_ms ?? 1500,
-      silentTimeoutMs: agy?.silent_timeout_ms ?? 120_000,
-      allowBuiltinTools: agy?.allow_builtin_tools ?? false,
+      steerDebounceMs: agy?.steer_debounce_ms ?? d.agy.steerDebounceMs,
+      silentTimeoutMs: agy?.silent_timeout_ms ?? d.agy.silentTimeoutMs,
+      allowBuiltinTools: agy?.allow_builtin_tools ?? d.agy.allowBuiltinTools,
       builtinReadonlyPaths:
         agy?.builtin_readonly_paths !== undefined
           ? agy.builtin_readonly_paths.map((v) => v.trim()).filter(Boolean)
           : undefined,
-      coreToolsOnly: agy?.core_tools_only ?? true,
+      coreToolsOnly: agy?.core_tools_only ?? d.agy.coreToolsOnly,
       env: Object.fromEntries(
         Object.entries(agy?.env ?? {})
           .map(([k, v]) => [k.trim(), v] as const)

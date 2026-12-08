@@ -19,6 +19,7 @@ import type { ImageGenJobRunner } from "./image-gen-runner.js";
 import type {
   IPersonaRuntime,
   PersonaToolHost,
+  SetModelSlotThinkingHandlerFn,
   StopTicketsHandlerFn,
 } from "./runtime-interface.js";
 
@@ -43,6 +44,7 @@ export interface PersonaToolHostFactoryDeps {
   notebookService: NotebookService;
   markdownRenderer: MarkdownImageRenderer;
   reloadAll: () => Promise<void>;
+  setModelSlotThinking?: SetModelSlotThinkingHandlerFn;
   resolveStrictOutboundTarget: (channel: "tg" | "qq") => OutboundTarget | null;
   resolveOutboundTarget: (preferred?: "tg" | "qq" | "web") => OutboundTarget | null;
   narrationSentFilesByTarget: Map<string, Set<string>>;
@@ -537,6 +539,8 @@ export function createPersonaToolHost(deps: PersonaToolHostFactoryDeps): Persona
     reload: async () => {
       await deps.reloadAll();
     },
+
+    setModelSlotThinking: deps.setModelSlotThinking ?? null,
 
     renderMarkdownImage: (markdown, options) => deps.markdownRenderer.render(markdown, options),
   };

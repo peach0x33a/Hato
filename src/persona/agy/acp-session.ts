@@ -15,6 +15,7 @@ import {
 import { resolveSystemHomeDir } from "../../config/paths.js";
 import { logWarn, summarizeError } from "../../utils/logger.js";
 import { isSensitiveFilePath } from "../../utils/sensitive-path.js";
+import { HATO_VERSION } from "../../version.js";
 
 const SAFE_ENV_KEYS = [
   "PATH",
@@ -611,7 +612,7 @@ export class PersonaAcpSession {
           AGENT_METHODS.initialize,
           {
             protocolVersion: PROTOCOL_VERSION,
-            clientInfo: { name: "hato-persona", version: "0.1.11" },
+            clientInfo: { name: "hato-persona", version: HATO_VERSION },
             clientCapabilities: {},
           },
           {

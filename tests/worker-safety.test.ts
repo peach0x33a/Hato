@@ -459,7 +459,7 @@ hindsight_llm = "faux-provider/faux-worker-1"
     );
     const dbHandle = openDatabase(":memory:");
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const runner = new BuiltinPiRunner({
@@ -835,7 +835,7 @@ mkdirSync(cfg.paths.workspaces_dir, { recursive: true });
 
 const dbHandle = openDatabase(":memory:");
 const repo = new HatoRepository(dbHandle.db);
-const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+const modelRegistry = new ModelRegistry(modelsTomlPath, {
   extraProviders: [faux.provider],
 });
 const runner = new BuiltinPiRunner({

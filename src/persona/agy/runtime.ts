@@ -4,8 +4,9 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Usage } from "@earendil-works/pi-ai";
 import type { BrowserRuntime, SendPhotoToUserFn } from "../../browser/runtime.js";
 import {
-  resolveContextCompactionMode,
+  HATO_CONFIG_DEFAULTS,
   resolvePersonaLoopConfig,
+  toConfigGetter,
   type HatoConfig,
 } from "../../config/app.js";
 import type { ModelRegistry } from "../../config/models.js";
@@ -116,6 +117,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     sendMessage: null,
     botProfile: null,
     reload: null,
+    setModelSlotThinking: null,
     renderMarkdownImage: null,
   };
 
@@ -142,21 +144,26 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   private externalDbDirty = false;
   private activeNarrationToolCalls: string[] | null = null;
   private readonly mcpCoreToolsOnlyOverride?: boolean;
+  private readonly getHatoConfig: () => HatoConfig;
+  private readonly getMemoryStore: () => MemoryStore | null;
 
   constructor(
-    private hatoConfig: HatoConfig,
+    hatoConfigOrGetter: HatoConfig | (() => HatoConfig),
     private readonly modelRegistry: ModelRegistry,
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly browserRuntime: BrowserRuntime,
-    private memoryStore: MemoryStore | null,
+    memoryStoreOrGetter: MemoryStore | null | (() => MemoryStore | null),
     private readonly hatoConfigPath: string,
     private readonly mcpPool: McpClientPool | null = null,
     options?: AgyPersonaRuntimeOptions,
   ) {
-    const loopCfg = resolvePersonaLoopConfig(hatoConfig);
+    this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
+    this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
+    const initialConfig = this.hatoConfig;
+    const loopCfg = resolvePersonaLoopConfig(initialConfig);
     this.workspaceDir =
-      options?.workspaceDir ?? join(dirname(hatoConfig.paths.sqlite), "agy-persona-workspace");
+      options?.workspaceDir ?? join(dirname(initialConfig.paths.sqlite), "agy-persona-workspace");
 
     this.reloadPromptAndWorkspace();
     this.allTools = this.buildTools();
@@ -179,7 +186,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
       model: loopCfg.agy.model,
       effort: loopCfg.agy.effort,
       allowBuiltinTools: loopCfg.agy.allowBuiltinTools,
-      allowedReadonlyPaths: this.resolveAllowedReadonlyPaths(hatoConfig),
+      allowedReadonlyPaths: this.resolveAllowedReadonlyPaths(initialConfig),
       initialSessionId: savedSession?.sessionId ?? null,
       onSessionId: (sid) => {
         this.repo.setRuntimeSetting(RUNTIME_SETTING_AGY_SESSION_ID, { sessionId: sid });
@@ -294,6 +301,14 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     return override?.tempTimezone || this.hatoConfig.owner.timezone;
   }
 
+  private get hatoConfig(): HatoConfig {
+    return this.getHatoConfig();
+  }
+
+  private get memoryStore(): MemoryStore | null {
+    return this.getMemoryStore();
+  }
+
   attachToolHost(host: Partial<PersonaToolHost>): void {
     this.toolHost = { ...this.toolHost, ...host };
     if (!this.activeTurn) {
@@ -301,13 +316,9 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     }
   }
 
-  updateConfig(nextConfig: HatoConfig, nextMemoryStore?: MemoryStore | null): void {
-    this.hatoConfig = nextConfig;
-    if (nextMemoryStore !== undefined) {
-      this.memoryStore = nextMemoryStore;
-    }
+  onConfigReloaded(): void {
+    const nextConfig = this.hatoConfig;
     const loopCfg = resolvePersonaLoopConfig(nextConfig);
-    this.browserRuntime.updateConfig(nextConfig);
     this.mcpServer.setCoreToolsOnly(this.mcpCoreToolsOnlyOverride ?? loopCfg.agy.coreToolsOnly);
     this.acpSession.updateRuntimeOptions({
       model: loopCfg.agy.model,
@@ -1034,7 +1045,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   }
 
   async summarizeCompactionBlock(params: PersonaCompactionBlockParams): Promise<string> {
-    if (resolveContextCompactionMode(this.hatoConfig) === "reuse_conversation") {
+    if ((this.hatoConfig.context.compaction_mode ?? HATO_CONFIG_DEFAULTS.context.compactionMode) === "reuse_conversation") {
       logWarn(
         "COMPACTION",
         'context.compaction_mode="reuse_conversation" is not supported under persona.loop="agy"; using curator slot',

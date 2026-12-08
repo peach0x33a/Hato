@@ -4,6 +4,7 @@ import type { BrowserRuntime, SendPhotoToUserFn } from "../browser/runtime.js";
 import { resolvePersonaLoopConfig, resolveWebToolLimitsConfig, type HatoConfig } from "../config/app.js";
 import { AGY_PERSONA_SLOT_ERROR, isAgyPersonaActive } from "../config/effective-slots.js";
 import type { ModelRegistry } from "../config/models.js";
+import { updateModelSlotThinkingInFile } from "../config/store.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import type { HatoRepository } from "../db/repo.js";
 import type { InboundBatch } from "../gateway/types.js";
@@ -422,7 +423,7 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
         }
       },
     },
-    onSetThinkingLevel: (input) => {
+    onSetThinkingLevel: async (input) => {
       const targetSlot = input.slot ?? "persona";
       const hatoCfg = deps.getHatoConfig();
       if (targetSlot === "persona" && isAgyPersonaActive(hatoCfg)) {
@@ -455,10 +456,17 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
           reasoningSupported: Boolean(resolved.model.reasoning),
         };
       }
-      const updated = deps.modelRegistry.setSlotThinkingOverride(
-        targetSlot,
-        input.level === "auto" ? null : input.level,
-      );
+      const nextLevel = input.level === "auto" ? null : input.level;
+      const currentHost = deps.getToolHost();
+      const updated = currentHost.setModelSlotThinking
+        ? await currentHost.setModelSlotThinking(targetSlot, nextLevel)
+        : (() => {
+            const res = updateModelSlotThinkingInFile(deps.modelRegistry, targetSlot, nextLevel, {
+              backup: true,
+            });
+            deps.onReloadRuntimeFallback();
+            return res.result;
+          })();
       if (updated.slot === "persona") {
         deps.onPersonaThinkingLevelChanged(updated.effective);
       }

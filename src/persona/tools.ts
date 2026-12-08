@@ -11,9 +11,9 @@ import {
 import { convertBufferToModelImage } from "../gateway/media.js";
 import type { BrowserRuntime } from "../browser/runtime.js";
 import {
+  DEFAULT_SKILLS_DIR,
   resolveMemoryRecallConfig,
   resolvePersonaLoopConfig,
-  resolveSkillsDir,
   resolveTavilySearchConfig,
   resolveWebFetchConfig,
   resolveWebToolLimitsConfig,
@@ -503,15 +503,25 @@ export function createPersonaReadOnlyTools(params: {
     slot?: string;
     scope?: "persist" | "turn";
     reason?: string;
-  }) => {
-    ok: boolean;
-    slot: string;
-    requested: string;
-    effective: string;
-    scope: "persist" | "turn";
-    reasoningSupported: boolean;
-    error?: string;
-  };
+  }) =>
+    | {
+        ok: boolean;
+        slot: string;
+        requested: string;
+        effective: string;
+        scope: "persist" | "turn";
+        reasoningSupported: boolean;
+        error?: string;
+      }
+    | Promise<{
+        ok: boolean;
+        slot: string;
+        requested: string;
+        effective: string;
+        scope: "persist" | "turn";
+        reasoningSupported: boolean;
+        error?: string;
+      }>;
   onMemoryRecalled?: (ids: string[]) => void;
   onBeforeToolExecute?: (toolName: string, input: unknown) => Promise<void>;
 }): AgentTool<any>[] {
@@ -1146,7 +1156,7 @@ export function createPersonaReadOnlyTools(params: {
     tools.push(selfConfigTool);
   }
 
-  const skillsDir = resolveSkillsDir(params.getHatoConfig());
+  const skillsDir = params.getHatoConfig().paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR;
   const shouldExposeReadSkill =
     params.enableReadSkillTool ?? loadZoneSkills(skillsDir, "personal").length > 0;
   if (shouldExposeReadSkill) {
@@ -1158,7 +1168,7 @@ export function createPersonaReadOnlyTools(params: {
       parameters: ReadSkillParams,
       async execute(_toolCallId, input) {
         try {
-          const activeSkillsDir = resolveSkillsDir(params.getHatoConfig());
+          const activeSkillsDir = params.getHatoConfig().paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR;
           const loaded = readSkillContent(
             activeSkillsDir,
             "personal",
@@ -1684,7 +1694,7 @@ export function createPersonaReadOnlyTools(params: {
         "Adjust your own (or another model slot's) reasoning/thinking intensity (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto`). Use `scope: \"turn\"` to boost thinking immediately on the next step for hard problems, or `scope: \"persist\"` to persist across turns.",
       parameters: SetThinkingLevelParams,
       async execute(_toolCallId, input) {
-        const res = setThinkingFn({
+        const res = await setThinkingFn({
           level: input.level,
           slot: input.slot,
           scope: input.scope,

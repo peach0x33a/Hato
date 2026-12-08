@@ -652,17 +652,17 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
     const mockAcpPath = writeMockAcpScript(tempDir, seenPromptsPath);
 
-    const hatoConfig = loadHatoConfig(hatoTomlPath);
+    let hatoConfig = loadHatoConfig(hatoTomlPath);
     const dbHandle = openDatabase(sqlitePath);
     const repo = new HatoRepository(dbHandle.db);
-    const modelRegistry = new ModelRegistry(modelsTomlPath, repo, {
+    const modelRegistry = new ModelRegistry(modelsTomlPath, {
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
-    const browserRuntime = new BrowserRuntime(hatoConfig, modelRegistry, proxyRouter, undefined, repo);
+    const browserRuntime = new BrowserRuntime(() => hatoConfig, modelRegistry, proxyRouter, undefined, repo);
 
     const runtime = new AgyPersonaRuntime(
-      hatoConfig,
+      () => hatoConfig,
       modelRegistry,
       proxyRouter,
       repo,
@@ -678,6 +678,9 @@ hindsight_llm = "faux-provider/faux-persona-1"
 
     return {
       runtime, repo, seenPromptsPath,
+      setConfig(next: ReturnType<typeof loadHatoConfig>) {
+        hatoConfig = next;
+      },
       async close() {
         await runtime.dispose();
         await browserRuntime.dispose();
@@ -936,7 +939,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
       ].join("\n"),
       "utf8",
     );
-    const modelRegistry = new ModelRegistry(modelsPath, repo);
+    const modelRegistry = new ModelRegistry(modelsPath);
     const cfg = createDefaultHatoConfig();
     cfg.paths.sqlite = dbPath;
     cfg.paths.prompts_dir = join(root, "prompts");
@@ -1093,8 +1096,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
     }
   });
 
-  test("updateConfig pushes session/set_config_option to an active idle AGY session and toggles MCP coreToolsOnly", async () => {
-    const { runtime, seenPromptsPath, close } = makeRuntime();
+  test("onConfigReloaded pushes session/set_config_option to an active idle AGY session and toggles MCP coreToolsOnly", async () => {
+    const { runtime, seenPromptsPath, setConfig, close } = makeRuntime();
     try {
       await runtime.handleUserBatch(makeBatch("hello", "m-hot-1"), [], {
         sendBubblesToUser: async () => {},
@@ -1115,7 +1118,8 @@ hindsight_llm = "faux-provider/faux-persona-1"
           core_tools_only: false,
         },
       };
-      runtime.updateConfig(updatedCfg);
+      setConfig(updatedCfg);
+      runtime.onConfigReloaded();
 
       const deadline = Date.now() + 2000;
       let afterOpts: Array<{ configId: string; value: string }> = [];

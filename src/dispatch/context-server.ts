@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { openDatabase } from "../db/client.js";
 import { HatoRepository } from "../db/repo.js";
+import { HATO_VERSION } from "../version.js";
 import {
   computeContextToken,
   expandEarlierContext,
@@ -31,7 +32,7 @@ export function createScopedContextMcpServer(params: {
   let oldestCursorMsgId: string | undefined;
 
   const server = new Server(
-    { name: "hato-context", version: "0.1.0" },
+    { name: "hato-context", version: HATO_VERSION },
     { capabilities: { tools: {} } },
   );
 

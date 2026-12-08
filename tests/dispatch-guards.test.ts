@@ -30,7 +30,7 @@ test("Persona limits ticket queries per turn and blocks polling a newly delegate
     const modelPath = join(root, "models.toml");
     writeFileSync(modelPath, '[slots]\npersona="test/mock"\nrouter="test/mock"\nworker="test/mock"\ncurator="test/mock"\n[providers]\n');
     const repo = new HatoRepository(db.db);
-    const registry = new ModelRegistry(modelPath, repo, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelPath, { extraProviders: [faux.provider] });
     const runtime = new PersonaRuntime(config, registry, new ScopedProxyRouter([]), repo);
     const createTicket = (id: string, title: string) => repo.createTicket({
       id, canonicalUserId: "owner", status: "routing", backend: "builtin-pi", briefTitle: title, originChannel: "tg",

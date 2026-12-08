@@ -8,10 +8,8 @@ import type { ChannelCapabilities, InboundBatch } from "./types.js";
 
 export const WEB_CHANNEL_CAPABILITIES: ChannelCapabilities = {
   channel: "web",
-  maxBubblesPerTurn: 3,
   supportsInlineConfirm: true,
   supportsDirectFileUpload: false,
-  proactiveSupported: false,
 };
 
 export interface WebChatGatewayDeps {

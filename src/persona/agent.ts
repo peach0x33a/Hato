@@ -18,13 +18,13 @@ import {
 } from "@earendil-works/pi-ai";
 import type { BrowserRuntime, SendPhotoToUserFn } from "../browser/runtime.js";
 import {
-  resolveContextCompactionMode,
+  HATO_CONFIG_DEFAULTS,
   resolveLlmRetryConfig,
   resolveMemoryRecallConfig,
   resolvePromptDisabled,
   resolvePromptOrder,
-  resolveSkillsDir,
   resolveWebToolLimitsConfig,
+  toConfigGetter,
   type HatoConfig,
 } from "../config/app.js";
 import { supportsCustomFetchOption, type ModelRegistry } from "../config/models.js";
@@ -77,7 +77,11 @@ import { loadLayeredPrompts, type LoadedLayeredPrompts } from "./prompts.js";
 import { createPersonaReadOnlyTools } from "./tools.js";
 import type { SelfConfigInput } from "./self-config.js";
 import { sortToolsCanonically } from "./tool-disclosure.js";
-import type { IPersonaRuntime, PersonaToolHost } from "./runtime-interface.js";
+import type {
+  IPersonaRuntime,
+  PersonaToolHost,
+  SetModelSlotThinkingHandlerFn,
+} from "./runtime-interface.js";
 import { summarizeCompactionWithCurator } from "./compaction-summarizer.js";
 import { loadPersonaPromptBundle } from "./prompt-loader.js";
 import { buildPersonaToolSet } from "./tool-registry.js";
@@ -164,6 +168,7 @@ export class PersonaRuntime implements IPersonaRuntime {
   private liveTraceTracker: LiveTraceTracker | null = null;
   private readonly pendingSupersededImages = new Map<string, ImageContent[]>();
   private reloadHandler: (() => Promise<void>) | null = null;
+  private setModelSlotThinkingHandler: SetModelSlotThinkingHandlerFn | null = null;
   private syncedCompactedUntilTs = 0;
   private syncedCompactedUntilMsgId: string | null = null;
   private pendingTranscriptRefresh = false;
@@ -298,17 +303,21 @@ export class PersonaRuntime implements IPersonaRuntime {
     }) => Promise<{ ok: boolean; message: string }>;
   } | null = null;
   private activeTurnOriginChannel: InboundBatch["originChannel"] = "tg";
+  private readonly getHatoConfig: () => HatoConfig;
+  private readonly getMemoryStore: () => MemoryStore | null;
 
   constructor(
-    private hatoConfig: HatoConfig,
+    hatoConfigOrGetter: HatoConfig | (() => HatoConfig),
     private readonly modelRegistry: ModelRegistry,
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly browserRuntime?: BrowserRuntime,
-    private memoryStore: MemoryStore | null = null,
+    memoryStoreOrGetter: MemoryStore | null | (() => MemoryStore | null) = null,
     private readonly hatoConfigPath = "config/hato.toml",
     private readonly mcpPool: McpClientPool | null = null,
   ) {
+    this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
+    this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
     this.googleExplicitCache = new GoogleExplicitCacheManager({
       proxyRouter: this.proxyRouter,
     });
@@ -453,13 +462,17 @@ export class PersonaRuntime implements IPersonaRuntime {
     });
   }
 
-  updateConfig(nextConfig: HatoConfig, nextMemoryStore?: MemoryStore | null): void {
-    this.hatoConfig = nextConfig;
-    if (nextMemoryStore !== undefined) {
-      this.memoryStore = nextMemoryStore;
-    }
-    this.browserRuntime?.updateConfig(nextConfig);
+  private get hatoConfig(): HatoConfig {
+    return this.getHatoConfig();
+  }
+
+  private get memoryStore(): MemoryStore | null {
+    return this.getMemoryStore();
+  }
+
+  onConfigReloaded(): void {
     this.reloadPrompt();
+    this.syncThinkingLevelFromRegistry();
     // Avoid clobbering in-flight agent.state.messages if triggered by self_config mid-turn.
     if (!this.activeTurn) {
       this.syncTools();
@@ -476,6 +489,9 @@ export class PersonaRuntime implements IPersonaRuntime {
 
   attachToolHost(host: Partial<PersonaToolHost>): void {
     if ("reload" in host) this.reloadHandler = host.reload ?? null;
+    if ("setModelSlotThinking" in host) {
+      this.setModelSlotThinkingHandler = host.setModelSlotThinking ?? null;
+    }
     if ("delegate" in host) this.delegateHandler = host.delegate ?? null;
     if ("imageGen" in host) this.imageGenHandler = host.imageGen ?? null;
     if ("sendFile" in host) this.sendFileHandler = host.sendFile ?? null;
@@ -713,10 +729,6 @@ export class PersonaRuntime implements IPersonaRuntime {
     }
   }
 
-  setMemoryStore(nextMemoryStore: MemoryStore | null): void {
-    this.memoryStore = nextMemoryStore;
-  }
-
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void {
     this.liveTraceTracker = tracker;
   }
@@ -877,6 +889,7 @@ export class PersonaRuntime implements IPersonaRuntime {
         sendMessage: this.sendMessageHandler,
         botProfile: this.botProfileHandler,
         reload: this.reloadHandler,
+        setModelSlotThinking: this.setModelSlotThinkingHandler,
         renderMarkdownImage: this.renderMarkdownImageHandler,
       }),
       turnGuards: {
@@ -1992,7 +2005,7 @@ export class PersonaRuntime implements IPersonaRuntime {
     previousSummary: string;
     messagesToSummarize: RawMessageRecord[];
   }): Promise<string> {
-    if (resolveContextCompactionMode(this.hatoConfig) === "reuse_conversation") {
+    if ((this.hatoConfig.context.compaction_mode ?? HATO_CONFIG_DEFAULTS.context.compactionMode) === "reuse_conversation") {
       return this.summarizeCompactionByForkingConversation(params);
     }
     return this.summarizeCompactionWithCurator(params);

@@ -19,6 +19,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import { augmentPathWithUserBins, resolveSystemHomeDir } from "../../config/paths.js";
 import { logInfo, logWarn, summarizeError } from "../../utils/logger.js";
+import { HATO_VERSION } from "../../version.js";
 import { AcpEventMapper } from "./event-mapper.js";
 import type { AcpClientCallbacks, AcpHandshakeProbeResult } from "./types.js";
 
@@ -374,7 +375,7 @@ export class AcpSessionConnection {
         AGENT_METHODS.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
-          clientInfo: { name: "hato", version: "0.1.11" },
+          clientInfo: { name: "hato", version: HATO_VERSION },
           clientCapabilities: {},
         },
         { cancellationSignal: controller.signal, stopWaitingOnCancel: true },

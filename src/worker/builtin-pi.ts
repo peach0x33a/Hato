@@ -10,7 +10,7 @@ import {
   type TextContent,
 } from "@earendil-works/pi-ai";
 import { arr, num, obj, opt, oneOf, str } from "@earendil-works/pi-schema";
-import { resolveLlmRetryConfig, resolveSkillsDir, type HatoConfig } from "../config/app.js";
+import { DEFAULT_SKILLS_DIR, resolveLlmRetryConfig, type HatoConfig } from "../config/app.js";
 import { resolveHatoHomeDir } from "../config/paths.js";
 import { supportsCustomFetchOption, type ModelRegistry } from "../config/models.js";
 import { aggregateAssistantTraceMetrics, formatLlmTelemetryLog } from "../stats/metrics.js";
@@ -497,7 +497,10 @@ export class BuiltinPiRunner implements ExecutionRunner {
     state.agent = agent;
     this.sessions.set(ticket.ticketId, state);
 
-    const workerSkills = selectWorkerSkills(resolveSkillsDir(hatoConfig), mandate.skills);
+    const workerSkills = selectWorkerSkills(
+      hatoConfig.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR,
+      mandate.skills,
+    );
     const skillLines =
       workerSkills.length > 0
         ? `\n已授权 Worker Skills（可用 read_worker_skill 读取）：${workerSkills.map((s) => s.name).join(", ")}`
@@ -2056,7 +2059,7 @@ export class BuiltinPiRunner implements ExecutionRunner {
             throw new Error(`未授权读取 Skill "${input.name}"`);
           }
           const loaded = readSkillContent(
-            resolveSkillsDir(hatoConfig),
+            hatoConfig.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR,
             "worker",
             input.name,
             input.reference_path,

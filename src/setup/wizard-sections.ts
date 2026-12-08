@@ -1,8 +1,8 @@
 import * as p from "@clack/prompts";
 import type { KnownApi } from "@earendil-works/pi-ai";
 import {
+  HATO_CONFIG_DEFAULTS,
   resolveContextClearConfig,
-  resolveContextCompactionMode,
   resolveEffectiveDefaultBackend,
   resolveHindsightConfig,
   resolveMemoryCuratorConfig,
@@ -1410,7 +1410,10 @@ export async function promptFullContextStep(baseConfig: HatoConfig): Promise<Hat
   const compactionMode = guardCancel(
     await p.select({
       message: "上下文压缩方式 (context.compaction_mode)",
-      initialValue: resolveContextCompactionMode(baseConfig),
+      initialValue:
+        baseConfig.context.compaction_mode === "reuse_conversation"
+          ? "reuse_conversation"
+          : HATO_CONFIG_DEFAULTS.context.compactionMode,
       options: [
         { value: "curator", label: "curator（独立精简提示词低成本压缩）" },
         { value: "reuse_conversation", label: "reuse_conversation（只读分支复用主对话缓存）" },

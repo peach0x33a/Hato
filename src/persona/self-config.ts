@@ -28,6 +28,7 @@ import {
 } from "../config/effective-slots.js";
 import type { ModelRegistry } from "../config/models.js";
 import { ConfigMutationService } from "../config/mutation.js";
+import { updateModelSlotInFile, updateModelSlotThinkingInFile } from "../config/store.js";
 import type { HatoRepository } from "../db/repo.js";
 import { logInfo } from "../utils/logger.js";
 import {
@@ -900,21 +901,38 @@ export async function runSelfConfigAction(
   if (input.action === "set_model_slot") {
     const slot = input.slot!.trim();
     const target = input.target!.trim();
-    const updated = registry.setSlotOverride(slot, target);
+    const updatedRes = deps.configMutation
+      ? await deps.configMutation.setModelSlotAndReload(slot, target, { backup: true })
+      : (() => {
+          const out = updateModelSlotInFile(registry, slot, target, { backup: true });
+          return out;
+        })();
+    if (!deps.configMutation) {
+      await deps.onReloadRuntime();
+    }
+    const updated = updatedRes.resolved;
     const summary = `已热切换槽位 ${updated.slot} -> ${updated.target} (${String(updated.model.api)})。`;
     logInfo("SELF_CONFIG", `switched model slot ${updated.slot} -> ${updated.target}`);
     return finishMutated({
       tier: 1,
       summary,
       diff: [{ path: `slots.${updated.slot}`, after: updated.target }],
-      details: { ok: true, slot: updated.slot, target: updated.target },
+      backupPath: updatedRes.backupPath ?? null,
+      details: { ok: true, slot: updated.slot, target: updated.target, backupPath: updatedRes.backupPath },
     });
   }
 
   if (input.action === "set_thinking_level") {
     const slot = input.slot?.trim() || "persona";
     const level = input.thinking_level!.trim();
-    const updated = registry.setSlotThinkingOverride(slot, level === "auto" ? null : level);
+    const nextLevel = level === "auto" ? null : level;
+    const updatedRes = deps.configMutation
+      ? await deps.configMutation.setModelSlotThinkingAndReload(slot, nextLevel, { backup: true })
+      : updateModelSlotThinkingInFile(registry, slot, nextLevel, { backup: true });
+    if (!deps.configMutation) {
+      await deps.onReloadRuntime();
+    }
+    const updated = updatedRes.result;
     deps.onThinkingUpdated?.(updated.slot, updated.effective);
     const summary = `已设置槽位 ${updated.slot} 思考强度为 ${updated.effective}（请求=${updated.requested ?? "auto"}）。`;
     logInfo("SELF_CONFIG", `set thinking level ${updated.slot} -> ${updated.effective} (requested=${updated.requested ?? "auto"})`);
@@ -922,76 +940,89 @@ export async function runSelfConfigAction(
       tier: 1,
       summary,
       diff: [{ path: `slot_thinking.${updated.slot}`, after: updated.effective, requested: updated.requested ?? "auto" }],
-      details: { ok: true, ...updated },
+      backupPath: updatedRes.backupPath ?? null,
+      details: { ok: true, ...updated, backupPath: updatedRes.backupPath },
     });
   }
 
-  if (input.action === "edit_soul") {
-    const layered = loadLayeredPrompts(
-      cfg.paths.prompts_dir,
-      resolvePromptOrder(cfg),
-      resolvePromptDisabled(cfg),
-    );
-    const targetPath = resolve(cfg.paths.prompts_dir, "soul.md");
-    const nextContent =
-      typeof input.content === "string" && input.content.trim().length > 0
-        ? input.content.endsWith("\n")
-          ? input.content
-          : `${input.content}\n`
-        : (() => {
-            const note = input.append_note!.trim();
-            const base = layered.soulText.trim();
-            return base ? `${base}\n- ${note}\n` : `- ${note}\n`;
-          })();
+  const runWithPromptLock = <T>(task: () => Promise<T>): Promise<T> =>
+    deps.configMutation ? deps.configMutation.runExclusive(task) : task();
 
-    const writeRes = writeFileWithBackup(targetPath, nextContent);
-    await deps.onReloadRuntime();
-    const summary = `已更新人设 soul.md（${nextContent.length} 字符，原文件已备份）并立即生效。`;
-    logInfo("SELF_CONFIG", `updated soul.md (${nextContent.length} chars)`);
-    return finishMutated({
-      tier: 1,
-      summary,
-      diff: [{ path: "prompts.soul", beforeChars: layered.soulText.length, afterChars: nextContent.length }],
-      backupPath: writeRes.backupPath ?? null,
-      details: { ok: true, path: writeRes.path, backupPath: writeRes.backupPath },
+  if (input.action === "edit_soul") {
+    return runWithPromptLock(async () => {
+      const activeCfg = deps.getHatoConfig();
+      const layered = loadLayeredPrompts(
+        activeCfg.paths.prompts_dir,
+        resolvePromptOrder(activeCfg),
+        resolvePromptDisabled(activeCfg),
+      );
+      const targetPath = resolve(activeCfg.paths.prompts_dir, "soul.md");
+      const nextContent =
+        typeof input.content === "string" && input.content.trim().length > 0
+          ? input.content.endsWith("\n")
+            ? input.content
+            : `${input.content}\n`
+          : (() => {
+              const note = input.append_note!.trim();
+              const base = layered.soulText.trim();
+              return base ? `${base}\n- ${note}\n` : `- ${note}\n`;
+            })();
+
+      const writeRes = writeFileWithBackup(targetPath, nextContent);
+      await deps.onReloadRuntime();
+      const summary = `已更新人设 soul.md（${nextContent.length} 字符，原文件已备份）并立即生效。`;
+      logInfo("SELF_CONFIG", `updated soul.md (${nextContent.length} chars)`);
+      return finishMutated({
+        tier: 1,
+        summary,
+        diff: [{ path: "prompts.soul", beforeChars: layered.soulText.length, afterChars: nextContent.length }],
+        backupPath: writeRes.backupPath ?? null,
+        details: { ok: true, path: writeRes.path, backupPath: writeRes.backupPath },
+      });
     });
   }
 
   if (input.action === "upsert_prompt_block") {
     const blockName = input.block_name!.trim();
     const content = input.content!.trim();
-    const res = upsertPromptBlock(cfg.paths.prompts_dir, blockName, content);
-    await deps.onReloadRuntime();
-    const summary = `已写入提示词块 blocks/${res.name} 并立即生效。`;
-    logInfo("SELF_CONFIG", `upserted prompt block blocks/${res.name} (${content.length} chars)`);
-    return finishMutated({
-      tier: 1,
-      summary,
-      diff: [{ path: `prompts.blocks.${res.name}`, chars: content.length }],
-      backupPath: res.backupPath ?? null,
-      details: { ok: true, ...res },
+    return runWithPromptLock(async () => {
+      const activeCfg = deps.getHatoConfig();
+      const res = upsertPromptBlock(activeCfg.paths.prompts_dir, blockName, content);
+      await deps.onReloadRuntime();
+      const summary = `已写入提示词块 blocks/${res.name} 并立即生效。`;
+      logInfo("SELF_CONFIG", `upserted prompt block blocks/${res.name} (${content.length} chars)`);
+      return finishMutated({
+        tier: 1,
+        summary,
+        diff: [{ path: `prompts.blocks.${res.name}`, chars: content.length }],
+        backupPath: res.backupPath ?? null,
+        details: { ok: true, ...res },
+      });
     });
   }
 
   if (input.action === "delete_prompt_block") {
     const blockName = input.block_name!.trim();
-    const res = deletePromptBlock(cfg.paths.prompts_dir, blockName);
-    if (!res.deleted) {
-      return {
-        ok: false,
-        summary: `提示词块 blocks/${res.name} 不存在。`,
-        details: { ok: false, ...res },
-      };
-    }
-    await deps.onReloadRuntime();
-    const summary = `已删除提示词块 blocks/${res.name}（原文件已备份为 .bak）并热重载。`;
-    logInfo("SELF_CONFIG", `deleted prompt block blocks/${res.name}`);
-    return finishMutated({
-      tier: 1,
-      summary,
-      diff: [{ path: `prompts.blocks.${res.name}`, deleted: true }],
-      backupPath: res.backupPath ?? null,
-      details: { ok: true, ...res },
+    return runWithPromptLock(async () => {
+      const activeCfg = deps.getHatoConfig();
+      const res = deletePromptBlock(activeCfg.paths.prompts_dir, blockName);
+      if (!res.deleted) {
+        return {
+          ok: false,
+          summary: `提示词块 blocks/${res.name} 不存在。`,
+          details: { ok: false, ...res },
+        };
+      }
+      await deps.onReloadRuntime();
+      const summary = `已删除提示词块 blocks/${res.name}（原文件已备份为 .bak）并热重载。`;
+      logInfo("SELF_CONFIG", `deleted prompt block blocks/${res.name}`);
+      return finishMutated({
+        tier: 1,
+        summary,
+        diff: [{ path: `prompts.blocks.${res.name}`, deleted: true }],
+        backupPath: res.backupPath ?? null,
+        details: { ok: true, ...res },
+      });
     });
   }
 

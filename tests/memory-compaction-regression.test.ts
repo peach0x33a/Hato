@@ -59,7 +59,7 @@ worker = "faux-provider/faux-model-1"
   const dbHandle = openDatabase(":memory:");
   const hatoConfig = loadHatoConfig(hatoTomlPath);
   const repo = new HatoRepository(dbHandle.db);
-  const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
 
   return {
@@ -149,7 +149,9 @@ test("Issue 1a: /forget dispatches to original provider & vaultId after switchin
   try {
     const meStore = new MockMemoryStore("memoryecho", "me-vault-persona");
     const hsStore = new MockMemoryStore("hindsight", "hs-bank-persona");
-    const curator = new MemoryCurator(env.hatoConfig, env.registry, env.proxyRouter, env.repo, meStore);
+    let activeCfg = env.hatoConfig;
+    let activeStore: MemoryStore | null = meStore;
+    const curator = new MemoryCurator(() => activeCfg, env.registry, env.proxyRouter, env.repo, () => activeStore);
 
     env.repo.insertMemorySyncRecord({
       canonicalUserId: "owner",
@@ -163,11 +165,12 @@ test("Issue 1a: /forget dispatches to original provider & vaultId after switchin
     });
 
     // Switch active provider from MemoryEcho to Hindsight
-    const nextConfig = {
+    activeCfg = {
       ...env.hatoConfig,
       memory: { ...env.hatoConfig.memory, provider: "hindsight" as const },
     };
-    curator.updateConfig(nextConfig, hsStore);
+    activeStore = hsStore;
+    curator.onConfigReloaded();
 
     const forgetRes = await curator.forgetByQuery("owner", "乌龙茶");
     assert.equal(forgetRes.matchedCount, 1);
@@ -290,7 +293,9 @@ test("Issue 1d: provider switch during in-flight retain() records original store
         resolveRetain = resolve;
       });
 
-    const curator = new MemoryCurator(env.hatoConfig, env.registry, env.proxyRouter, env.repo, meStore);
+    let activeCfg = env.hatoConfig;
+    let activeStore: MemoryStore | null = meStore;
+    const curator = new MemoryCurator(() => activeCfg, env.registry, env.proxyRouter, env.repo, () => activeStore);
 
     env.repo.appendRawMessage({
       canonicalUserId: "owner",
@@ -317,11 +322,12 @@ test("Issue 1d: provider switch during in-flight retain() records original store
     }
 
     // Hot-reload / switch provider mid-retain
-    const nextConfig = {
+    activeCfg = {
       ...env.hatoConfig,
       memory: { ...env.hatoConfig.memory, provider: "hindsight" as const },
     };
-    curator.updateConfig(nextConfig, hsStore);
+    activeStore = hsStore;
+    curator.onConfigReloaded();
 
     resolveRetain({
       ok: true,
@@ -728,12 +734,14 @@ test("Issue 4a: /forget rejects mismatched endpoint for same provider after rest
       status: "synced",
     });
 
+    let activeCfg1 = env.hatoConfig;
+    let activeStore1: MemoryStore | null = storeA;
     const curator1 = new MemoryCurator(
-      env.hatoConfig,
+      () => activeCfg1,
       env.registry,
       env.proxyRouter,
       env.repo,
-      storeA,
+      () => activeStore1,
     );
 
     env.repo.appendRawMessage({
@@ -775,8 +783,10 @@ test("Issue 4a: /forget rejects mismatched endpoint for same provider after rest
     assert.ok(forgetMismatch.errors[0]?.includes("http://hindsight-a:8888"));
     assert.equal(env.repo.searchMemorySyncRecords("owner", "实例 A", 10).length, 1);
 
-    // 2) Hot-switch curator1 via updateConfig to instance B while A is still registered -> routes ONLY to A
-    curator1.updateConfig(cfgB, storeB);
+    // 2) Hot-switch curator1 via onConfigReloaded to instance B while A is still registered -> routes ONLY to A
+    activeCfg1 = cfgB;
+    activeStore1 = storeB;
+    curator1.onConfigReloaded();
     storeA.eraseHandler = async () => ({
       ok: false,
       erased: [],
@@ -1212,8 +1222,10 @@ test("Round-3 P1: hot-reload + secret rotation isolates credentials for in-fligh
         },
       },
     };
-    const storeA = new HindsightStore(resolveHindsightConfig(cfgA), env.proxyRouter, env.repo);
-    const curator = new MemoryCurator(cfgA, env.registry, env.proxyRouter, env.repo, storeA);
+    let activeCfg: import("../src/config/app.js").HatoConfig = cfgA;
+    const storeA = new HindsightStore(() => resolveHindsightConfig(activeCfg), env.proxyRouter, env.repo);
+    let activeStore: MemoryStore | null = storeA;
+    const curator = new MemoryCurator(() => activeCfg, env.registry, env.proxyRouter, env.repo, () => activeStore);
 
     // Insert a historical synced record on A (for /forget after reload) and a degraded record on A (for retry after reload)
     const histSynced = env.repo.insertMemorySyncRecord({
@@ -1260,7 +1272,9 @@ test("Round-3 P1: hot-reload + secret rotation isolates credentials for in-fligh
       },
     };
     const storeB = new HindsightStore(resolveHindsightConfig(cfgB), env.proxyRouter, env.repo);
-    curator.updateConfig(cfgB, storeB);
+    activeCfg = cfgB;
+    activeStore = storeB;
+    curator.onConfigReloaded();
 
     // Release in-flight A request and verify it completes with TOKEN_A
     releaseInFlightA();

@@ -125,7 +125,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const repo = new HatoRepository(dbHandle.db);
   const bus = new EventBus();
   const actorLock = new ActorLock();
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const liveTraceTracker = new LiveTraceTracker();
   const personaRuntime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
@@ -1064,18 +1064,19 @@ test("Fix 3(a) & 3(b): CompactionManager re-checks activity after acquiring acto
     repo.getWorkingMemory("owner");
 
     let archivedCount = 0;
+    let compactionCfg: import("../src/memory/compaction.js").CompactionConfig = {
+      clearMode: "scheduled",
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 4,
+      minMessagesToCompact: 8,
+      preCompactAfterMinutes: 10,
+      idleCommitAfterMinutes: 20,
+      scheduledClearTime: "01:00",
+      scheduledDeferMinutes: 30,
+      timezone: "Asia/Shanghai",
+    };
     const schedMgr = new CompactionManager(
-      {
-        clearMode: "scheduled",
-        hotMessagesHighWatermark: 60,
-        hotMessagesKeepAfterCompact: 4,
-        minMessagesToCompact: 8,
-        preCompactAfterMinutes: 10,
-        idleCommitAfterMinutes: 20,
-        scheduledClearTime: "01:00",
-        scheduledDeferMinutes: 30,
-        timezone: "Asia/Shanghai",
-      },
+      () => compactionCfg,
       repo,
       lock,
       {
@@ -1143,14 +1144,15 @@ test("Fix 3(a) & 3(b): CompactionManager re-checks activity after acquiring acto
       content: "第二轮长回合",
       createdAt: Date.now() - 10 * 60_000,
     });
-    schedMgr.updateConfig({
+    compactionCfg = {
       clearMode: "idle",
       hotMessagesHighWatermark: 60,
       hotMessagesKeepAfterCompact: 4,
       minMessagesToCompact: 8,
       preCompactAfterMinutes: 1,
       idleCommitAfterMinutes: 1,
-    });
+    };
+    schedMgr.syncScheduleMode();
     const endIdleLongTurn = schedMgr.beginTurn("owner", Date.now() - 5 * 60_000);
     endIdleLongTurn({ completed: true, nowMs: Date.now() });
     const prematureIdleClear = await schedMgr.runSilentIdleClear("owner", {

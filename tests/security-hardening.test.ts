@@ -97,7 +97,7 @@ hindsight_llm = "faux-provider/faux-persona-1"
   const dbHandle = openDatabase(":memory:");
   let currentConfig = loadHatoConfig(hatoTomlPath);
   const repo = new HatoRepository(dbHandle.db);
-  const modelRegistry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+  const modelRegistry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
   const proxyRouter = new ScopedProxyRouter([]);
   const actorLock = new ActorLock();
   const runtime = new PersonaRuntime(currentConfig, modelRegistry, proxyRouter, repo);
@@ -389,8 +389,8 @@ test("Home binding requires Console unbind before /sethome, and pairing code loc
     cfg.owner.channels.qq.open_ids = [];
     writeHatoConfig(hatoPath, cfg, { backup: false });
 
-    assert.equal(resolvePlatformHomeBinding("tg", cfg, repo).bound, false);
-    assert.equal(resolvePlatformHomeBinding("qq", cfg, repo).bound, false);
+    assert.equal(resolvePlatformHomeBinding("tg", cfg).bound, false);
+    assert.equal(resolvePlatformHomeBinding("qq", cfg).bound, false);
 
     // Pairing code rate-limit lockout after 5 failures is scoped per platform
     const tgCode = repo.getOrCreateHomePairingCode("tg");
@@ -403,7 +403,7 @@ test("Home binding requires Console unbind before /sethome, and pairing code loc
     assert.equal(repo.verifyAndConsumeHomePairingCode("tg", tgCode), false);
     assert.equal(repo.verifyAndConsumeHomePairingCode("qq", qqCode), true);
 
-    // Binding TG does not mark QQ bound; unbinding TG does not unbind QQ
+    // Binding TG does not mark QQ bound; unbinding TG clears TG whitelist and leaves QQ untouched
     const boundTg = bindTelegramHomeChannel({
       hatoConfigPath: hatoPath,
       repo,
@@ -418,8 +418,8 @@ test("Home binding requires Console unbind before /sethome, and pairing code loc
       qqOpenId: "QQ_OPEN_99",
       currentConfig: boundTg.updatedConfig,
     });
-    assert.equal(resolvePlatformHomeBinding("tg", boundBoth.updatedConfig, repo).bound, true);
-    assert.equal(resolvePlatformHomeBinding("qq", boundBoth.updatedConfig, repo).bound, true);
+    assert.equal(resolvePlatformHomeBinding("tg", boundBoth.updatedConfig).bound, true);
+    assert.equal(resolvePlatformHomeBinding("qq", boundBoth.updatedConfig).bound, true);
 
     const unboundTg = unbindHomeChannel({
       channel: "tg",
@@ -427,10 +427,16 @@ test("Home binding requires Console unbind before /sethome, and pairing code loc
       repo,
       canonicalUserId: "owner",
       currentConfig: boundBoth.updatedConfig,
-      clearChannelWhitelist: false,
     });
-    assert.equal(resolvePlatformHomeBinding("tg", unboundTg.updatedConfig, repo).bound, false);
-    assert.equal(resolvePlatformHomeBinding("qq", unboundTg.updatedConfig, repo).bound, true);
+    assert.equal(resolvePlatformHomeBinding("tg", unboundTg.updatedConfig).bound, false);
+    assert.deepEqual(unboundTg.updatedConfig.owner.channels.tg.user_ids, []);
+    assert.equal(resolvePlatformHomeBinding("qq", unboundTg.updatedConfig).bound, true);
+
+    // Re-adding a TG user ID in hato.toml after unbind takes effect immediately (no tombstone shadows it)
+    const manualRebound = structuredClone(unboundTg.updatedConfig);
+    manualRebound.owner.channels.tg.user_ids = [654321];
+    assert.equal(resolvePlatformHomeBinding("tg", manualRebound).bound, true);
+    assert.equal(resolvePlatformHomeBinding("tg", manualRebound).targetId, "654321");
 
     // getLastActiveImChannel ignores web/assistant messages and picks latest IM user message
     assert.equal(repo.getLastActiveImChannel("owner"), null);

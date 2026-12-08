@@ -174,7 +174,7 @@ hindsight_llm = "faux-provider/faux-model-1"
   try {
     const hatoConfig = loadHatoConfig(hatoTomlPath);
     const repo = new HatoRepository(dbHandle.db);
-    const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
     const proxyRouter = new ScopedProxyRouter([]);
     const store = new MemoryEchoStore(
       {
@@ -463,7 +463,7 @@ hindsight_llm = "faux-provider/faux-curator-1"
       mandateJson: "{}",
     });
 
-    const registry = new ModelRegistry(modelsTomlPath, repo, { extraProviders: [faux.provider] });
+    const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
     const proxyRouter = new ScopedProxyRouter([]);
     const stubStore = {
       providerName: "memoryecho",

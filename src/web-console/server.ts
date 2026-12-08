@@ -20,9 +20,9 @@ import {
   resolveMemoryEchoConfig,
   resolvePromptDisabled,
   resolveMemoryProvider,
+  DEFAULT_SKILLS_DIR,
   resolvePersonaLoopConfig,
   resolvePromptOrder,
-  resolveSkillsDir,
   resolveTavilySearchConfig,
   resolveUpdatesConfig,
   resolveWebConsoleConfig,
@@ -43,13 +43,11 @@ import { ConfigMutationService } from "../config/mutation.js";
 import { getOptionalSecret } from "../config/secrets.js";
 import {
   isForbiddenSecretEnvName,
-  mergeEnvFile,
   readEnvMap,
   resolveAllHomeBindings,
   resolvePlatformHomeBinding,
   unbindHomeChannel,
-  updateProactiveChannel,
-  writeModelsConfig,
+  writeHatoConfig,
   type PlatformHomeBinding,
 } from "../config/store.js";
 import {
@@ -313,8 +311,10 @@ export class WebConsoleServer {
       deps.configMutation ??
       new ConfigMutationService<WebConsoleReloadResult>({
         hatoConfigPath: deps.hatoConfigPath,
+        modelsConfigPath: deps.modelsConfigPath,
         envPath: this.envPath,
         getFallbackConfig: deps.getConfig,
+        getModelRegistry: deps.getModelRegistry,
         onReload: deps.reloadAll,
       });
     this.webChatGateway = new WebChatGateway({
@@ -1256,7 +1256,7 @@ export class WebConsoleServer {
     const repo = this.deps.getRepo();
 
     const buildEntry = (channel: HomeChannelPlatform) => {
-      const binding = resolvePlatformHomeBinding(channel, hato, repo);
+      const binding = resolvePlatformHomeBinding(channel, hato);
       if (
         !binding.bound &&
         options?.refresh &&
@@ -1299,7 +1299,6 @@ export class WebConsoleServer {
   private async handleUnbindHome(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = (await readJsonBody(req)) as {
       channel?: unknown;
-      clearChannelWhitelist?: unknown;
     };
     const channel: HomeChannelPlatform | null =
       body.channel === "tg" ? "tg" : body.channel === "qq" ? "qq" : null;
@@ -1307,11 +1306,10 @@ export class WebConsoleServer {
       sendJson(res, 400, { ok: false, error: "Invalid channel (expected 'tg' or 'qq')" });
       return;
     }
-    const clearChannelWhitelist = body.clearChannelWhitelist === true;
     const repo = this.deps.getRepo();
 
     if (this.deps.unbindHome) {
-      const result = await this.deps.unbindHome({ channel, clearChannelWhitelist });
+      const result = await this.deps.unbindHome({ channel, clearChannelWhitelist: true });
       if (!result.ok) {
         sendJson(res, 400, { ok: false, error: result.error ?? "解绑原 Home 失败" });
         return;
@@ -1325,21 +1323,23 @@ export class WebConsoleServer {
       return;
     }
 
-    const hato = this.deps.getConfig();
-    const resUnbind = unbindHomeChannel({
-      channel,
-      hatoConfigPath: this.deps.hatoConfigPath,
-      repo,
-      canonicalUserId: hato.owner.canonical_user_id,
-      currentConfig: hato,
-      clearChannelWhitelist,
+    const { previousHome, clearedWhitelist } = await this.configMutation.runExclusive(async () => {
+      const hato = this.deps.getConfig();
+      const resUnbind = unbindHomeChannel({
+        channel,
+        hatoConfigPath: this.deps.hatoConfigPath,
+        repo,
+        canonicalUserId: hato.owner.canonical_user_id,
+        currentConfig: hato,
+      });
+      await this.deps.reloadAll();
+      return resUnbind;
     });
-    await this.deps.reloadAll();
     sendJson(res, 200, {
       ...this.buildHomeBindingsSnapshot(),
       channel,
-      previousHome: resUnbind.previousHome,
-      clearedWhitelist: resUnbind.clearedWhitelist,
+      previousHome,
+      clearedWhitelist,
     });
   }
 
@@ -1369,16 +1369,16 @@ export class WebConsoleServer {
       return;
     }
 
-    const hato = this.deps.getConfig();
-    const repo = this.deps.getRepo();
-    updateProactiveChannel({
-      hatoConfigPath: this.deps.hatoConfigPath,
-      repo,
-      canonicalUserId: hato.owner.canonical_user_id,
-      proactiveChannel,
-      currentConfig: hato,
-    });
-    await this.deps.reloadAll();
+    await this.configMutation.patchHatoConfigAndReload(
+      (base) => ({
+        ...base,
+        owner: {
+          ...base.owner,
+          proactive_channel: proactiveChannel,
+        },
+      }),
+      { backup: true },
+    );
     sendJson(res, 200, this.buildHomeBindingsSnapshot());
   }
 
@@ -1522,7 +1522,7 @@ export class WebConsoleServer {
     const effectivePersonaModel =
       personaLoopCfg.loop === "agy" ? `agy / ${personaLoopCfg.agy.model}` : personaTarget;
     const homes = {
-      ...resolveAllHomeBindings(hato, repo),
+      ...resolveAllHomeBindings(hato),
       lastActiveChannel: repo.getLastActiveImChannel(hato.owner.canonical_user_id),
     };
 
@@ -1617,7 +1617,10 @@ export class WebConsoleServer {
       resolvePromptOrder(hatoConfig),
       resolvePromptDisabled(hatoConfig),
     );
-    const personalSkills = loadZoneSkills(resolveSkillsDir(hatoConfig), "personal");
+    const personalSkills = loadZoneSkills(
+      hatoConfig.paths.skills_dir?.trim() || DEFAULT_SKILLS_DIR,
+      "personal",
+    );
     const toolIndexText = this.deps.getPersonaRuntime().getToolIndexText();
     const systemInjectedText = buildSystemInjectedPromptText(
       this.deps.getRepo(),
@@ -1712,19 +1715,15 @@ export class WebConsoleServer {
 
   private async handleSaveModels(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const payload = (await readJsonBody(req)) as { config?: unknown };
-    const writeRes = writeModelsConfig(
-      this.deps.modelsConfigPath,
+    const writeRes = await this.configMutation.writeModelsConfigAndReload(
       payload.config as ReturnType<ModelRegistry["getFileConfig"]>,
       { backup: true },
     );
-    this.deps.getModelRegistry().clearSlotOverrides();
-    this.deps.getModelRegistry().clearSlotThinkingOverrides();
-    const reloadRes = await this.configMutation.reloadRuntime();
     sendJson(res, 200, {
       ok: true,
       path: writeRes.path,
       backupPath: writeRes.backupPath,
-      ...reloadRes,
+      ...writeRes.reload,
     });
   }
 
@@ -1740,13 +1739,16 @@ export class WebConsoleServer {
       return;
     }
     const level = typeof payload.level === "string" ? payload.level.trim() : null;
-    const registry = this.deps.getModelRegistry();
     try {
-      const updated = registry.setSlotThinkingOverride(slot, level);
+      const { result: updated } = await this.configMutation.setModelSlotThinkingAndReload(
+        slot,
+        level,
+        { backup: true },
+      );
       sendJson(res, 200, {
         ok: true,
         ...updated,
-        slots: this.buildSlotViews(registry),
+        slots: this.buildSlotViews(this.deps.getModelRegistry()),
       });
     } catch (err) {
       sendJson(res, 400, {
@@ -1794,22 +1796,28 @@ export class WebConsoleServer {
 
   private async handleSavePrompt(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const payload = (await readJsonBody(req)) as { promptText?: unknown };
-    if (typeof payload.promptText !== "string") {
+    const promptText = payload.promptText;
+    if (typeof promptText !== "string") {
       sendJson(res, 400, { ok: false, error: "promptText must be a string" });
       return;
     }
 
-    const hato = this.deps.getConfig();
-    const { layered } = this.buildPromptLayersSnapshot(hato);
-    const absPromptPath = layered.soulPath;
-    mkdirSync(dirname(absPromptPath), { recursive: true });
-    let backupPath: string | undefined;
-    if (existsSync(absPromptPath)) {
-      backupPath = `${absPromptPath}.bak`;
-      copyFileSync(absPromptPath, backupPath);
-    }
-    writeFileSync(absPromptPath, payload.promptText, "utf8");
-    const reloadRes = await this.deps.reloadAll();
+    const { absPromptPath, backupPath, reloadRes } = await this.configMutation.runExclusive(
+      async () => {
+        const hato = this.deps.getConfig();
+        const { layered } = this.buildPromptLayersSnapshot(hato);
+        const promptPath = layered.soulPath;
+        mkdirSync(dirname(promptPath), { recursive: true });
+        let bak: string | undefined;
+        if (existsSync(promptPath)) {
+          bak = `${promptPath}.bak`;
+          copyFileSync(promptPath, bak);
+        }
+        writeFileSync(promptPath, promptText, "utf8");
+        const reload = await this.deps.reloadAll();
+        return { absPromptPath: promptPath, backupPath: bak, reloadRes: reload };
+      },
+    );
     const nextHato = this.deps.getConfig();
     const nextSnapshot = this.buildPromptLayersSnapshot(nextHato);
     sendJson(res, 200, {
@@ -1824,24 +1832,43 @@ export class WebConsoleServer {
     });
   }
 
+  private buildUpdatedPromptsConfig(
+    base: HatoConfig,
+    nextPrompts: { order: string[]; disabled: string[] },
+  ): HatoConfig {
+    const cleanedOrder = nextPrompts.order.map((s) => s.trim()).filter(Boolean);
+    const cleanedDisabled = nextPrompts.disabled.map((s) => s.trim()).filter(Boolean);
+    const nextConfig: HatoConfig = {
+      ...base,
+      prompts: {
+        order: cleanedOrder,
+        ...(cleanedDisabled.length > 0 ? { disabled: cleanedDisabled } : {}),
+      },
+    };
+    return validateHatoConfigObject(nextConfig, this.deps.hatoConfigPath);
+  }
+
+  private persistPromptsSectionUnqueued(nextPrompts: {
+    order: string[];
+    disabled: string[];
+  }): void {
+    const absPath = resolve(this.deps.hatoConfigPath);
+    const base = existsSync(absPath)
+      ? loadHatoConfig(this.deps.hatoConfigPath)
+      : this.deps.getConfig();
+    const validated = this.buildUpdatedPromptsConfig(base, nextPrompts);
+    writeHatoConfig(this.deps.hatoConfigPath, validated, { backup: true });
+  }
+
   private async persistPromptsSectionAndReload(nextPrompts: { order: string[]; disabled: string[] }): Promise<{
     path: string;
     backupPath?: string;
     config: HatoConfig;
     reload: WebConsoleReloadResult;
   }> {
-    const cleanedOrder = nextPrompts.order.map((s) => s.trim()).filter(Boolean);
-    const cleanedDisabled = nextPrompts.disabled.map((s) => s.trim()).filter(Boolean);
     let validated!: HatoConfig;
     const res = await this.configMutation.patchHatoConfigAndReload((base) => {
-      const nextConfig: HatoConfig = {
-        ...base,
-        prompts: {
-          order: cleanedOrder,
-          ...(cleanedDisabled.length > 0 ? { disabled: cleanedDisabled } : {}),
-        },
-      };
-      validated = validateHatoConfigObject(nextConfig, this.deps.hatoConfigPath);
+      validated = this.buildUpdatedPromptsConfig(base, nextPrompts);
       return validated;
     }, { backup: true });
     return { path: res.path, backupPath: res.backupPath, config: validated, reload: res.reload };
@@ -1900,38 +1927,39 @@ export class WebConsoleServer {
       return;
     }
 
-    const hato = this.deps.getConfig();
-    const blockRes = upsertPromptBlock(hato.paths.prompts_dir, payload.name, payload.content);
-    const token = `block:${blockRes.name}`;
-    const bare = blockRes.name.endsWith(".md") ? blockRes.name.slice(0, -3) : blockRes.name;
+    const rawName = payload.name;
+    const content = payload.content;
+    const enabledInput = payload.enabled;
+    const { blockRes, reloadRes } = await this.configMutation.runExclusive(async () => {
+      const hato = this.deps.getConfig();
+      const writtenBlock = upsertPromptBlock(hato.paths.prompts_dir, rawName, content);
+      const token = `block:${writtenBlock.name}`;
+      const bare = writtenBlock.name.endsWith(".md") ? writtenBlock.name.slice(0, -3) : writtenBlock.name;
 
-    const currentOrder = resolvePromptOrder(hato);
-    let nextOrder = [...currentOrder];
-    const hasWildcard = nextOrder.includes("blocks");
-    const hasExplicit = nextOrder.some((t) => t === token || t === `block:${bare}`);
-    if (!hasWildcard && !hasExplicit) {
-      nextOrder.push(token);
-    }
-
-    let nextDisabled = [...resolvePromptDisabled(hato)];
-    if (typeof payload.enabled === "boolean") {
-      nextDisabled = nextDisabled.filter(
-        (t) => t !== token && t !== `block:${bare}` && t !== blockRes.name && t !== bare,
-      );
-      if (!payload.enabled) {
-        nextDisabled.push(token);
+      const currentOrder = resolvePromptOrder(hato);
+      const nextOrder = [...currentOrder];
+      const hasWildcard = nextOrder.includes("blocks");
+      const hasExplicit = nextOrder.some((t) => t === token || t === `block:${bare}`);
+      if (!hasWildcard && !hasExplicit) {
+        nextOrder.push(token);
       }
-    }
 
-    let reloadRes: WebConsoleReloadResult;
-    if (
-      nextOrder.length !== currentOrder.length ||
-      typeof payload.enabled === "boolean"
-    ) {
-      reloadRes = (await this.persistPromptsSectionAndReload({ order: nextOrder, disabled: nextDisabled })).reload;
-    } else {
-      reloadRes = await this.configMutation.reloadRuntime();
-    }
+      let nextDisabled = [...resolvePromptDisabled(hato)];
+      if (typeof enabledInput === "boolean") {
+        nextDisabled = nextDisabled.filter(
+          (t) => t !== token && t !== `block:${bare}` && t !== writtenBlock.name && t !== bare,
+        );
+        if (!enabledInput) {
+          nextDisabled.push(token);
+        }
+      }
+
+      if (nextOrder.length !== currentOrder.length || typeof enabledInput === "boolean") {
+        this.persistPromptsSectionUnqueued({ order: nextOrder, disabled: nextDisabled });
+      }
+      const reload = await this.deps.reloadAll();
+      return { blockRes: writtenBlock, reloadRes: reload };
+    });
     const nextHato = this.deps.getConfig();
     const nextSnapshot = this.buildPromptLayersSnapshot(nextHato);
     sendJson(res, 200, {
@@ -1964,46 +1992,45 @@ export class WebConsoleServer {
       return;
     }
 
-    const hato = this.deps.getConfig();
-    const filename = normalizePromptBlockFilename(rawName);
-    const bare = filename.endsWith(".md") ? filename.slice(0, -3) : filename;
-    const token = `block:${filename}`;
-    const delRes = deletePromptBlock(hato.paths.prompts_dir, filename);
-    if (!delRes.deleted) {
-      sendJson(res, 404, { ok: false, error: `提示词块 blocks/${filename} 不存在` });
-      return;
-    }
+    const out = await this.configMutation.runExclusive(async () => {
+      const hato = this.deps.getConfig();
+      const filename = normalizePromptBlockFilename(rawName);
+      const bare = filename.endsWith(".md") ? filename.slice(0, -3) : filename;
+      const token = `block:${filename}`;
+      const delRes = deletePromptBlock(hato.paths.prompts_dir, filename);
+      if (!delRes.deleted) {
+        return { missing: true as const, filename };
+      }
 
-    const currentOrder = resolvePromptOrder(hato);
-    const currentDisabled = resolvePromptDisabled(hato);
-    const isMatch = (t: string) =>
-      t === token || t === `block:${bare}` || t === filename || t === bare;
-    const nextOrder = currentOrder.filter((t) => !isMatch(t));
-    const nextDisabled = currentDisabled.filter((t) => !isMatch(t));
-    let reloadRes: WebConsoleReloadResult;
-    if (
-      nextOrder.length !== currentOrder.length ||
-      nextDisabled.length !== currentDisabled.length
-    ) {
-      reloadRes = (
-        await this.persistPromptsSectionAndReload({
+      const currentOrder = resolvePromptOrder(hato);
+      const currentDisabled = resolvePromptDisabled(hato);
+      const isMatch = (t: string) =>
+        t === token || t === `block:${bare}` || t === filename || t === bare;
+      const nextOrder = currentOrder.filter((t) => !isMatch(t));
+      const nextDisabled = currentDisabled.filter((t) => !isMatch(t));
+      if (nextOrder.length !== currentOrder.length || nextDisabled.length !== currentDisabled.length) {
+        this.persistPromptsSectionUnqueued({
           order: nextOrder.length > 0 ? nextOrder : ["blocks", "system", "soul"],
           disabled: nextDisabled,
-        })
-      ).reload;
-    } else {
-      reloadRes = await this.configMutation.reloadRuntime();
+        });
+      }
+      const reloadRes = await this.deps.reloadAll();
+      return { missing: false as const, delRes, reloadRes };
+    });
+    if (out.missing) {
+      sendJson(res, 404, { ok: false, error: `提示词块 blocks/${out.filename} 不存在` });
+      return;
     }
     const nextHato = this.deps.getConfig();
     const nextSnapshot = this.buildPromptLayersSnapshot(nextHato);
     sendJson(res, 200, {
       ok: true,
-      ...delRes,
+      ...out.delRes,
       hatoConfig: nextHato,
       promptPath: nextSnapshot.layered.soulPath,
       promptText: nextSnapshot.layered.soulText,
       promptLayers: nextSnapshot.promptLayers,
-      ...reloadRes,
+      ...out.reloadRes,
     });
   }
 
@@ -2025,8 +2052,8 @@ export class WebConsoleServer {
       }
     }
 
-    const merged = mergeEnvFile(this.envPath, updates);
-    const reloadRes = await this.configMutation.reloadSecretsAndRuntime(merged.deletedKeys);
+    const { writtenKeys, deletedKeys, reload: reloadRes } =
+      await this.configMutation.mergeEnvAndReload(updates);
 
     const envMap = readEnvMap(this.envPath);
     const knownKeys = this.collectKnownSecretEnvNames(this.deps.getConfig(), this.deps.getModelRegistry());
@@ -2041,8 +2068,8 @@ export class WebConsoleServer {
 
     sendJson(res, 200, {
       ok: true,
-      writtenKeys: merged.writtenKeys,
-      deletedKeys: merged.deletedKeys,
+      writtenKeys,
+      deletedKeys,
       secretStates,
       ...reloadRes,
     });

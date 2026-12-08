@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { resolveHatoHomeDir } from "../config/paths.js";
+import { DEFAULT_PACKAGE_ROOT, HATO_VERSION, readPackageVersion } from "../version.js";
 import { summarizeError } from "./logger.js";
 
 export const HATO_GITHUB_OWNER = "peach0x33a";
@@ -37,20 +37,11 @@ export interface CheckForUpdatesOptions {
   nowMs?: number;
 }
 
-const DEFAULT_PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-
 /**
  * Read Hato's version string from `package.json`.
  */
 export function readCurrentHatoVersion(packageRoot: string = DEFAULT_PACKAGE_ROOT): string {
-  try {
-    const pkg = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8")) as {
-      version?: string;
-    };
-    return pkg.version?.trim() || "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
+  return packageRoot === DEFAULT_PACKAGE_ROOT ? HATO_VERSION : readPackageVersion(packageRoot);
 }
 
 /**

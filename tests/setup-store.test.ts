@@ -13,14 +13,13 @@ import {
   bindTelegramHomeChannel,
   mergeEnvFile,
   readEnvMap,
+  resolvePlatformHomeBinding,
   updateProactiveChannel,
   writeHatoConfig,
   writeModelsConfig,
 } from "../src/config/store.js";
-import { eq } from "drizzle-orm";
 import { openDatabase } from "../src/db/client.js";
 import { HatoRepository } from "../src/db/repo.js";
-import { owners } from "../src/db/schema.js";
 import { createDefaultHatoConfig } from "../src/setup/presets.js";
 import { probeModelSlot, probeTelegramGateway } from "../src/setup/probe.js";
 import {
@@ -142,10 +141,8 @@ test("per-platform Home binding preserves proactive_channel and updateProactiveC
     assert.deepEqual(boundTg.updatedConfig.owner.channels.tg.user_ids, [987654321]);
     assert.equal(existsSync(`${hatoPath}.bak`), true);
 
-    const storedTg = repo.getHomeChannel("tg");
-    assert.equal(storedTg?.channel, "tg");
-    assert.equal(storedTg?.targetId, "987654321");
-    assert.equal(repo.getHomeChannel("qq"), null);
+    assert.equal(resolvePlatformHomeBinding("tg", boundTg.updatedConfig).targetId, "987654321");
+    assert.equal(resolvePlatformHomeBinding("qq", boundTg.updatedConfig).bound, false);
 
     // Binding QQ independently does not disturb TG or proactive_channel
     const boundQq = bindQqHomeChannel({
@@ -158,8 +155,8 @@ test("per-platform Home binding preserves proactive_channel and updateProactiveC
     assert.equal(boundQq.addedToWhitelist, true);
     assert.equal(boundQq.updatedConfig.owner.proactive_channel, "last_active");
     assert.deepEqual(boundQq.updatedConfig.owner.channels.qq.open_ids, ["QQ_OPEN_ID_1"]);
-    assert.equal(repo.getHomeChannel("tg")?.targetId, "987654321");
-    assert.equal(repo.getHomeChannel("qq")?.targetId, "QQ_OPEN_ID_1");
+    assert.equal(resolvePlatformHomeBinding("tg", boundQq.updatedConfig).targetId, "987654321");
+    assert.equal(resolvePlatformHomeBinding("qq", boundQq.updatedConfig).targetId, "QQ_OPEN_ID_1");
 
     // Calling again for same TG user must not duplicate user_ids
     const rebound = bindTelegramHomeChannel({
@@ -172,10 +169,9 @@ test("per-platform Home binding preserves proactive_channel and updateProactiveC
     assert.equal(rebound.addedToWhitelist, false);
     assert.deepEqual(rebound.updatedConfig.owner.channels.tg.user_ids, [987654321]);
 
-    // updateProactiveChannel switches default push channel independently
+    // updateProactiveChannel switches default push channel independently in hato.toml SSOT
     const updatedQqProactive = updateProactiveChannel({
       hatoConfigPath: hatoPath,
-      repo,
       canonicalUserId: "owner",
       proactiveChannel: "qq",
       currentConfig: rebound.updatedConfig,
@@ -183,12 +179,6 @@ test("per-platform Home binding preserves proactive_channel and updateProactiveC
     assert.equal(updatedQqProactive.updatedConfig.owner.proactive_channel, "qq");
     const reloaded = loadHatoConfig(hatoPath);
     assert.equal(reloaded.owner.proactive_channel, "qq");
-    const ownerRow = dbHandle.db
-      .select()
-      .from(owners)
-      .where(eq(owners.canonicalUserId, "owner"))
-      .get();
-    assert.equal(ownerRow?.proactiveChannel, "qq");
   } finally {
     dbHandle.close();
     rmSync(tempDir, { recursive: true, force: true });
@@ -247,7 +237,7 @@ hindsight_llm = "faux-probe/probe-1"
       "utf8",
     );
 
-    const modelRegistry = new ModelRegistry(modelsToml, undefined, { extraProviders: [faux.provider] });
+    const modelRegistry = new ModelRegistry(modelsToml, { extraProviders: [faux.provider] });
     const okModel = await probeModelSlot({ modelRegistry, proxyRouter });
     assert.equal(okModel.ok, true);
     assert.equal(okModel.replyPreview, "OK");

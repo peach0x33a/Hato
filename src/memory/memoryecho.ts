@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ResolvedMemoryEchoConfig } from "../config/app.js";
+import { toConfigGetter, type ResolvedMemoryEchoConfig } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import { getOptionalSecret } from "../config/secrets.js";
 import type { HatoRepository, MemorySyncBank } from "../db/repo.js";
@@ -56,6 +56,9 @@ export class MemoryEchoStore implements MemoryStore {
   private closed = false;
   private readonly discoveryCloseController = new AbortController();
   private readonly closeController = new AbortController();
+  private readonly getConfig: () => ResolvedMemoryEchoConfig;
+  private readonly pinnedEndpointKey: string | undefined;
+  private pinnedConfig: ResolvedMemoryEchoConfig;
   private boundApiKey: string | undefined;
 
   private get isStopping(): boolean {
@@ -63,16 +66,35 @@ export class MemoryEchoStore implements MemoryStore {
   }
 
   get endpointKey(): string | undefined {
-    return normalizeMemoryEndpointKey(this.config.baseUrl);
+    return this.pinnedEndpointKey;
   }
 
   constructor(
-    private config: ResolvedMemoryEchoConfig,
+    configOrGetter: ResolvedMemoryEchoConfig | (() => ResolvedMemoryEchoConfig),
     private readonly proxyRouter: ScopedProxyRouter,
     private readonly repo: HatoRepository,
     private readonly apiKeyOverride?: string,
   ) {
-    this.boundApiKey = this.resolveInitialApiKey(config, apiKeyOverride);
+    this.getConfig = toConfigGetter(configOrGetter);
+    const initial = this.getConfig();
+    this.pinnedConfig = initial;
+    this.pinnedEndpointKey = normalizeMemoryEndpointKey(initial.baseUrl);
+    this.boundApiKey = this.resolveApiKey(initial);
+  }
+
+  private get config(): ResolvedMemoryEchoConfig {
+    const latest = this.getConfig();
+    return normalizeMemoryEndpointKey(latest.baseUrl) === this.pinnedEndpointKey
+      ? latest
+      : this.pinnedConfig;
+  }
+
+  onConfigReloaded(): void {
+    const latest = this.getConfig();
+    if (normalizeMemoryEndpointKey(latest.baseUrl) === this.pinnedEndpointKey) {
+      this.pinnedConfig = latest;
+      this.boundApiKey = this.resolveApiKey(latest);
+    }
   }
 
   beginShutdown(): void {
@@ -99,16 +121,8 @@ export class MemoryEchoStore implements MemoryStore {
     }
   }
 
-  updateConfig(nextConfig: ResolvedMemoryEchoConfig): void {
-    this.config = nextConfig;
-    this.boundApiKey = this.resolveInitialApiKey(nextConfig, this.apiKeyOverride);
-  }
-
-  private resolveInitialApiKey(
-    cfg: ResolvedMemoryEchoConfig,
-    override?: string,
-  ): string | undefined {
-    const clean = override?.trim();
+  private resolveApiKey(cfg: ResolvedMemoryEchoConfig): string | undefined {
+    const clean = this.apiKeyOverride?.trim();
     if (clean) return clean;
     return getOptionalSecret(cfg.apiKeyEnv);
   }
@@ -119,11 +133,12 @@ export class MemoryEchoStore implements MemoryStore {
     apiKey: string | undefined;
     timeoutMs: number;
   } {
+    const cfg = this.config;
     return {
-      baseUrl: this.config.baseUrl.replace(/\/+$/, ""),
-      endpointKey: normalizeMemoryEndpointKey(this.config.baseUrl),
+      baseUrl: cfg.baseUrl.replace(/\/+$/, ""),
+      endpointKey: this.pinnedEndpointKey,
       apiKey: this.boundApiKey,
-      timeoutMs: this.config.timeoutMs,
+      timeoutMs: cfg.timeoutMs,
     };
   }
 

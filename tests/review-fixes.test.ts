@@ -307,15 +307,16 @@ test("CompactionManager detaches timer ALS context, checks idle deadline, and cl
     });
 
     let archived = 0;
+    let compactionCfg: import("../src/memory/compaction.js").CompactionConfig = {
+      clearMode: "idle",
+      hotMessagesHighWatermark: 60,
+      hotMessagesKeepAfterCompact: 4,
+      minMessagesToCompact: 10,
+      preCompactAfterMinutes: 5,
+      idleCommitAfterMinutes: 1,
+    };
     const manager = new CompactionManager(
-      {
-        clearMode: "idle",
-        hotMessagesHighWatermark: 60,
-        hotMessagesKeepAfterCompact: 4,
-        minMessagesToCompact: 10,
-        preCompactAfterMinutes: 5,
-        idleCommitAfterMinutes: 1,
-      },
+      () => compactionCfg,
       repo,
       lock,
       {
@@ -343,27 +344,29 @@ test("CompactionManager detaches timer ALS context, checks idle deadline, and cl
     // Switching from idle to cache clears pending idle timers.
     manager.recordInteraction("owner", Date.now());
     assert.equal((manager as any).timers.size, 1);
-    manager.updateConfig({
+    compactionCfg = {
       clearMode: "cache",
       hotMessagesHighWatermark: 60,
       hotMessagesKeepAfterCompact: 4,
       minMessagesToCompact: 10,
       preCompactAfterMinutes: 5,
       idleCommitAfterMinutes: 1,
-    });
+    };
+    manager.syncScheduleMode();
     assert.equal((manager as any).timers.size, 0);
 
     // Reloading identical cache config preserves active cache timers.
     manager.recordInteraction("owner", Date.now());
     assert.equal((manager as any).timers.size, 1);
-    manager.updateConfig({
+    compactionCfg = {
       clearMode: "cache",
       hotMessagesHighWatermark: 60,
       hotMessagesKeepAfterCompact: 4,
       minMessagesToCompact: 10,
       preCompactAfterMinutes: 5,
       idleCommitAfterMinutes: 1,
-    });
+    };
+    manager.syncScheduleMode();
     assert.equal((manager as any).timers.size, 1);
     manager.dispose();
   } finally {
@@ -433,8 +436,9 @@ test("Telegram resumes polling with a rotated token after a 401 and respects dis
     },
   });
   cfg.gateway.telegram.base_url = server.url.origin;
+  let activeCfg = cfg;
   const messages: string[] = [];
-  const adapter = new TelegramAdapter({ config: cfg, botToken: "123:old", proxyRouter: new ScopedProxyRouter([]),
+  const adapter = new TelegramAdapter({ getConfig: () => activeCfg, botToken: "123:old", proxyRouter: new ScopedProxyRouter([]),
     onInboundMessage: (msg) => { messages.push(msg.text); },
   });
   const waitUntil = async (condition: () => boolean) => {
@@ -448,7 +452,7 @@ test("Telegram resumes polling with a rotated token after a 401 and respects dis
     await adapter.start();
     await waitUntil(() => calls.some((p) => p === "/bot123:old/getMe") && !adapter.getStatus().running);
     process.env.TEST_TG_ROTATE_TOKEN = "123:new";
-    adapter.updateConfig(cfg);
+    adapter.onConfigReloaded();
     await waitUntil(() => messages.length > 0);
     assert.deepEqual(messages, ["rotated"]);
     assert.ok(calls.includes("/bot123:new/getUpdates"));
@@ -456,7 +460,8 @@ test("Telegram resumes polling with a rotated token after a 401 and respects dis
     const disabled = structuredClone(cfg);
     disabled.gateway.telegram.enabled = false;
     process.env.TEST_TG_ROTATE_TOKEN = "123:disabled";
-    adapter.updateConfig(disabled);
+    activeCfg = disabled;
+    adapter.onConfigReloaded();
     await waitUntil(() => !adapter.getStatus().running);
     await adapter.stop();
     assert.ok(!calls.some((p) => p.startsWith("/bot123:disabled/")));
@@ -675,7 +680,7 @@ test("TelegramAdapter.stop() invalidates queued rebuild so disabled gateway does
     };
 
     process.env.TEST_TG_STOP_RACE_TOKEN = "token_2";
-    adapter.updateConfig(cfg);
+    adapter.onConfigReloaded();
     await new Promise((r) => setTimeout(r, 10));
 
     const stopPromise = adapter.stop();
@@ -1061,8 +1066,9 @@ test("TelegramAdapter aborts persistent 503 initial getMe on endpoint rotation",
   cfg.gateway.telegram.enabled = true;
   cfg.gateway.telegram.base_url = `http://127.0.0.1:${badPort}`;
 
+  let activeCfg = cfg;
   const adapter = new TelegramAdapter({
-    config: cfg,
+    getConfig: () => activeCfg,
     botToken: "123:test-token",
     proxyRouter: new ScopedProxyRouter([]),
     onInboundMessage: async () => {},
@@ -1075,7 +1081,8 @@ test("TelegramAdapter aborts persistent 503 initial getMe on endpoint rotation",
     nextCfg.owner.channels.tg.user_ids = [12345];
     nextCfg.gateway.telegram.enabled = true;
     nextCfg.gateway.telegram.base_url = `http://127.0.0.1:${goodPort}`;
-    adapter.updateConfig(nextCfg);
+    activeCfg = nextCfg;
+    adapter.onConfigReloaded();
 
     const deadline = Date.now() + 3000;
     while (healthyHits === 0 && Date.now() < deadline) {
@@ -1318,8 +1325,9 @@ test("TelegramAdapter aborts persistent 503 getMe even when deleteWebhook return
   cfg.gateway.telegram.enabled = true;
   cfg.gateway.telegram.base_url = `http://127.0.0.1:${badPort}`;
 
+  let activeCfg = cfg;
   const adapter1 = new TelegramAdapter({
-    config: cfg,
+    getConfig: () => activeCfg,
     botToken: "123:test-token",
     proxyRouter: new ScopedProxyRouter([]),
     onInboundMessage: async () => {},
@@ -1332,7 +1340,8 @@ test("TelegramAdapter aborts persistent 503 getMe even when deleteWebhook return
     nextCfg.owner.channels.tg.user_ids = [12345];
     nextCfg.gateway.telegram.enabled = true;
     nextCfg.gateway.telegram.base_url = `http://127.0.0.1:${goodPort}`;
-    adapter1.updateConfig(nextCfg);
+    activeCfg = nextCfg;
+    adapter1.onConfigReloaded();
 
     const deadline = Date.now() + 3000;
     while (healthyHits === 0 && Date.now() < deadline) {
@@ -1475,11 +1484,12 @@ test("TelegramAdapter stop() overlapping with in-handler rotation prevents new B
   cfg.gateway.telegram.enabled = true;
   cfg.gateway.telegram.base_url = `http://127.0.0.1:${oldPort}`;
 
+  let activeCfg = cfg;
   let adapter!: TelegramAdapter;
   let handlerEntered = false;
   try {
     adapter = new TelegramAdapter({
-      config: cfg,
+      getConfig: () => activeCfg,
       botToken: "123:old-token",
       proxyRouter: new ScopedProxyRouter([]),
       onInboundMessage: async (msg) => {
@@ -1489,7 +1499,8 @@ test("TelegramAdapter stop() overlapping with in-handler rotation prevents new B
           rotatedCfg.owner.channels.tg.user_ids = [12345];
           rotatedCfg.gateway.telegram.enabled = true;
           rotatedCfg.gateway.telegram.base_url = `http://127.0.0.1:${newPort}`;
-          adapter.updateConfig(rotatedCfg);
+          activeCfg = rotatedCfg;
+          adapter.onConfigReloaded();
           await new Promise((r) => setTimeout(r, 80));
           return;
         }

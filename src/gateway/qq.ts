@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { resolveGatewayRetryConfig, type HatoConfig } from "../config/app.js";
+import { resolveGatewayRetryConfig, toConfigGetter, type HatoConfig } from "../config/app.js";
 import type { ScopedProxyRouter } from "../config/proxy.js";
 import { logError, logInfo, logWarn, summarizeError } from "../utils/logger.js";
 import { retryWithBackoff } from "../utils/retry.js";
@@ -44,10 +44,8 @@ const QQ_MAX_PASSIVE_SEQ = 4;
 
 export const QQ_CAPABILITIES: ChannelCapabilities = {
   channel: "qq",
-  maxBubblesPerTurn: 4,
   supportsInlineConfirm: false,
   supportsDirectFileUpload: true,
-  proactiveSupported: true,
 };
 
 export interface QqClaimHomeParams {
@@ -57,7 +55,8 @@ export interface QqClaimHomeParams {
 }
 
 export interface QqAdapterDeps {
-  config: HatoConfig;
+  config?: HatoConfig;
+  getConfig?: () => HatoConfig;
   appId: string;
   clientSecret: string;
   proxyRouter: ScopedProxyRouter;
@@ -247,7 +246,7 @@ export function containsQqMarkdownSyntax(text: string): boolean {
 export class QqAdapter implements ChannelAdapter {
   readonly capabilities = QQ_CAPABILITIES;
 
-  private config: HatoConfig;
+  private readonly getConfig: () => HatoConfig;
   private readonly client: QqOpenApiClient;
   private readonly proxyRouter: ScopedProxyRouter;
   private readonly deps: QqAdapterDeps;
@@ -265,11 +264,16 @@ export class QqAdapter implements ChannelAdapter {
   private markdownSupported: boolean | null = null;
 
   constructor(deps: QqAdapterDeps) {
+    const initialSource = deps.getConfig ?? deps.config;
+    if (!initialSource) {
+      throw new Error("QqAdapter requires getConfig or config");
+    }
     this.deps = deps;
-    this.config = deps.config;
+    this.getConfig = toConfigGetter(initialSource);
+    const initialConfig = this.getConfig();
     this.proxyRouter = deps.proxyRouter;
     this.client = new QqOpenApiClient({
-      baseUrl: deps.config.gateway.qq.base_url,
+      baseUrl: initialConfig.gateway.qq.base_url,
       appId: deps.appId,
       clientSecret: deps.clientSecret,
       proxyRouter: deps.proxyRouter,
@@ -277,8 +281,12 @@ export class QqAdapter implements ChannelAdapter {
     });
   }
 
-  updateConfig(nextConfig: HatoConfig): void {
-    this.config = nextConfig;
+  private get config(): HatoConfig {
+    return this.getConfig();
+  }
+
+  onConfigReloaded(): void {
+    const nextConfig = this.config;
     this.client.updateBaseUrl(nextConfig.gateway.qq.base_url);
     const nextAppId = nextConfig.gateway.qq.app_id.trim();
     const nextSecret = process.env[nextConfig.gateway.qq.client_secret_env]?.trim() ?? "";

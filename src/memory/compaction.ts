@@ -1,3 +1,4 @@
+import { toConfigGetter } from "../config/app.js";
 import type { ActorLock } from "../bus/actor-bus.js";
 import type { HatoRepository, RawMessageRecord } from "../db/repo.js";
 import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
@@ -92,20 +93,21 @@ export class CompactionManager {
   private dailyScheduleTimer: NodeJS.Timeout | undefined;
   private activeClearMode: HotZoneClearMode;
   private disposed = false;
+  private readonly getConfig: () => CompactionConfig;
 
   constructor(
-    private config: CompactionConfig,
+    configOrGetter: CompactionConfig | (() => CompactionConfig),
     private readonly repo: HatoRepository,
     private readonly actorLock: ActorLock,
     private readonly hooks: CompactionHooks,
   ) {
+    this.getConfig = toConfigGetter(configOrGetter);
     this.activeClearMode = this.config.clearMode ?? "idle";
     this.syncScheduleMode();
   }
 
-  updateConfig(next: CompactionConfig): void {
-    this.config = next;
-    this.syncScheduleMode();
+  private get config(): CompactionConfig {
+    return this.getConfig();
   }
 
   /**
@@ -630,7 +632,7 @@ export class CompactionManager {
     this.clearDeferredClear(canonicalUserId);
   }
 
-  private syncScheduleMode(): void {
+  syncScheduleMode(): void {
     if (this.dailyScheduleTimer) {
       clearTimeout(this.dailyScheduleTimer);
       this.dailyScheduleTimer = undefined;

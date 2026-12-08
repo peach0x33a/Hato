@@ -43,7 +43,7 @@ test("HatoRepository generates one-time pairing code and TelegramAdapter guards 
 
     const replies: string[] = [];
     const adapter = new TelegramAdapter({
-      config: currentConfig,
+      getConfig: () => currentConfig,
       botToken: "123456:fake-test-token",
       proxyRouter: new ScopedProxyRouter([]),
       onInboundMessage: () => undefined,
@@ -59,7 +59,7 @@ test("HatoRepository generates one-time pairing code and TelegramAdapter guards 
           currentConfig,
         });
         currentConfig = bound.updatedConfig;
-        adapter.updateConfig(currentConfig);
+        adapter.onConfigReloaded();
         return { ok: true, reply: `认领成功: ${platformUserId}` };
       },
     });
