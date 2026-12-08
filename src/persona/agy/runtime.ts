@@ -25,12 +25,13 @@ import {
   rawRecordToAgentMessage,
 } from "../context.js";
 import { loadPersonaPromptBundle } from "../prompt-loader.js";
-import type {
-  IPersonaRuntime,
-  PersonaCompactionBlockParams,
-  PersonaHandleUserBatchOptions,
-  PersonaNarrateBackgroundEventParams,
-  PersonaToolHost,
+import {
+  createEmptyPersonaToolHost,
+  type IPersonaRuntime,
+  type PersonaCompactionBlockParams,
+  type PersonaHandleUserBatchOptions,
+  type PersonaNarrateBackgroundEventParams,
+  type PersonaToolHost,
 } from "../runtime-interface.js";
 import { buildPersonaToolSet } from "../tool-registry.js";
 import {
@@ -93,6 +94,7 @@ export interface AgyPersonaRuntimeOptions {
   spawnProcess?: typeof spawn;
   extraAcpArgs?: string[];
   mcpCoreToolsOnly?: boolean;
+  toolHost?: Partial<PersonaToolHost>;
 }
 
 /**
@@ -105,21 +107,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   private personalSkillsIndexText = "";
   private personalSkills: ReturnType<typeof loadPersonaPromptBundle>["personalSkills"] = [];
   private allTools: AgentTool<any>[] = [];
-  private toolHost: PersonaToolHost = {
-    delegate: null,
-    imageGen: null,
-    stopTickets: null,
-    sensitiveFileConfirm: null,
-    selfConfigConfirm: null,
-    stickers: null,
-    notebook: null,
-    sendFile: null,
-    sendMessage: null,
-    botProfile: null,
-    reload: null,
-    setModelSlotThinking: null,
-    renderMarkdownImage: null,
-  };
+  private readonly toolHost: PersonaToolHost;
 
   private readonly workspaceDir: string;
   private readonly mcpServer: HatoToolsHttpMcpServer;
@@ -160,6 +148,7 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
   ) {
     this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
     this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
+    this.toolHost = createEmptyPersonaToolHost(options?.toolHost);
     const initialConfig = this.hatoConfig;
     const loopCfg = resolvePersonaLoopConfig(initialConfig);
     this.workspaceDir =
@@ -309,13 +298,6 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
     return this.getMemoryStore();
   }
 
-  attachToolHost(host: Partial<PersonaToolHost>): void {
-    this.toolHost = { ...this.toolHost, ...host };
-    if (!this.activeTurn) {
-      this.allTools = this.buildTools();
-    }
-  }
-
   onConfigReloaded(): void {
     const nextConfig = this.hatoConfig;
     const loopCfg = resolvePersonaLoopConfig(nextConfig);
@@ -338,14 +320,6 @@ export class AgyPersonaRuntime implements IPersonaRuntime {
 
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void {
     this.liveTraceTracker = tracker;
-  }
-
-  syncThinkingLevelFromRegistry(): void {
-    // Thinking/effort for agy loop is configured via persona.agy.effort
-  }
-
-  getToolIndexText(): string {
-    return "";
   }
 
   getBasePersonaPrompt(): string {

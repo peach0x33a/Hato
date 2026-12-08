@@ -2,7 +2,14 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, resolve, sep } from "node:path";
-import { isLoopbackHost } from "../config/app.js";
+import { isLoopbackHost, type resolveWebConsoleConfig } from "../config/app.js";
+import { getOptionalSecret } from "../config/secrets.js";
+
+export interface WebConsoleReloadResult {
+  slots: Array<{ slot: string; target: string; api: string; baseUrl: string }>;
+  proxyCount: number;
+  changes?: string[];
+}
 
 export class HttpStatusError extends Error {
   constructor(
@@ -23,6 +30,28 @@ export function timingSafeTokenEqual(provided: string, expected: string): boolea
   const a = createHash("sha256").update(provided, "utf8").digest();
   const b = createHash("sha256").update(expected, "utf8").digest();
   return timingSafeEqual(a, b);
+}
+
+export function consoleAuthPolicy(
+  cfg: ReturnType<typeof resolveWebConsoleConfig>,
+  boundHost: string,
+) {
+  return {
+    required: Boolean(cfg.authTokenEnv) || !isLoopbackHost(cfg.host) || !isLoopbackHost(boundHost),
+    token: getOptionalSecret(cfg.authTokenEnv),
+  };
+}
+
+export function hasConsoleAuthorization(
+  req: IncomingMessage,
+  policy: ReturnType<typeof consoleAuthPolicy>,
+): boolean {
+  if (!policy.token) return !policy.required;
+  const authHeader = req.headers.authorization ?? "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (bearer && timingSafeTokenEqual(bearer, policy.token)) return true;
+  const customHeader = req.headers["x-hato-token"];
+  return typeof customHeader === "string" && timingSafeTokenEqual(customHeader.trim(), policy.token);
 }
 
 export function extractHostnameFromHostHeader(hostHeader: string): string {

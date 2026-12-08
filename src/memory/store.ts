@@ -92,6 +92,7 @@ export interface MemoryStore {
   ): Promise<MemoryEraseResult>;
   listVaults?(): Promise<MemoryVaultInfo[]>;
   getUsage?(): Promise<MemoryUsageSummary | null>;
+  onConfigReloaded?(): void;
   beginShutdown?(): void;
   close?(): void;
 }

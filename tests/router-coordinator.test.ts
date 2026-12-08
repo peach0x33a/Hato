@@ -195,8 +195,11 @@ hindsight_llm = "faux-router/r1"
       undefined,
       null,
       hatoTomlPath,
+      null,
+      {
+        delegate: (input) => coordinator.enqueueDelegation(input),
+      },
     );
-    personaRuntime.setDelegateHandler((input) => coordinator.enqueueDelegation(input));
 
     const emittedNeedsInput: Array<{ ticketId: string; question: string }> = [];
     const emittedResults: WorkerResult[] = [];

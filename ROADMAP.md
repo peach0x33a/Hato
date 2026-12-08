@@ -62,7 +62,18 @@
 
 ---
 
-## 3. 架构解耦与上帝文件拆分（AHA & SoC）
+## 3. 架构解耦与上帝文件拆分（AHA & SoC） ✅ 已落地
+
+> Phase 3 已完成：
+> - **3.1 运行时契约瘦身与构造期依赖注入**：从 `IPersonaRuntime` 移除空方法 `syncThinkingLevelFromRegistry`、`getToolIndexText` 及两阶段 `attachToolHost()`；通过 `createEmptyPersonaToolHost()` 在构造期直接注入 `PersonaToolHost`（清除 `PersonaRuntime` 内 12 个分散 `*Handler` 字段/setter 与 `main.ts` 的 `attachToolHost()` 调用）。
+> - **3.2 `MemoryStore` 工厂化与关怀提取解耦**：新增 `src/memory/factory.ts`（`MemoryStoreFactory` 统一负责按 `provider`/`endpoint` 创建、复用、热重载刷新、凭据隔离与关闭回收）与 `src/memory/open-loop-extractor.ts`（独立负责 curator 产出的 `open_loops` 过滤、去重与持久化）；彻底移除 `src/memory/curator.ts` 与 `src/main.ts` 内的 `instanceof MemoryEchoStore` / `HindsightStore` 及硬编码 provider 分支。
+> - **3.3 上帝文件按领域拆清（外部契约与测试全兼容）**：
+>   - `src/web-console/server.ts` → 拆出 `sse-hub.ts`、`home-routes.ts`、`config-routes.ts`、`probe-routes.ts`、`ticket-routes.ts`、`stats-routes.ts`。
+>   - `src/db/repo.ts` → 拆出 `src/db/repos/{types,message-repo,ticket-repo,open-loop-repo,memory-repo,trace-repo,settings-repo}.ts`，以 `HatoRepository` 作为向后兼容门面。
+>   - `src/persona/tools.ts` → 拆出 `src/persona/tools/{types,schedule,tickets,memory,web,delivery,self-config,media}.ts`（原 1,780 行收敛为 ~49 行入口）。
+>   - `src/main.ts` → 拆出 `src/bootstrap/{outbound-router,ticket-notifier,reloader}.ts`，`main.ts` 专注纯 Composition Root。
+>   - 注：`src/persona/agent.ts` 与前端大组件（`TrajectoryPanel.tsx`、`ModelsConfigPanel.tsx`、`ChatPanel.tsx`）按原规划随后续功能迭代渐进拆分。
+> - **3.4 `EventBus` 评估结论**：保留精简后的 5 事件强类型 `EventBus`（Phase 2 已剔除死事件；当前 12+ 集成与编排测试以及 `tests/actor-bus.test.ts` 将其作为模块解耦与 Spy 隔离缝隙），同时已将运行时所有 `bus.on(...)` 订阅集中收口至 `src/bootstrap/ticket-notifier.ts`。
 
 ### 核心目标
 修补因早期过度套用 `Builtin` 运行时假设造成的仓促抽象（AHA），并将职责过载的千行级文件按领域边界逐步拆清（SoC）。

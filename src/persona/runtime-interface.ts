@@ -175,6 +175,27 @@ export interface PersonaToolHost {
   renderMarkdownImage: RenderMarkdownImageHandlerFn | null;
 }
 
+export function createEmptyPersonaToolHost(
+  overrides: Partial<PersonaToolHost> = {},
+): PersonaToolHost {
+  return {
+    delegate: null,
+    imageGen: null,
+    stopTickets: null,
+    sensitiveFileConfirm: null,
+    selfConfigConfirm: null,
+    stickers: null,
+    notebook: null,
+    sendFile: null,
+    sendMessage: null,
+    botProfile: null,
+    reload: null,
+    setModelSlotThinking: null,
+    renderMarkdownImage: null,
+    ...overrides,
+  };
+}
+
 export interface PersonaHandleUserBatchOptions {
   sendPhotoToUser?: SendPhotoToUserFn;
   sendBubblesToUser?: (bubbles: string[]) => Promise<void>;
@@ -206,11 +227,8 @@ export interface PersonaCompactionBlockParams {
  * Contract implemented by Persona runtimes (builtin pi-agent-core, and future external loops).
  */
 export interface IPersonaRuntime {
-  attachToolHost(host: Partial<PersonaToolHost>): void;
   onConfigReloaded(): void;
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void;
-  syncThinkingLevelFromRegistry(): void;
-  getToolIndexText(): string;
   getBasePersonaPrompt(): string;
   getActiveTurnOriginChannel(): InboundBatch["originChannel"];
   sendPhotoInActiveTurn(photo: Buffer, caption?: string): Promise<boolean>;

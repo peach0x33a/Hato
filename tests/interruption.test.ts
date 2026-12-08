@@ -109,18 +109,28 @@ hindsight_llm = "faux-provider/faux-persona-1"
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter(hatoConfig.network?.proxies ?? []);
-    const runtime = new PersonaRuntime(hatoConfig, modelRegistry, proxyRouter, repo);
-
     let stickerSentCount = 0;
-    runtime.setStickerHandlers({
-      onSearch: async () => [],
-      onSend: async ({ stickerId }) => {
-        stickerSentCount++;
-        return { ok: true, message: `已发送表情包 ${stickerId} 到 TG` };
+    const runtime = new PersonaRuntime(
+      hatoConfig,
+      modelRegistry,
+      proxyRouter,
+      repo,
+      undefined,
+      null,
+      "config/hato.toml",
+      null,
+      {
+        stickers: {
+          onSearch: async () => "[]",
+          onSend: async ({ stickerId }) => {
+            stickerSentCount++;
+            return { ok: true, message: `已发送表情包 ${stickerId} 到 TG` };
+          },
+          onSave: async () => ({ ok: true, message: "ok" }),
+          onCollect: async () => ({ ok: true, message: "ok" }),
+        },
       },
-      onSave: async () => ({ ok: true, message: "ok" }),
-      onCollect: () => "ok",
-    });
+    );
 
     // Turn 1: sends sticker, then fails with 429 on the follow-up generation step.
     faux.setResponses([

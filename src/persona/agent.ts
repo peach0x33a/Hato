@@ -74,13 +74,10 @@ import {
   summarizeErrorForContext,
 } from "./interruption.js";
 import { loadLayeredPrompts, type LoadedLayeredPrompts } from "./prompts.js";
-import { createPersonaReadOnlyTools } from "./tools.js";
-import type { SelfConfigInput } from "./self-config.js";
-import { sortToolsCanonically } from "./tool-disclosure.js";
-import type {
-  IPersonaRuntime,
-  PersonaToolHost,
-  SetModelSlotThinkingHandlerFn,
+import {
+  createEmptyPersonaToolHost,
+  type IPersonaRuntime,
+  type PersonaToolHost,
 } from "./runtime-interface.js";
 import { summarizeCompactionWithCurator } from "./compaction-summarizer.js";
 import { loadPersonaPromptBundle } from "./prompt-loader.js";
@@ -139,7 +136,6 @@ export class PersonaRuntime implements IPersonaRuntime {
   private personalSkills: SkillEntry[] = [];
   private personalSkillsIndexText = "";
   private allTools: AgentTool<any>[] = [];
-  private toolIndexText = "";
   private readonly googleExplicitCache: GoogleExplicitCacheManager;
   private lastTimeCardSnapshot = "";
   private activeCallStartPerf: number | null = null;
@@ -167,19 +163,11 @@ export class PersonaRuntime implements IPersonaRuntime {
   } | null = null;
   private liveTraceTracker: LiveTraceTracker | null = null;
   private readonly pendingSupersededImages = new Map<string, ImageContent[]>();
-  private reloadHandler: (() => Promise<void>) | null = null;
-  private setModelSlotThinkingHandler: SetModelSlotThinkingHandlerFn | null = null;
   private syncedCompactedUntilTs = 0;
   private syncedCompactedUntilMsgId: string | null = null;
   private pendingTranscriptRefresh = false;
   private pendingToolSync = false;
   private turnPendingExecutedEvents: RawMessageRecord[] = [];
-  private stopTicketsHandler:
-    | ((
-        canonicalUserId: string,
-        ticketId?: string,
-      ) => Promise<{ stopped: Array<{ id: string; briefTitle: string }>; message: string }>)
-    | null = null;
   private readonly turnDispatchedTicketIds = new Set<string>();
   private turnInspectTicketsCount = 0;
   private turnWebToolCallCount = 0;
@@ -190,121 +178,12 @@ export class PersonaRuntime implements IPersonaRuntime {
     this.turnWebToolCallCount = 0;
     this.turnConsecutiveWebFailures = 0;
   }
-  private delegateHandler:
-    | ((input: {
-        canonicalUserId: string;
-        originChannel: InboundBatch["originChannel"];
-        hint: string;
-        urgency?: "normal" | "high";
-        deliverFiles?: boolean;
-      }) => { ticketId: string; status: string })
-    | null = null;
-  private imageGenHandler:
-    | ((input: {
-        canonicalUserId: string;
-        originChannel: InboundBatch["originChannel"];
-        prompt: string;
-        model?: string;
-        size?: string;
-        quality?: string;
-        n?: number;
-        filename?: string;
-        referenceImagePaths?: string[];
-        deliverFiles?: boolean;
-      }) => { ticketId: string; status: string })
-    | null = null;
-  private sendFileHandler:
-    | ((input: {
-        channel: InboundBatch["originChannel"];
-        strictChannel?: boolean;
-        path: string;
-        caption?: string;
-      }) => Promise<{ ok: boolean; message: string }>)
-    | null = null;
-  private sendMessageHandler:
-    | ((input: {
-        canonicalUserId: string;
-        channel: InboundBatch["originChannel"];
-        text?: string;
-        filePath?: string;
-        caption?: string;
-      }) => Promise<{ ok: boolean; message: string }>)
-    | null = null;
-  private sensitiveFileConfirmHandler:
-    | ((input: {
-        canonicalUserId: string;
-        channel: InboundBatch["originChannel"];
-        strictChannel?: boolean;
-        path: string;
-        caption?: string;
-        text?: string;
-      }) => Promise<{ ok: boolean; ticketId?: string; message: string }>)
-    | null = null;
-  private selfConfigConfirmHandler:
-    | ((input: {
-        canonicalUserId: string;
-        channel: InboundBatch["originChannel"];
-        action: SelfConfigInput;
-        summaryTitle: string;
-        promptText: string;
-      }) => Promise<{ ok: boolean; ticketId: string; message: string }>)
-    | null = null;
+
   private activePhotoSender: SendPhotoToUserFn | null = null;
-  private renderMarkdownImageHandler:
-    | ((markdown: string, options?: { theme?: "light" | "dark" }) => Promise<Buffer>)
-    | null = null;
-  private botProfileHandler:
-    | ((input: {
-        platform: "tg" | "qq";
-        action: "inspect" | "update" | "remove_avatar";
-        name?: string;
-        description?: string;
-        shortDescription?: string;
-        avatarPath?: string;
-      }) => Promise<{ ok: boolean; message: string; details?: Record<string, unknown> }>)
-    | null = null;
-  private stickerHandlers: {
-    onSearch: (input: { canonicalUserId: string; query: string; emotion?: string; limit?: number }) => Promise<string>;
-    onSend: (input: { canonicalUserId: string; stickerId: string; channel: InboundBatch["originChannel"]; strictChannel: boolean }) => Promise<{ ok: boolean; message: string }>;
-    onSave: (input: { canonicalUserId: string; path?: string; packUrl?: string; note?: string; source?: "user_send" | "auto_save" }) => Promise<{ ok: boolean; message: string }>;
-    onCollect: (input: { canonicalUserId: string; action: "start" | "stop" | "status" }) => Promise<{ ok: boolean; message: string }>;
-  } | null = null;
-  private notebookHandlers: {
-    onSave: (input: {
-      canonicalUserId: string;
-      summary: string;
-      reason: string;
-      title?: string;
-      content?: string;
-      imagePath?: string;
-      tags?: string[];
-    }) => Promise<{ ok: boolean; message: string; entryId?: string }>;
-    onSearch: (input: {
-      canonicalUserId: string;
-      query?: string;
-      kind?: "all" | "text" | "image" | "mixed";
-      limit?: number;
-    }) => Promise<string>;
-    onRead: (input: {
-      canonicalUserId: string;
-      entryId: string;
-    }) => Promise<{ ok: boolean; text: string; imagePath?: string | null }>;
-    onManage: (input: {
-      canonicalUserId: string;
-      action: "update" | "delete";
-      entryId: string;
-      title?: string;
-      summary?: string;
-      reason?: string;
-      content?: string;
-      tags?: string[];
-      imagePath?: string;
-      removeImage?: boolean;
-    }) => Promise<{ ok: boolean; message: string }>;
-  } | null = null;
   private activeTurnOriginChannel: InboundBatch["originChannel"] = "tg";
   private readonly getHatoConfig: () => HatoConfig;
   private readonly getMemoryStore: () => MemoryStore | null;
+  private readonly toolHost: PersonaToolHost;
 
   constructor(
     hatoConfigOrGetter: HatoConfig | (() => HatoConfig),
@@ -315,9 +194,11 @@ export class PersonaRuntime implements IPersonaRuntime {
     memoryStoreOrGetter: MemoryStore | null | (() => MemoryStore | null) = null,
     private readonly hatoConfigPath = "config/hato.toml",
     private readonly mcpPool: McpClientPool | null = null,
+    toolHost: Partial<PersonaToolHost> = {},
   ) {
     this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
     this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
+    this.toolHost = createEmptyPersonaToolHost(toolHost);
     this.googleExplicitCache = new GoogleExplicitCacheManager({
       proxyRouter: this.proxyRouter,
     });
@@ -325,7 +206,6 @@ export class PersonaRuntime implements IPersonaRuntime {
     const resolved = this.modelRegistry.resolveSlot("persona");
     const canonicalUserId = this.hatoConfig.owner.canonical_user_id;
     this.allTools = this.buildToolSet();
-    this.toolIndexText = "";
     const tools = this.allTools;
 
     const initialHistory = hydrateTranscriptFromDb(this.repo, canonicalUserId);
@@ -339,7 +219,7 @@ export class PersonaRuntime implements IPersonaRuntime {
           this.basePersonaPrompt,
           this.repo,
           this.personalSkillsIndexText,
-          this.toolIndexText,
+          "",
           this.getBubbleOptions(),
         ),
         model: resolved.model,
@@ -483,35 +363,6 @@ export class PersonaRuntime implements IPersonaRuntime {
     }
   }
 
-  setReloadHandler(handler: (() => Promise<void>) | null): void {
-    this.reloadHandler = handler;
-  }
-
-  attachToolHost(host: Partial<PersonaToolHost>): void {
-    if ("reload" in host) this.reloadHandler = host.reload ?? null;
-    if ("setModelSlotThinking" in host) {
-      this.setModelSlotThinkingHandler = host.setModelSlotThinking ?? null;
-    }
-    if ("delegate" in host) this.delegateHandler = host.delegate ?? null;
-    if ("imageGen" in host) this.imageGenHandler = host.imageGen ?? null;
-    if ("sendFile" in host) this.sendFileHandler = host.sendFile ?? null;
-    if ("renderMarkdownImage" in host) this.renderMarkdownImageHandler = host.renderMarkdownImage ?? null;
-    if ("sendMessage" in host) this.sendMessageHandler = host.sendMessage ?? null;
-    if ("sensitiveFileConfirm" in host) this.sensitiveFileConfirmHandler = host.sensitiveFileConfirm ?? null;
-    if ("selfConfigConfirm" in host) this.selfConfigConfirmHandler = host.selfConfigConfirm ?? null;
-    if ("stopTickets" in host) this.stopTicketsHandler = host.stopTickets ?? null;
-    if ("stickers" in host) this.stickerHandlers = host.stickers ?? null;
-    if ("notebook" in host) this.notebookHandlers = host.notebook ?? null;
-    if ("botProfile" in host) this.botProfileHandler = host.botProfile ?? null;
-
-    if (!this.activeTurn) {
-      this.syncTools();
-      if ("delegate" in host || "imageGen" in host) {
-        this.refreshTranscriptFromDb();
-      }
-    }
-  }
-
   getActiveTurnOriginChannel(): InboundBatch["originChannel"] {
     return this.activeTurnOriginChannel;
   }
@@ -522,218 +373,11 @@ export class PersonaRuntime implements IPersonaRuntime {
     return true;
   }
 
-  setDelegateHandler(
-    handler:
-      | ((input: {
-          canonicalUserId: string;
-          originChannel: InboundBatch["originChannel"];
-          hint: string;
-          urgency?: "normal" | "high";
-          deliverFiles?: boolean;
-        }) => { ticketId: string; status: string })
-      | null,
-  ): void {
-    this.delegateHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-      this.refreshTranscriptFromDb();
-    }
-  }
-
-  setImageGenHandler(
-    handler:
-      | ((input: {
-          canonicalUserId: string;
-          originChannel: InboundBatch["originChannel"];
-          prompt: string;
-          model?: string;
-          size?: string;
-          quality?: string;
-          n?: number;
-          filename?: string;
-          referenceImagePaths?: string[];
-          deliverFiles?: boolean;
-        }) => { ticketId: string; status: string })
-      | null,
-  ): void {
-    this.imageGenHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-      this.refreshTranscriptFromDb();
-    }
-  }
-
-  setSendFileHandler(
-    handler:
-      | ((input: {
-          channel: InboundBatch["originChannel"];
-          strictChannel?: boolean;
-          path: string;
-          caption?: string;
-        }) => Promise<{ ok: boolean; message: string }>)
-      | null,
-  ): void {
-    this.sendFileHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setRenderMarkdownImageHandler(
-    handler:
-      | ((markdown: string, options?: { theme?: "light" | "dark" }) => Promise<Buffer>)
-      | null,
-  ): void {
-    this.renderMarkdownImageHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setSendMessageHandler(
-    handler:
-      | ((input: {
-          canonicalUserId: string;
-          channel: InboundBatch["originChannel"];
-          text?: string;
-          filePath?: string;
-          caption?: string;
-        }) => Promise<{ ok: boolean; message: string }>)
-      | null,
-  ): void {
-    this.sendMessageHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setSensitiveFileConfirmHandler(
-    handler:
-      | ((input: {
-          canonicalUserId: string;
-          channel: InboundBatch["originChannel"];
-          strictChannel?: boolean;
-          path: string;
-          caption?: string;
-          text?: string;
-        }) => Promise<{ ok: boolean; ticketId?: string; message: string }>)
-      | null,
-  ): void {
-    this.sensitiveFileConfirmHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setSelfConfigConfirmHandler(
-    handler:
-      | ((input: {
-          canonicalUserId: string;
-          channel: InboundBatch["originChannel"];
-          action: SelfConfigInput;
-          summaryTitle: string;
-          promptText: string;
-        }) => Promise<{ ok: boolean; ticketId: string; message: string }>)
-      | null,
-  ): void {
-    this.selfConfigConfirmHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setStopTicketsHandler(
-    handler:
-      | ((
-          canonicalUserId: string,
-          ticketId?: string,
-        ) => Promise<{ stopped: Array<{ id: string; briefTitle: string }>; message: string }>)
-      | null,
-  ): void {
-    this.stopTicketsHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setStickerHandlers(
-    handlers: {
-      onSearch: (input: { canonicalUserId: string; query: string; emotion?: string; limit?: number }) => Promise<string>;
-      onSend: (input: { canonicalUserId: string; stickerId: string; channel: InboundBatch["originChannel"]; strictChannel: boolean }) => Promise<{ ok: boolean; message: string }>;
-      onSave: (input: { canonicalUserId: string; path?: string; packUrl?: string; note?: string; source?: "user_send" | "auto_save" }) => Promise<{ ok: boolean; message: string }>;
-      onCollect: (input: { canonicalUserId: string; action: "start" | "stop" | "status" }) => Promise<{ ok: boolean; message: string }>;
-    } | null,
-  ): void {
-    this.stickerHandlers = handlers;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setNotebookHandlers(
-    handlers: {
-      onSave: (input: {
-        canonicalUserId: string;
-        summary: string;
-        reason: string;
-        title?: string;
-        content?: string;
-        imagePath?: string;
-        tags?: string[];
-      }) => Promise<{ ok: boolean; message: string; entryId?: string }>;
-      onSearch: (input: {
-        canonicalUserId: string;
-        query?: string;
-        kind?: "all" | "text" | "image" | "mixed";
-        limit?: number;
-      }) => Promise<string>;
-      onRead: (input: {
-        canonicalUserId: string;
-        entryId: string;
-      }) => Promise<{ ok: boolean; text: string; imagePath?: string | null }>;
-      onManage: (input: {
-        canonicalUserId: string;
-        action: "update" | "delete";
-        entryId: string;
-        title?: string;
-        summary?: string;
-        reason?: string;
-        content?: string;
-        tags?: string[];
-        imagePath?: string;
-        removeImage?: boolean;
-      }) => Promise<{ ok: boolean; message: string }>;
-    } | null,
-  ): void {
-    this.notebookHandlers = handlers;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
-  setBotProfileHandler(
-    handler:
-      | ((input: {
-          platform: "tg" | "qq";
-          action: "inspect" | "update" | "remove_avatar";
-          name?: string;
-          description?: string;
-          shortDescription?: string;
-          avatarPath?: string;
-        }) => Promise<{ ok: boolean; message: string; details?: Record<string, unknown> }>)
-      | null,
-  ): void {
-    this.botProfileHandler = handler;
-    if (!this.activeTurn) {
-      this.syncTools();
-    }
-  }
-
   setLiveTraceTracker(tracker: LiveTraceTracker | null): void {
     this.liveTraceTracker = tracker;
   }
 
-  syncThinkingLevelFromRegistry(): void {
+  private syncThinkingLevelFromRegistry(): void {
     this.agent.state.thinkingLevel = this.modelRegistry.resolveSlotThinkingLevel("persona");
   }
 
@@ -747,12 +391,7 @@ export class PersonaRuntime implements IPersonaRuntime {
 
   syncTools(): void {
     this.allTools = this.buildToolSet();
-    this.toolIndexText = "";
     this.agent.state.tools = this.allTools;
-  }
-
-  getToolIndexText(): string {
-    return this.toolIndexText;
   }
 
   getPersonalSkills(): readonly SkillEntry[] {
@@ -785,7 +424,7 @@ export class PersonaRuntime implements IPersonaRuntime {
       this.basePersonaPrompt,
       this.repo,
       this.personalSkillsIndexText,
-      this.toolIndexText,
+      "",
       this.getBubbleOptions(),
     );
     const leadingSystem = createInitialSystemMessage(
@@ -877,21 +516,7 @@ export class PersonaRuntime implements IPersonaRuntime {
       getEffectiveTimezone: (uid) => this.getEffectiveTimezone(uid),
       getActiveTurnOriginChannel: () => this.activeTurnOriginChannel,
       getActivePhotoSender: () => this.activePhotoSender,
-      getToolHost: () => ({
-        delegate: this.delegateHandler,
-        imageGen: this.imageGenHandler,
-        stopTickets: this.stopTicketsHandler,
-        sensitiveFileConfirm: this.sensitiveFileConfirmHandler,
-        selfConfigConfirm: this.selfConfigConfirmHandler,
-        stickers: this.stickerHandlers,
-        notebook: this.notebookHandlers,
-        sendFile: this.sendFileHandler,
-        sendMessage: this.sendMessageHandler,
-        botProfile: this.botProfileHandler,
-        reload: this.reloadHandler,
-        setModelSlotThinking: this.setModelSlotThinkingHandler,
-        renderMarkdownImage: this.renderMarkdownImageHandler,
-      }),
+      getToolHost: () => this.toolHost,
       turnGuards: {
         getWebToolCallCount: () => this.turnWebToolCallCount,
         incrementWebToolCallCount: () => {
@@ -1242,7 +867,7 @@ export class PersonaRuntime implements IPersonaRuntime {
         this.basePersonaPrompt,
         this.repo,
         this.personalSkillsIndexText,
-        this.toolIndexText,
+        "",
         this.getBubbleOptions(),
       );
       const refreshedLeading = createInitialSystemMessage(
@@ -2076,7 +1701,7 @@ export class PersonaRuntime implements IPersonaRuntime {
           this.basePersonaPrompt,
           this.repo,
           this.personalSkillsIndexText,
-          this.toolIndexText,
+          "",
           this.getBubbleOptions(),
         ),
         this.agent.state.tools.map(toToolDeclaration),

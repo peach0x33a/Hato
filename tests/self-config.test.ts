@@ -132,7 +132,16 @@ name = "m"
     const repo = new HatoRepository(dbHandle.db);
     const registry = new ModelRegistry(modelsTomlPath, { extraProviders: [faux.provider] });
     const proxyRouter = new ScopedProxyRouter([]);
-    const runtime = new PersonaRuntime(
+    let runtime!: PersonaRuntime;
+    let confirmService: ConfirmationService | null = null;
+    let reloadCount = 0;
+    const reloadHandler = async () => {
+      reloadCount++;
+      activeConfig = loadHatoConfig(hatoTomlPath);
+      runtime.onConfigReloaded();
+    };
+
+    runtime = new PersonaRuntime(
       () => activeConfig,
       registry,
       proxyRouter,
@@ -140,15 +149,25 @@ name = "m"
       undefined,
       null,
       hatoTomlPath,
+      null,
+      {
+        reload: reloadHandler,
+        selfConfigConfirm: (input) =>
+          confirmService!.requestConfirm({
+            canonicalUserId: input.canonicalUserId,
+            channel: input.channel,
+            kind: "self_config",
+            briefTitle: input.summaryTitle,
+            progressNote: "等待主人确认修改设置",
+            promptText: input.promptText,
+            payload: {
+              kind: "self_config",
+              action: input.action,
+              summaryTitle: input.summaryTitle,
+            },
+          }),
+      },
     );
-
-    let reloadCount = 0;
-    const reloadHandler = async () => {
-      reloadCount++;
-      activeConfig = loadHatoConfig(hatoTomlPath);
-      runtime.onConfigReloaded();
-    };
-    runtime.setReloadHandler(reloadHandler);
 
     const deps = {
       hatoConfigPath: hatoTomlPath,
@@ -250,28 +269,13 @@ name = "m"
     bus.on("ticket_confirm_required", (ev) => {
       confirmEvents.push(ev.ticketId);
     });
-    const confirmService = new ConfirmationService({ repo, bus });
+    confirmService = new ConfirmationService({ repo, bus });
     confirmService.registerHandler<{ action: Parameters<typeof runSelfConfigAction>[1] }>(
       "self_config",
       async (_canonicalUserId, payload) => {
         const out = await runSelfConfigAction(deps, payload.action);
         return { ok: out.ok, message: out.summary };
       },
-    );
-    runtime.setSelfConfigConfirmHandler((input) =>
-      confirmService.requestConfirm({
-        canonicalUserId: input.canonicalUserId,
-        channel: input.channel,
-        kind: "self_config",
-        briefTitle: input.summaryTitle,
-        progressNote: "等待主人确认修改设置",
-        promptText: input.promptText,
-        payload: {
-          kind: "self_config",
-          action: input.action,
-          summaryTitle: input.summaryTitle,
-        },
-      }),
     );
 
     faux.setResponses([

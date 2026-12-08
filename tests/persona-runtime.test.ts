@@ -1151,12 +1151,22 @@ hindsight_llm = "faux-provider/faux-persona-1"
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
-    const runtime = new PersonaRuntime(hatoConfig, modelRegistry, proxyRouter, repo);
-
-    runtime.setSendFileHandler(async ({ channel, path }) => ({
-      ok: true,
-      message: `已发送文件到 ${channel.toUpperCase()}: ${path}`,
-    }));
+    const runtime = new PersonaRuntime(
+      hatoConfig,
+      modelRegistry,
+      proxyRouter,
+      repo,
+      undefined,
+      null,
+      "config/hato.toml",
+      null,
+      {
+        sendFile: async ({ channel, path }) => ({
+          ok: true,
+          message: `已发送文件到 ${channel.toUpperCase()}: ${path}`,
+        }),
+      },
+    );
 
     let nextTurnSawSentFileEvent = false;
     faux.setResponses([
@@ -1249,10 +1259,20 @@ hindsight_llm = "faux-provider/faux-persona-1"
       extraProviders: [faux.provider],
     });
     const proxyRouter = new ScopedProxyRouter([]);
-    const runtime = new PersonaRuntime(hatoConfig, modelRegistry, proxyRouter, repo);
-
-    runtime.setDelegateHandler(() => ({ ticketId: "t_delegate_1", status: "routing" }));
-    runtime.setImageGenHandler(() => ({ ticketId: "t_imggen_1", status: "running" }));
+    const runtime = new PersonaRuntime(
+      hatoConfig,
+      modelRegistry,
+      proxyRouter,
+      repo,
+      undefined,
+      null,
+      "config/hato.toml",
+      null,
+      {
+        delegate: () => ({ ticketId: "t_delegate_1", status: "routing" }),
+        imageGen: () => ({ ticketId: "t_imggen_1", status: "running" }),
+      },
+    );
 
     let sawPriorDelegateToolCall = false;
     let sawDelegateReceiptAfterRefresh = false;

@@ -31,15 +31,26 @@ test("Persona limits ticket queries per turn and blocks polling a newly delegate
     writeFileSync(modelPath, '[slots]\npersona="test/mock"\nrouter="test/mock"\nworker="test/mock"\ncurator="test/mock"\n[providers]\n');
     const repo = new HatoRepository(db.db);
     const registry = new ModelRegistry(modelPath, { extraProviders: [faux.provider] });
-    const runtime = new PersonaRuntime(config, registry, new ScopedProxyRouter([]), repo);
     const createTicket = (id: string, title: string) => repo.createTicket({
       id, canonicalUserId: "owner", status: "routing", backend: "builtin-pi", briefTitle: title, originChannel: "tg",
     });
     createTicket("t_old", "existing ticket marker");
-    runtime.setDelegateHandler(() => {
-      createTicket("t_new", "new ticket marker");
-      return { ticketId: "t_new", status: "routing" };
-    });
+    const runtime = new PersonaRuntime(
+      config,
+      registry,
+      new ScopedProxyRouter([]),
+      repo,
+      undefined,
+      null,
+      "config/hato.toml",
+      null,
+      {
+        delegate: () => {
+          createTicket("t_new", "new ticket marker");
+          return { ticketId: "t_new", status: "routing" };
+        },
+      },
+    );
     const turn = (id: string) => runtime.handleUserBatch({
       canonicalUserId: "owner", originChannel: "tg", originPlatformUserId: "123",
       platformMsgIds: [id], latestPlatformMsgId: id, combinedText: id, attachments: [],

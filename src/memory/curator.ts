@@ -2,9 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import {
-  resolveHindsightConfig,
   resolveMemoryCuratorConfig,
-  resolveMemoryEchoConfig,
   toConfigGetter,
   type HatoConfig,
   type ResolvedMemoryCuratorConfig,
@@ -21,11 +19,18 @@ import type {
 } from "../db/repo.js";
 import { buildFailedTraceSteps, computeTurnMetrics, extractTraceSteps, formatLlmTelemetryLog } from "../stats/metrics.js";
 import { stripErrorInterruptionNotices } from "../persona/interruption.js";
-import { formatLocalDateTime, parseLocalDateTimeToEpochMs } from "../time/clock.js";
+import { formatLocalDateTime } from "../time/clock.js";
 import { logInfo, logWarn, summarizeError } from "../utils/logger.js";
-import { HindsightStore } from "./hindsight.js";
-import { MemoryEchoStore } from "./memoryecho.js";
+import { MemoryStoreFactory } from "./factory.js";
+import {
+  isBackgroundTicketOpenLoop,
+  normalizeOpenLoopList,
+  persistExtractedOpenLoops,
+  type CuratorOpenLoopItem,
+} from "./open-loop-extractor.js";
 import { normalizeMemoryEndpointKey, type MemoryStore } from "./store.js";
+
+export { isBackgroundTicketOpenLoop, type CuratorOpenLoopItem } from "./open-loop-extractor.js";
 
 const DEFAULT_CURATOR_PROMPT = `You are Hato's neutral, asynchronous Memory Curator. Objectively extract facts worth retaining long-term from timestamped conversation logs and route them strictly into two isolated banks: persona (personal life, preferences, events) and tech (tech stack, environment, engineering habits), plus optional upcoming proactive care follow-ups (open_loops).
 Rules:
@@ -38,105 +43,6 @@ Rules:
 export interface CuratorFactItem {
   fact: string;
   occurredAt?: string;
-}
-
-export interface CuratorOpenLoopItem {
-  content: string;
-  dueAt?: string;
-}
-
-const ACTIVE_TICKET_STATUSES = new Set(["pending", "running", "needs_input", "needs_confirm"]);
-const TICKET_REF_RE = /\bt_[a-f0-9]{6,}\b/i;
-const WORKER_PROGRESS_OPEN_LOOP_RE =
-  /(后台工单|工单进展|工单状态|worker\s*任务|子代理任务|压缩包处理|附件处理进度|needs_input|needs_confirm)/i;
-const TASK_PROGRESS_VERB_RE =
-  /(处理|完成|结果|进度|文件|压缩包|修复|修改|排查|编译|测试|调研|分析|转换|执行)/i;
-const GENERIC_LOOP_TOKENS = new Set([
-  "the",
-  "for",
-  "with",
-  "from",
-  "into",
-  "and",
-  "file",
-  "task",
-  "check",
-  "跟进",
-  "检查",
-  "查看",
-  "提醒",
-  "确认",
-  "用户",
-  "情况",
-  "一下",
-  "问题",
-]);
-
-function extractTicketTitleTokens(title: string): string[] {
-  const lower = title.toLowerCase();
-  const tokens = new Set<string>();
-  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{2,}/g)) {
-    const tok = m[0];
-    if (!GENERIC_LOOP_TOKENS.has(tok)) {
-      tokens.add(tok);
-    }
-  }
-  for (const m of title.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
-    const span = m[0];
-    for (let i = 0; i <= span.length - 2; i++) {
-      const bigram = span.slice(i, i + 2);
-      if (!GENERIC_LOOP_TOKENS.has(bigram)) {
-        tokens.add(bigram);
-      }
-    }
-  }
-  return [...tokens];
-}
-
-/**
- * Filter out background worker tickets / ongoing task follow-ups accidentally extracted
- * as personal proactive-care `open_loops`.
- */
-export function isBackgroundTicketOpenLoop(
-  content: string,
-  recentTickets: ReadonlyArray<{
-    id?: string;
-    ticketId?: string;
-    briefTitle: string;
-    status: string;
-    createdAt: number;
-    updatedAt?: number;
-  }>,
-  nowMs = Date.now(),
-): boolean {
-  const trimmed = content.trim();
-  if (!trimmed) return true;
-  if (TICKET_REF_RE.test(trimmed)) return true;
-
-  const recentCutoffMs = nowMs - 6 * 3600 * 1000;
-  const candidateTickets = recentTickets.filter(
-    (t) =>
-      ACTIVE_TICKET_STATUSES.has(t.status) ||
-      (t.updatedAt ?? t.createdAt) >= recentCutoffMs,
-  );
-  if (candidateTickets.length === 0) return false;
-  if (WORKER_PROGRESS_OPEN_LOOP_RE.test(trimmed)) return true;
-
-  const lowerContent = trimmed.toLowerCase();
-  for (const ticket of candidateTickets) {
-    const tokens = extractTicketTitleTokens(ticket.briefTitle);
-    const matched = tokens.filter((tok) => lowerContent.includes(tok));
-    const hasSpecificIdentifierMatch = matched.some(
-      (tok) => /[._-]/.test(tok) || (/^[a-z0-9]+$/.test(tok) && tok.length >= 6),
-    );
-    if (hasSpecificIdentifierMatch && (matched.length >= 2 || TASK_PROGRESS_VERB_RE.test(trimmed))) {
-      return true;
-    }
-    if (matched.length >= 2 && TASK_PROGRESS_VERB_RE.test(trimmed)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export interface CuratorExtractionOutput {
@@ -182,9 +88,7 @@ export class MemoryCurator {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly userLocks = new Map<string, Promise<unknown>>();
   private readonly inflightTasks = new Set<Promise<unknown>>();
-  private readonly providerStores = new Map<string, MemoryStore>();
-  private readonly fallbackStores = new Map<string, MemoryStore>();
-  private readonly closedStores = new Set<MemoryStore>();
+  private readonly storeFactory: MemoryStoreFactory;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
   private readonly disposeController = new AbortController();
@@ -199,10 +103,19 @@ export class MemoryCurator {
     private readonly repo: HatoRepository,
     memoryStoreOrGetter: MemoryStore | null | (() => MemoryStore | null),
     providerStores?: readonly MemoryStore[],
+    storeFactory?: MemoryStoreFactory,
   ) {
     this.getHatoConfig = toConfigGetter(hatoConfigOrGetter);
     this.getMemoryStore = toConfigGetter(memoryStoreOrGetter);
-    if (providerStores) {
+    this.storeFactory =
+      storeFactory ??
+      new MemoryStoreFactory({
+        getConfig: this.getHatoConfig,
+        proxyRouter: this.proxyRouter,
+        repo: this.repo,
+        initialStores: providerStores,
+      });
+    if (storeFactory && providerStores) {
       for (const store of providerStores) {
         this.registerProviderStore(store);
       }
@@ -222,16 +135,8 @@ export class MemoryCurator {
     return this.getMemoryStore();
   }
 
-  private storeRegistrationKey(provider: string, endpointKey?: string | null): string {
-    const normalizedEndpoint = normalizeMemoryEndpointKey(endpointKey) ?? "";
-    return `${provider.trim()}\0${normalizedEndpoint}`;
-  }
-
   registerProviderStore(store: MemoryStore): void {
-    this.providerStores.set(
-      this.storeRegistrationKey(store.providerName, store.endpointKey),
-      store,
-    );
+    this.storeFactory.registerStore(store);
   }
 
   onConfigReloaded(): void {
@@ -240,154 +145,6 @@ export class MemoryCurator {
       this.registerProviderStore(activeStore);
     }
     this.reloadPrompt();
-  }
-
-  private isStoreUsable(store: MemoryStore, provider: string): boolean {
-    if (store.providerName !== provider) return false;
-    if (store instanceof MemoryEchoStore && this.hatoConfig.memory.memoryecho?.enabled === false) {
-      return false;
-    }
-    return store.isConfigured();
-  }
-
-  private resolveStoreForTarget(
-    provider: string,
-    expectedEndpointKey?: string | null,
-  ): MemoryStore | null {
-    const normalized = provider.trim();
-    if (!normalized || normalized === "none") return null;
-
-    const expectedKey = normalizeMemoryEndpointKey(expectedEndpointKey);
-
-    if (expectedKey) {
-      if (
-        this.memoryStore &&
-        normalizeMemoryEndpointKey(this.memoryStore.endpointKey) === expectedKey &&
-        this.isStoreUsable(this.memoryStore, normalized)
-      ) {
-        return this.memoryStore;
-      }
-
-      const exact = this.providerStores.get(this.storeRegistrationKey(normalized, expectedKey));
-      if (
-        exact &&
-        normalizeMemoryEndpointKey(exact.endpointKey) === expectedKey &&
-        this.isStoreUsable(exact, normalized)
-      ) {
-        return exact;
-      }
-
-      for (const store of this.providerStores.values()) {
-        if (
-          normalizeMemoryEndpointKey(store.endpointKey) === expectedKey &&
-          this.isStoreUsable(store, normalized)
-        ) {
-          return store;
-        }
-      }
-
-      if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
-        const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
-        if (normalizeMemoryEndpointKey(meCfg.baseUrl) === expectedKey) {
-          const cacheKey = this.storeRegistrationKey(normalized, expectedKey);
-          const cached = this.fallbackStores.get(cacheKey);
-          if (cached && this.isStoreUsable(cached, normalized)) {
-            if (this.disposed) return null;
-            return cached;
-          }
-          const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
-          if (fallback.isConfigured()) {
-            if (this.disposed) {
-              fallback.close();
-              return null;
-            }
-            this.fallbackStores.set(cacheKey, fallback);
-            return fallback;
-          }
-          return null;
-        }
-      }
-
-      if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
-        const hsCfg = resolveHindsightConfig(this.hatoConfig);
-        if (normalizeMemoryEndpointKey(hsCfg.baseUrl) === expectedKey) {
-          const cacheKey = this.storeRegistrationKey(normalized, expectedKey);
-          const cached = this.fallbackStores.get(cacheKey);
-          if (cached && this.isStoreUsable(cached, normalized)) {
-            if (this.disposed) return null;
-            return cached;
-          }
-          const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
-          if (fallback.isConfigured()) {
-            if (this.disposed) {
-              return null;
-            }
-            this.fallbackStores.set(cacheKey, fallback);
-            return fallback;
-          }
-          return null;
-        }
-      }
-
-      return null;
-    }
-
-    if (this.memoryStore && this.isStoreUsable(this.memoryStore, normalized)) {
-      return this.memoryStore;
-    }
-
-    for (const store of this.providerStores.values()) {
-      if (this.isStoreUsable(store, normalized)) {
-        return store;
-      }
-    }
-
-    if (normalized === "memoryecho" && this.hatoConfig.memory.memoryecho?.enabled !== false) {
-      const meCfg = resolveMemoryEchoConfig(this.hatoConfig);
-      const cacheKey = this.storeRegistrationKey(
-        normalized,
-        normalizeMemoryEndpointKey(meCfg.baseUrl),
-      );
-      const cached = this.fallbackStores.get(cacheKey);
-      if (cached && this.isStoreUsable(cached, normalized)) {
-        if (this.disposed) return null;
-        return cached;
-      }
-      const fallback = new MemoryEchoStore({ ...meCfg, enabled: true }, this.proxyRouter, this.repo);
-      if (fallback.isConfigured()) {
-        if (this.disposed) {
-          fallback.close();
-          return null;
-        }
-        this.fallbackStores.set(cacheKey, fallback);
-        return fallback;
-      }
-      return null;
-    }
-
-    if (normalized === "hindsight" && Boolean(this.hatoConfig.memory.hindsight?.base_url?.trim())) {
-      const hsCfg = resolveHindsightConfig(this.hatoConfig);
-      const cacheKey = this.storeRegistrationKey(
-        normalized,
-        normalizeMemoryEndpointKey(hsCfg.baseUrl),
-      );
-      const cached = this.fallbackStores.get(cacheKey);
-      if (cached && this.isStoreUsable(cached, normalized)) {
-        if (this.disposed) return null;
-        return cached;
-      }
-      const fallback = new HindsightStore({ ...hsCfg, enabled: true }, this.proxyRouter, this.repo);
-      if (fallback.isConfigured()) {
-        if (this.disposed) {
-          return null;
-        }
-        this.fallbackStores.set(cacheKey, fallback);
-        return fallback;
-      }
-      return null;
-    }
-
-    return null;
   }
 
   /**
@@ -410,7 +167,11 @@ export class MemoryCurator {
     const hasExternalId = Boolean(params.externalMemoryId?.trim());
 
     if (expectedKey) {
-      const store = this.resolveStoreForTarget(normalizedProvider, expectedKey);
+      const store = this.storeFactory.resolveStoreForTarget(
+        normalizedProvider,
+        expectedKey,
+        this.memoryStore,
+      );
       if (!store || !store.isConfigured()) {
         return { status: "unavailable" };
       }
@@ -421,7 +182,11 @@ export class MemoryCurator {
       return { status: "matched", store, verifiedOriginalEndpoint: true };
     }
 
-    const candidate = this.resolveStoreForTarget(normalizedProvider, null);
+    const candidate = this.storeFactory.resolveStoreForTarget(
+      normalizedProvider,
+      null,
+      this.memoryStore,
+    );
     if (!candidate || !candidate.isConfigured()) {
       return { status: "unavailable" };
     }
@@ -849,18 +614,6 @@ export class MemoryCurator {
     return summary;
   }
 
-  private collectAllStores(): Set<MemoryStore> {
-    const stores = new Set<MemoryStore>();
-    if (this.memoryStore) stores.add(this.memoryStore);
-    for (const store of this.providerStores.values()) {
-      stores.add(store);
-    }
-    for (const store of this.fallbackStores.values()) {
-      stores.add(store);
-    }
-    return stores;
-  }
-
   dispose(): Promise<void> {
     if (this.disposePromise) {
       return this.disposePromise;
@@ -873,24 +626,10 @@ export class MemoryCurator {
       this.clearUserTimer(key);
     }
 
-    for (const store of this.collectAllStores()) {
-      try {
-        store.beginShutdown?.();
-      } catch {
-        // Ignore store beginShutdown errors on shutdown
-      }
-    }
+    this.storeFactory.beginShutdown(this.memoryStore);
 
     const closeAllStores = () => {
-      for (const store of this.collectAllStores()) {
-        if (this.closedStores.has(store)) continue;
-        this.closedStores.add(store);
-        try {
-          store.close?.();
-        } catch {
-          // Ignore store cleanup errors on shutdown
-        }
-      }
+      this.storeFactory.closeAll(this.memoryStore);
     };
 
     const snapshot = [...this.inflightTasks, ...this.userLocks.values()];
@@ -1061,33 +800,13 @@ export class MemoryCurator {
         break;
       }
 
-      if (extracted.openLoops && extracted.openLoops.length > 0) {
-        const tz = this.getEffectiveTimezone(canonicalUserId);
-        const recentTickets = this.repo.listTickets(canonicalUserId, 20);
-        const existingPending = new Set(
-          this.repo
-            .listOpenLoops(canonicalUserId, 50)
-            .filter((l) => l.status === "pending")
-            .map((l) => l.content.trim().toLowerCase()),
-        );
-        const staleCutoff = Date.now() - 12 * 3600 * 1000;
-        for (const loop of extracted.openLoops) {
-          if (!loop.dueAt) continue;
-          if (isBackgroundTicketOpenLoop(loop.content, recentTickets)) continue;
-          const dueMs = parseLocalDateTimeToEpochMs(loop.dueAt, tz, 9, 30);
-          if (dueMs === null || dueMs < staleCutoff) continue;
-          const key = loop.content.trim().toLowerCase();
-          if (!key || existingPending.has(key)) continue;
-          existingPending.add(key);
-          this.repo.createOpenLoop({
-            canonicalUserId,
-            content: loop.content,
-            dueAt: dueMs,
-            notifyChannel: "default",
-            sourceMsgId: lastMsg.id,
-          });
-        }
-      }
+      persistExtractedOpenLoops({
+        repo: this.repo,
+        canonicalUserId,
+        timezone: this.getEffectiveTimezone(canonicalUserId),
+        openLoops: extracted.openLoops,
+        sourceMsgId: lastMsg.id,
+      });
 
       this.repo.markRetainedUntil(canonicalUserId, lastMsg.id);
       summary.processedMessages += chunk.length;
@@ -1533,24 +1252,6 @@ export function parseCuratorExtractionJson(rawText: string): CuratorExtractionOu
     tech: normalizeFactList(parsed.tech),
     openLoops: normalizeOpenLoopList(parsed.open_loops),
   };
-}
-
-function normalizeOpenLoopList(raw: unknown): CuratorOpenLoopItem[] {
-  if (!Array.isArray(raw)) return [];
-  const out: CuratorOpenLoopItem[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as { content?: unknown; due_at?: unknown };
-    const content = typeof rec.content === "string" ? rec.content.trim() : "";
-    const dueAt = typeof rec.due_at === "string" ? rec.due_at.trim() : "";
-    if (!content || !dueAt) continue;
-    const key = content.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ content, dueAt });
-  }
-  return out;
 }
 
 function normalizeFactList(raw: unknown): CuratorFactItem[] {
