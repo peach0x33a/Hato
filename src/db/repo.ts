@@ -5,6 +5,7 @@ import type { HatoDb } from "./client.js";
 import { computeTurnMetrics, type TraceStepRecord } from "../stats/metrics.js";
 import {
   chatSessions,
+  configAuditLogs,
   jobRuns,
   memorySyncRecords,
   openLoops,
@@ -34,6 +35,21 @@ export interface ChatSessionRecord {
   endedAt: number;
   messageCount: number;
   traceCount: number;
+  createdAt: number;
+}
+
+export interface ConfigAuditLogRecord {
+  id: string;
+  canonicalUserId: string;
+  actor: string;
+  channel: string;
+  ticketId: string | null;
+  tier: number;
+  action: string;
+  summary: string;
+  diffJson: string;
+  backupPath: string | null;
+  status: string;
   createdAt: number;
 }
 
@@ -2678,6 +2694,48 @@ export class HatoRepository {
             : null,
       },
     };
+  }
+
+  insertConfigAuditLog(params: {
+    canonicalUserId: string;
+    actor: string;
+    channel: string;
+    ticketId?: string | null;
+    tier: 0 | 1 | 2;
+    action: string;
+    summary: string;
+    diffJson: string;
+    backupPath?: string | null;
+    status: "applied" | "rejected" | "failed";
+    createdAt?: number;
+  }): ConfigAuditLogRecord {
+    const record: ConfigAuditLogRecord = {
+      id: `cfg_${randomBytes(4).toString("hex")}`,
+      canonicalUserId: params.canonicalUserId,
+      actor: params.actor,
+      channel: params.channel,
+      ticketId: params.ticketId ?? null,
+      tier: params.tier,
+      action: params.action,
+      summary: params.summary,
+      diffJson: params.diffJson,
+      backupPath: params.backupPath ?? null,
+      status: params.status,
+      createdAt: params.createdAt ?? Date.now(),
+    };
+    this.db.insert(configAuditLogs).values(record).run();
+    return record;
+  }
+
+  listConfigAuditLogs(canonicalUserId: string, limit = 50): ConfigAuditLogRecord[] {
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+    return this.db
+      .select()
+      .from(configAuditLogs)
+      .where(eq(configAuditLogs.canonicalUserId, canonicalUserId))
+      .orderBy(desc(configAuditLogs.createdAt))
+      .limit(safeLimit)
+      .all();
   }
 }
 

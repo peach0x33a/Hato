@@ -32,11 +32,13 @@ import {
 } from "./microtools-core.js";
 import {
   isSilentSelfConfigAction,
+  preflightSelfConfigInput,
   runSelfConfigAction,
-  validateSelfConfigInput,
   type SelfConfigAction,
   type SelfConfigDeps,
+  type SelfConfigDiffEntry,
   type SelfConfigInput,
+  type SelfConfigTier,
 } from "./self-config.js";
 import { wrapExternalFetchText } from "./context.js";
 import { runWebFetch } from "./web-fetch.js";
@@ -431,6 +433,8 @@ export function createPersonaReadOnlyTools(params: {
     action: SelfConfigInput;
     summaryTitle: string;
     promptText: string;
+    tier?: SelfConfigTier;
+    diff?: SelfConfigDiffEntry[];
   }) => Promise<{
     ok: boolean;
     ticketId: string;
@@ -1027,7 +1031,7 @@ export function createPersonaReadOnlyTools(params: {
       name: "self_config",
       label: "Self Config",
       description:
-        "Safely inspect or update Hato runtime config (hato.toml allowlisted keys, read-only worker backends/CLI status, prompts.order, model slots, soul.md, blocks/*.md, and static relationship facts). Call when the user asks about or wants to change settings.",
+        "Safely inspect or update Hato runtime config. Supports Tier 0 (inspect, relationship facts), Tier 1 (allowlisted soft runtime config, model slots, thinking_level, soul.md, blocks/*.md), and Tier 2 controlled runtime options (worker.default_backend, worker.routing_mode, worker.external_cli.<backend>.{enabled,model,effort}, persona.agy.{model,effort}) with preflight probing and owner confirmation.",
       parameters: SelfConfigParams,
       async execute(_toolCallId, input) {
         let parsedPatch: Record<string, unknown> | undefined;
@@ -1090,7 +1094,7 @@ export function createPersonaReadOnlyTools(params: {
             };
           }
 
-          const validation = validateSelfConfigInput(scDeps, scInput);
+          const validation = await preflightSelfConfigInput(scDeps, scInput);
           if (!validation.ok) {
             return {
               content: [{ type: "text", text: validation.summary }],
@@ -1114,6 +1118,8 @@ export function createPersonaReadOnlyTools(params: {
             action: scInput,
             summaryTitle: validation.summaryTitle,
             promptText: validation.promptText,
+            tier: validation.tier,
+            diff: validation.diff,
           });
           return {
             content: [{ type: "text", text: confirmRes.message }],

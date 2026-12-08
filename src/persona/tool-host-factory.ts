@@ -92,21 +92,32 @@ export function createPersonaToolHost(deps: PersonaToolHostFactoryDeps): Persona
       });
     },
 
-    selfConfigConfirm: (input) =>
-      deps.confirmationService.requestConfirm({
+    selfConfigConfirm: (input) => {
+      const isTier2 = input.tier === 2;
+      return deps.confirmationService.requestConfirm({
         canonicalUserId: input.canonicalUserId,
         channel: input.channel,
         kind: "self_config",
         briefTitle: input.summaryTitle,
-        progressNote: "等待主人确认修改设置",
+        progressNote: isTier2
+          ? "等待主人确认高敏设置变更（Tier 2 · 5 分钟内有效）"
+          : "等待主人确认修改设置",
         promptText: input.promptText,
+        ttlMs: isTier2 ? 5 * 60 * 1000 : undefined,
+        requireExplicitTokenOnText: isTier2,
         payload: {
           kind: "self_config",
           action: input.action,
           summaryTitle: input.summaryTitle,
+          channel: input.channel,
+          tier: input.tier ?? 1,
+          ...(input.diff ? { diff: input.diff } : {}),
         },
-        returnMessage: `已发送设置修改确认请求：${input.summaryTitle.slice(0, 48)}，需主人点击确认按钮后才会生效。`,
-      }),
+        returnMessage: isTier2
+          ? `已发送高敏设置变更确认请求（Tier 2）：${input.summaryTitle.slice(0, 48)}，请在 5 分钟内确认（文本渠道需附带工单号与一次性确认码）。`
+          : `已发送设置修改确认请求：${input.summaryTitle.slice(0, 48)}，需主人点击确认按钮后才会生效。`,
+      });
+    },
 
     stickers: {
       onSearch: async ({ canonicalUserId, query, emotion, limit }) => {

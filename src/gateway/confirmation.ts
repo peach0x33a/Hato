@@ -7,7 +7,7 @@ import type { ChannelName } from "./types.js";
 export type ConfirmationHandler<TPayload = unknown> = (
   canonicalUserId: string,
   payload: TPayload,
-  context?: { signal: AbortSignal },
+  context?: { signal: AbortSignal; ticketId?: string },
 ) => Promise<{ ok: boolean; message: string }>;
 
 export interface RegisterHandlerOptions {
@@ -207,10 +207,16 @@ export class ConfirmationService {
     promptText: string;
     payload: TPayload;
     returnMessage?: string;
-  }): Promise<{ ok: boolean; ticketId: string; confirmToken: string; message: string }> {
+    ttlMs?: number;
+    requireExplicitTokenOnText?: boolean;
+  }): Promise<{ ok: boolean; ticketId: string; confirmToken: string; expiresAt?: number; message: string }> {
     const ticketId = `t_${randomBytes(4).toString("hex")}`;
     const confirmToken = randomBytes(4).toString("hex");
     const briefTitle = params.briefTitle.slice(0, 48);
+    const expiresAt =
+      typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) && params.ttlMs > 0
+        ? Date.now() + params.ttlMs
+        : undefined;
 
     this.deps.repo.createTicket({
       id: ticketId,
@@ -235,6 +241,8 @@ export class ConfirmationService {
         confirm_kind: params.kind,
         confirm_payload: params.payload,
         confirm_token: confirmToken,
+        ...(expiresAt !== undefined ? { confirm_expires_at: expiresAt } : {}),
+        ...(params.requireExplicitTokenOnText ? { require_text_token: true } : {}),
       }),
     });
 
@@ -251,6 +259,7 @@ export class ConfirmationService {
       ok: true,
       ticketId,
       confirmToken,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
       message:
         params.returnMessage ??
         `已发送确认请求 (${ticketId})：${briefTitle}，需主人显式确认后才会执行。`,
@@ -259,51 +268,89 @@ export class ConfirmationService {
 
   /**
    * Parse explicit text confirmation replies (primarily for QQ where inline keyboards are unavailable):
-   * e.g. `确认 t_abcd1234`, `取消 t_abcd1234`, or bare `确认`/`取消` when exactly one ticket awaits confirm.
+   * e.g. `确认 t_abcd1234`, `确认 t_abcd1234 deadbeef`, `确认 deadbeef`, `取消 t_abcd1234`,
+   * or bare `确认`/`取消` when exactly one ticket awaits confirm.
    */
   async tryHandleConfirmText(
     canonicalUserId: string,
     text: string,
   ): Promise<{ handled: boolean; reply?: string }> {
     const trimmed = text.trim();
-    const match = /^(确认|同意|批准|取消|拒绝)(?:\s+(t_[a-zA-Z0-9_-]+))?$/i.exec(trimmed);
-    if (!match) {
+    if (!trimmed) return { handled: false };
+    const parts = trimmed.split(/\s+/);
+    const verb = parts[0] ?? "";
+    if (!/^(确认|同意|批准|取消|拒绝)$/.test(verb) || parts.length > 3) {
       return { handled: false };
     }
-    const approved = ["确认", "同意", "批准"].includes(match[1]!);
-    const explicitId = match[2]?.trim();
+    const approved = ["确认", "同意", "批准"].includes(verb);
+    let explicitId: string | undefined;
+    let providedToken: string | undefined;
 
-    if (explicitId) {
-      const ticket = this.deps.repo.getTicket(explicitId);
-      if (!ticket || ticket.canonicalUserId !== canonicalUserId) {
-        return { handled: true, reply: `未找到待确认的工单 ${explicitId}。` };
+    if (parts.length === 2) {
+      if (/^t_[a-zA-Z0-9_-]+$/i.test(parts[1]!)) {
+        explicitId = parts[1];
+      } else if (/^[a-f0-9]{6,16}$/i.test(parts[1]!)) {
+        providedToken = parts[1]!.toLowerCase();
+      } else {
+        return { handled: false };
       }
-      if (ticket.status !== "awaiting_confirm") {
+    } else if (parts.length === 3) {
+      if (/^t_[a-zA-Z0-9_-]+$/i.test(parts[1]!) && /^[a-f0-9]{6,16}$/i.test(parts[2]!)) {
+        explicitId = parts[1];
+        providedToken = parts[2]!.toLowerCase();
+      } else {
+        return { handled: false };
+      }
+    }
+
+    const resolveTargetTicket = () => {
+      if (explicitId) {
+        const ticket = this.deps.repo.getTicket(explicitId);
+        if (!ticket || ticket.canonicalUserId !== canonicalUserId) {
+          return { kind: "reply" as const, reply: `未找到待确认的工单 ${explicitId}。` };
+        }
+        if (ticket.status !== "awaiting_confirm") {
+          return {
+            kind: "reply" as const,
+            reply: `工单 ${explicitId} 当前状态为 ${ticket.status}，无需确认。`,
+          };
+        }
+        return { kind: "ticket" as const, ticket };
+      }
+      const pending = this.deps.repo.listTicketsByStatus(
+        canonicalUserId,
+        "awaiting_confirm",
+        2,
+      );
+      if (pending.length === 0) {
+        return { kind: "none" as const };
+      }
+      if (pending.length > 1) {
         return {
-          handled: true,
-          reply: `工单 ${explicitId} 当前状态为 ${ticket.status}，无需确认。`,
+          kind: "reply" as const,
+          reply: `当前有多个待确认工单（${pending.map((t) => `${t.id}：${t.briefTitle}`).join("；")}），请携带工单号回复，例如：确认 ${pending[0]!.id}`,
         };
       }
-      const reply = await this.handleConfirmAction(explicitId, approved);
-      return { handled: true, reply };
-    }
+      return { kind: "ticket" as const, ticket: pending[0]! };
+    };
 
-    const pending = this.deps.repo.listTicketsByStatus(
-      canonicalUserId,
-      "awaiting_confirm",
-      2,
-    );
-    if (pending.length === 0) {
-      return { handled: false };
-    }
-    if (pending.length > 1) {
+    const resolved = resolveTargetTicket();
+    if (resolved.kind === "none") return { handled: false };
+    if (resolved.kind === "reply") return { handled: true, reply: resolved.reply };
+
+    const ticket = resolved.ticket;
+    const meta = parseConfirmMetaFromResultJson(ticket.resultJson);
+    if (approved && meta.requireTextToken && !providedToken) {
       return {
         handled: true,
-        reply: `当前有多个待确认工单（${pending.map((t) => `${t.id}：${t.briefTitle}`).join("；")}），请携带工单号回复，例如：确认 ${pending[0]!.id}`,
+        reply: `该操作属于高敏变更，需要一次性确认码；请回复：确认 ${ticket.id} <确认码>`,
       };
     }
 
-    const reply = await this.handleConfirmAction(pending[0]!.id, approved);
+    const confirmOpts: ConfirmActionOptions | undefined = providedToken
+      ? { confirmToken: providedToken, requireConfirmToken: true }
+      : undefined;
+    const reply = await this.handleConfirmAction(ticket.id, approved, confirmOpts);
     return { handled: true, reply };
   }
 
@@ -388,7 +435,21 @@ export class ConfirmationService {
           message,
         };
       }
-      if (!validateConfirmToken(ticket.resultJson, options)) {
+      const confirmMeta = parseConfirmMetaFromResultJson(ticket.resultJson);
+    if (confirmMeta.expiresAt !== undefined && Date.now() > confirmMeta.expiresAt) {
+      this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "cancelled",
+        expectedResultJson: ticket.resultJson ?? null,
+        patch: { progressNote: "确认令牌已过期" },
+      });
+      return {
+        outcome: "expired",
+        message: "该确认请求已超过有效期，已自动失效，请重新发起。",
+      };
+    }
+
+    if (!validateConfirmToken(ticket.resultJson, options)) {
         return {
           outcome: "expired",
           message: EXPIRED_CONFIRM_MESSAGE,
@@ -412,6 +473,20 @@ export class ConfirmationService {
       return {
         outcome: "failed",
         message: `工单 ${ticketId} 缺少确认处理器。`,
+      };
+    }
+
+    const confirmMeta = parseConfirmMetaFromResultJson(ticket.resultJson);
+    if (confirmMeta.expiresAt !== undefined && Date.now() > confirmMeta.expiresAt) {
+      this.deps.repo.transitionTicketStatus(ticketId, {
+        fromStatuses: ["awaiting_confirm"],
+        toStatus: "cancelled",
+        expectedResultJson: ticket.resultJson ?? null,
+        patch: { progressNote: "确认令牌已过期" },
+      });
+      return {
+        outcome: "expired",
+        message: "该确认请求已超过有效期，已自动失效，请重新发起。",
       };
     }
 
@@ -481,6 +556,7 @@ export class ConfirmationService {
     try {
       const res = await registered.handler(claimed.canonicalUserId, parsed.payload, {
         signal: controller.signal,
+        ticketId,
       });
       if (registered.cancellable && controller.signal.aborted && !res.ok) {
         execution.state = "aborted";
@@ -596,18 +672,38 @@ export function buildTicketSummaryView(
   };
 }
 
+export interface ParsedConfirmMeta {
+  confirmToken?: string;
+  expiresAt?: number;
+  requireTextToken: boolean;
+}
+
+export function parseConfirmMetaFromResultJson(
+  resultJson: string | null | undefined,
+): ParsedConfirmMeta {
+  if (!resultJson) return { requireTextToken: false };
+  try {
+    const parsed = JSON.parse(resultJson) as Record<string, unknown>;
+    return {
+      confirmToken:
+        typeof parsed.confirm_token === "string" && parsed.confirm_token.length > 0
+          ? parsed.confirm_token
+          : undefined,
+      expiresAt:
+        typeof parsed.confirm_expires_at === "number" && Number.isFinite(parsed.confirm_expires_at)
+          ? parsed.confirm_expires_at
+          : undefined,
+      requireTextToken: parsed.require_text_token === true,
+    };
+  } catch {
+    return { requireTextToken: false };
+  }
+}
+
 export function parseConfirmTokenFromResultJson(
   resultJson: string | null | undefined,
 ): string | undefined {
-  if (!resultJson) return undefined;
-  try {
-    const parsed = JSON.parse(resultJson) as Record<string, unknown>;
-    return typeof parsed.confirm_token === "string" && parsed.confirm_token.length > 0
-      ? parsed.confirm_token
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  return parseConfirmMetaFromResultJson(resultJson).confirmToken;
 }
 
 function parseGenericConfirmPayload(

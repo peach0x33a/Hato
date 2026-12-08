@@ -43,7 +43,12 @@ import {
 } from "./config/store.js";
 import { openDatabase } from "./db/client.js";
 import { HatoRepository } from "./db/repo.js";
-import { runSelfConfigAction, type SelfConfigInput } from "./persona/self-config.js";
+import {
+  runSelfConfigAction,
+  type SelfConfigDiffEntry,
+  type SelfConfigInput,
+  type SelfConfigTier,
+} from "./persona/self-config.js";
 import { isSensitiveEnvFilePath } from "./utils/sensitive-path.js";
 import { ImageGenJobRunner } from "./persona/image-gen-runner.js";
 import { resolveAuthorizedWorkspacePath } from "./utils/workspace-path.js";
@@ -68,7 +73,7 @@ import { MessageDebouncer } from "./gateway/debouncer.js";
 import { TurnOrchestrator } from "./gateway/turn-orchestrator.js";
 import {
   ConfirmationService,
-  parseConfirmTokenFromResultJson,
+  parseConfirmMetaFromResultJson,
 } from "./gateway/confirmation.js";
 import { QqAdapter } from "./gateway/qq.js";
 import { QqOpenApiClient } from "./gateway/qq-client.js";
@@ -288,7 +293,10 @@ async function main(): Promise<void> {
     kind: "self_config";
     action: SelfConfigInput;
     summaryTitle: string;
-  }>("self_config", async (_canonicalUserId, payload) => {
+    channel?: ChannelName;
+    tier?: SelfConfigTier;
+    diff?: SelfConfigDiffEntry[];
+  }>("self_config", async (canonicalUserId, payload, ctx) => {
     const out = await runSelfConfigAction(
       {
         hatoConfigPath: HATO_CONFIG_PATH,
@@ -296,6 +304,7 @@ async function main(): Promise<void> {
         getModelRegistry: () => modelRegistry,
         repo,
         configMutation,
+        getProxyEnv: () => proxyRouter.getWorkerProxyEnv("llm-calling"),
         onReloadRuntime: async () => {
           await reloadAll();
         },
@@ -304,6 +313,12 @@ async function main(): Promise<void> {
         },
       },
       payload.action,
+      {
+        canonicalUserId,
+        actor: "owner",
+        channel: payload.channel ?? "im",
+        ticketId: ctx?.ticketId,
+      },
     );
     return { ok: out.ok, message: out.summary };
   });
@@ -1013,20 +1028,24 @@ async function main(): Promise<void> {
 
   bus.on("ticket_confirm_required", async ({ canonicalUserId, originChannel, ticketId, briefTitle, promptText }) => {
     const outbound = originChannel === "web" ? null : resolveOutboundTarget(originChannel);
+    const confirmMeta = parseConfirmMetaFromResultJson(repo.getTicket(ticketId)?.resultJson);
     if (outbound?.adapter.capabilities.supportsInlineConfirm && outbound.adapter.sendConfirm) {
-      const confirmToken = parseConfirmTokenFromResultJson(repo.getTicket(ticketId)?.resultJson);
       await outbound.adapter.sendConfirm(outbound.targetId, {
         ticketId,
         promptText: `工单 ${ticketId} (${briefTitle}) 请求确认高危操作：\n${promptText}`,
-        ...(confirmToken ? { confirmToken } : {}),
+        ...(confirmMeta.confirmToken ? { confirmToken: confirmMeta.confirmToken } : {}),
       });
       return;
     }
     if (outbound) {
+      const replyGuide =
+        confirmMeta.requireTextToken && confirmMeta.confirmToken
+          ? `请回复「确认 ${ticketId} ${confirmMeta.confirmToken}」继续执行（5 分钟内有效），或回复「取消 ${ticketId}」中止。`
+          : `请回复「确认 ${ticketId}」继续执行，或回复「取消 ${ticketId}」中止。`;
       await outbound.adapter
         .sendText(
           outbound.targetId,
-          `工单 ${ticketId} (${briefTitle}) 请求确认高危操作：\n${promptText}\n\n请回复「确认 ${ticketId}」继续执行，或回复「取消 ${ticketId}」中止。`,
+          `工单 ${ticketId} (${briefTitle}) 请求确认高危操作：\n${promptText}\n\n${replyGuide}`,
         )
         .catch((err) => {
           logWarn(

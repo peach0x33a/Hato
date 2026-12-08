@@ -7,7 +7,7 @@ import type { MemoryStore } from "../memory/store.js";
 import type { LiveTraceTracker } from "../stats/live-trace.js";
 import type { LlmRetryNotice } from "../utils/llm-retry.js";
 import type { ActiveTurnInterruptOutcome, PersonaTurnOutput } from "./agent.js";
-import type { SelfConfigInput } from "./self-config.js";
+import type { SelfConfigDiffEntry, SelfConfigInput, SelfConfigTier } from "./self-config.js";
 
 export type DelegateHandlerFn = (input: {
   canonicalUserId: string;
@@ -50,6 +50,8 @@ export type SelfConfigConfirmHandlerFn = (input: {
   action: SelfConfigInput;
   summaryTitle: string;
   promptText: string;
+  tier?: SelfConfigTier;
+  diff?: SelfConfigDiffEntry[];
 }) => Promise<{ ok: boolean; ticketId: string; message: string }>;
 
 export interface StickerHandlers {

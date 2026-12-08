@@ -207,3 +207,18 @@ export const notebookEntries = sqliteTable("notebook_entries", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
+
+export const configAuditLogs = sqliteTable("config_audit_logs", {
+  id: text("id").primaryKey(),
+  canonicalUserId: text("canonical_user_id").notNull(),
+  actor: text("actor").notNull(),
+  channel: text("channel").notNull(),
+  ticketId: text("ticket_id"),
+  tier: integer("tier").notNull(),
+  action: text("action").notNull(),
+  summary: text("summary").notNull(),
+  diffJson: text("diff_json").notNull().default("[]"),
+  backupPath: text("backup_path"),
+  status: text("status").notNull(),
+  createdAt: integer("created_at").notNull(),
+});

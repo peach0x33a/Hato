@@ -236,6 +236,22 @@ CREATE TABLE IF NOT EXISTS notebook_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_notebook_user_updated ON notebook_entries (canonical_user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notebook_ext_mem ON notebook_entries (canonical_user_id, external_memory_id);
+
+CREATE TABLE IF NOT EXISTS config_audit_logs (
+  id TEXT PRIMARY KEY,
+  canonical_user_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  ticket_id TEXT,
+  tier INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  diff_json TEXT NOT NULL DEFAULT '[]',
+  backup_path TEXT,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_config_audit_user_created ON config_audit_logs (canonical_user_id, created_at DESC);
 `;
 
 export interface OpenDatabaseOptions {

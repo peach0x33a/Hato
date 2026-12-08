@@ -11,7 +11,7 @@ import type { McpClientPool } from "../mcp/pool.js";
 import type { MemoryStore } from "../memory/store.js";
 import type { SkillEntry } from "../skills/loader.js";
 import type { PersonaToolHost } from "./runtime-interface.js";
-import type { SelfConfigInput } from "./self-config.js";
+import type { SelfConfigDiffEntry, SelfConfigInput, SelfConfigTier } from "./self-config.js";
 import { sortToolsCanonically } from "./tool-disclosure.js";
 import { createPersonaReadOnlyTools } from "./tools.js";
 
@@ -271,6 +271,8 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
             action: SelfConfigInput;
             summaryTitle: string;
             promptText: string;
+            tier?: SelfConfigTier;
+            diff?: SelfConfigDiffEntry[];
           }) =>
             host.selfConfigConfirm!({
               canonicalUserId,
@@ -278,6 +280,8 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
               action: input.action,
               summaryTitle: input.summaryTitle,
               promptText: input.promptText,
+              tier: input.tier,
+              diff: input.diff,
             }),
         }
       : {}),
@@ -400,6 +404,7 @@ export function buildPersonaToolSet(deps: PersonaToolSetDeps): AgentTool<any>[] 
       getHatoConfig: deps.getHatoConfig,
       getModelRegistry: () => deps.modelRegistry,
       repo: deps.repo,
+      getProxyEnv: () => deps.proxyRouter.getWorkerProxyEnv("llm-calling"),
       onThinkingUpdated: (slot, effectiveLevel) => {
         if (slot === "persona") {
           deps.onPersonaThinkingLevelChanged(effectiveLevel as ModelThinkingLevel);

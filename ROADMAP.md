@@ -5,7 +5,9 @@
 
 ---
 
-## 1. 分级安全自我配置（Tier 2 `self_config`）
+## 1. 分级安全自我配置（Tier 2 `self_config`）✅ 已落地
+
+> Phase 1 已完成：Tier 0/1/2 分级模型、硬禁区 Denylist、切换前探活（Fail Fast）、精确 `before -> after` Diff、5 分钟短时效一次性确认码（含 QQ 文本核验）、`.bak` 备份与 `config_audit_logs` 审计台账均已接入并覆盖单元测试。
 
 ### 背景与目标
 目前在聊天中，当主人要求助手调整 `worker.routing_mode`（如从 `smart` 切到 `always_default`）或启用/切换外部 CLI 后端（如 `antigravity-cli`）及模型思考强度时，`self_config` 因安全白名单限制仅支持只读查看（`inspect`），不得不每次手动 SSH 编辑 `hato.toml`。
